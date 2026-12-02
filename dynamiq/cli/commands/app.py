@@ -117,7 +117,6 @@ def get_app(*, api: ApiClient, settings: Settings, app_id: str):
     show_default=True,
     help="server_based needs --autoscaling.",
 )
-@click.option("--runtime", "runtime_id", default=None, help="Runtime id (optional).")
 @click.option("--autoscaling", default=None, help="Autoscaling JSON for server_based, e.g. '{\"min_replicas\": 1}'.")
 @with_api_and_settings
 def deploy_app(
@@ -130,7 +129,6 @@ def deploy_app(
     description: str | None,
     access: str,
     deployment_type: str,
-    runtime_id: str | None,
     autoscaling: str | None,
 ):
     """Create AND deploy an app from a workflow - this is how a workflow becomes callable.
@@ -160,8 +158,6 @@ def deploy_app(
         body["workflow_version_id"] = workflow_version_id
     if description:
         body["description"] = description
-    if runtime_id:
-        body["runtime_id"] = runtime_id
 
     response = api.post("/v1/apps", json=body)
     if not ok(response):
@@ -175,7 +171,6 @@ def deploy_app(
 @click.argument("app_id")
 @click.option("--workflow", "workflow_id", required=True, help="Workflow id to deploy onto this app.")
 @click.option("--version", "workflow_version_id", default=None, help="Workflow version id (defaults to latest).")
-@click.option("--runtime", "runtime_id", default=None, help="Runtime id (optional).")
 @with_api_and_settings
 def redeploy_app(
     *,
@@ -184,7 +179,6 @@ def redeploy_app(
     app_id: str,
     workflow_id: str,
     workflow_version_id: str | None,
-    runtime_id: str | None,
 ):
     """Push a new workflow version onto an EXISTING app (keeps its id and hostname).
 
@@ -193,8 +187,6 @@ def redeploy_app(
     body: dict = {"workflow_id": workflow_id}
     if workflow_version_id:
         body["workflow_version_id"] = workflow_version_id
-    if runtime_id:
-        body["runtime_id"] = runtime_id
     echo_response(api.post(f"/v1/apps/{app_id}/deploy", json=body))
 
 
