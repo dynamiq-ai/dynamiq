@@ -289,6 +289,65 @@ def test_pinecone_filter_only_search_returns_matches_oldest_first(mocker):
     assert [m.content for m in result] == [f"msg-{i}" for i in range(TOTAL)]
 
 
+def test_pinecone_filter_only_search_with_limit_returns_the_most_recent(mocker):
+    """A zero-vector query returns only top_k matches, in no useful order.
+
+    Passing top_k=limit throws away messages before they can be sorted, so the
+    newest ones never come back. The limit has to keep the newest, oldest first.
+    """
+    from dynamiq.memory.backends.pinecone import Pinecone
+
+    store = mocker.Mock()
+    store.dimension = 4
+    # Score-arbitrary order. The first `limit` of these are not the newest.
+    order = [5, 1, 9, 0, 7, 3, 8, 2, 6, 4]
+    documents = [
+        Document(id=str(i), content=f"msg-{i}", metadata={"role": "user", "timestamp": float(i)})
+        for i in order
+    ]
+
+    def _page(*_args, top_k=10, **_kwargs):
+        return documents[:top_k]
+
+    store._embedding_retrieval.side_effect = _page
+    backend = Pinecone.model_construct(
+        vector_store=store, embedder=mocker.Mock(), connection=mocker.Mock(), namespace="ns"
+    )
+
+    result = backend.search(query=None, filters={"user_id": "u"}, limit=LIMIT)
+
+    assert [m.content for m in result] == ["msg-7", "msg-8", "msg-9"]
+
+
+def test_pinecone_filter_only_search_halves_top_k_when_the_response_is_too_large(mocker):
+    """A wide page can exceed Pinecone's 4 MB response cap; retry narrower, down to limit."""
+    from dynamiq.memory.backends.pinecone import Pinecone
+
+    store = mocker.Mock()
+    store.dimension = 4
+    documents = [
+        Document(id=str(i), content=f"msg-{i}", metadata={"role": "user", "timestamp": float(i)})
+        for i in range(10)
+    ]
+    calls = []
+
+    def _page(*_args, top_k=10, **_kwargs):
+        calls.append(top_k)
+        if top_k > 250:
+            raise RuntimeError("Response size exceeds 4MB")
+        return documents[:top_k]
+
+    store._embedding_retrieval.side_effect = _page
+    backend = Pinecone.model_construct(
+        vector_store=store, embedder=mocker.Mock(), connection=mocker.Mock(), namespace="ns"
+    )
+
+    result = backend.search(query=None, filters={"user_id": "u"}, limit=LIMIT)
+
+    assert calls == [1000, 500, 250]
+    assert [m.content for m in result] == ["msg-7", "msg-8", "msg-9"]
+
+
 def test_pinecone_filter_only_search_orders_a_match_without_timestamp_first(mocker):
     from dynamiq.memory.backends.pinecone import Pinecone
 
