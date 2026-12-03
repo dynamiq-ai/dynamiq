@@ -6,10 +6,29 @@ from dynamiq.connections import Pinecone as PineconeConnection
 from dynamiq.memory.backends.base import MemoryBackend
 from dynamiq.nodes.embedders.base import DocumentEmbedder, DocumentEmbedderInputSchema
 from dynamiq.prompts import Message
+from dynamiq.storages.vector.exceptions import VectorStoreFilterException
 from dynamiq.storages.vector.pinecone import PineconeSimilarityMetric, PineconeVectorStore
 from dynamiq.storages.vector.pinecone.pinecone import PineconeIndexType
 from dynamiq.types import Document
 from dynamiq.utils import TruncationMethod, truncate_text_for_embedding
+
+# Pinecone's query API rejects a top_k above this when metadata is returned (10,000
+# without it). A filter-only query has no relevance order, so the page has to be this
+# wide before we sort and trim.
+_FILTER_ONLY_TOP_K = 1_000
+# Statuses that a narrower page cannot fix.
+_NON_RETRYABLE_STATUSES = frozenset({401, 403, 404})
+
+
+def _is_retryable_page_error(error: Exception) -> bool:
+    """Whether a failed filter-only query may succeed with a smaller top_k.
+
+    A bad filter fails before the request is sent, and auth or missing-index errors
+    come back the same for every page size, so retrying those only repeats the call.
+    """
+    if isinstance(error, (VectorStoreFilterException, ValueError, TypeError)):
+        return False
+    return getattr(error, "status", None) not in _NON_RETRYABLE_STATUSES
 
 
 class PineconeError(Exception):
@@ -189,15 +208,31 @@ class Pinecone(MemoryBackend):
                 )
             elif normalized_filters:
                 dummy_vector = [0.0] * self.vector_store.dimension
-                documents = self.vector_store._embedding_retrieval(
-                    query_embedding=dummy_vector,
-                    namespace=self.namespace,
-                    filters=normalized_filters,
-                    top_k=limit,
-                    exclude_document_embeddings=True,
-                )
-                # A zero vector scores every match alike, so the order is arbitrary. Return the
-                # matches oldest first, like get_all and InMemory.search.
+                # A zero vector scores every match alike, so Pinecone's order is arbitrary.
+                # top_k=limit would drop messages before they can be ordered, and the newest
+                # would never come back. Take the widest page the API allows, then keep the
+                # most recent `limit`, oldest first, like get_all and InMemory.search.
+                # Pinecone also caps the response size (4 MB), which a wide page of long messages
+                # can exceed. On a failed query, retry with half the page, down to `limit`
+                # (what this call asked for before), and raise only if that fails too. Errors a
+                # smaller page cannot fix (bad filter, auth, missing index) are raised at once.
+                # The page never exceeds _FILTER_ONLY_TOP_K, so a larger limit gets at most that.
+                floor = min(limit, _FILTER_ONLY_TOP_K) if limit and limit > 0 else 1
+                top_k = _FILTER_ONLY_TOP_K
+                while True:
+                    try:
+                        documents = self.vector_store._embedding_retrieval(
+                            query_embedding=dummy_vector,
+                            namespace=self.namespace,
+                            filters=normalized_filters,
+                            top_k=top_k,
+                            exclude_document_embeddings=True,
+                        )
+                        break
+                    except Exception as e:
+                        if top_k <= floor or not _is_retryable_page_error(e):
+                            raise
+                        top_k = max(top_k // 2, floor)
                 documents = sorted(documents, key=lambda doc: (doc.metadata or {}).get("timestamp") or 0)
                 if limit and limit > 0:
                     documents = documents[-limit:]
