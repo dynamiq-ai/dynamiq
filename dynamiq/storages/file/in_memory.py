@@ -4,6 +4,7 @@ import base64
 import mimetypes
 import os
 from datetime import datetime
+from fnmatch import fnmatchcase
 from io import BytesIO
 from pathlib import Path
 from typing import Any, BinaryIO, Collection
@@ -131,8 +132,14 @@ class InMemoryFileStore(FileStore):
         self,
         directory: str | Path = "",
         recursive: bool = False,
+        pattern: str | None = None,
     ) -> list[FileInfo]:
-        """List files in storage."""
+        """List files in storage, optionally filtered by a glob pattern.
+
+        A pattern without "/" matches the file name (``*.pdf``). A pattern with "/" matches the
+        path relative to ``directory`` (``sub/*.pdf``); there, as in ``fnmatch``, ``*`` also
+        matches "/". An empty pattern lists everything.
+        """
         directory = str(directory)
         prefix = directory if directory.endswith("/") else directory + "/"
         files_list = []
@@ -144,6 +151,12 @@ class InMemoryFileStore(FileStore):
             if not recursive:
                 rel_path = file_path[len(directory) :].lstrip("/")
                 if "/" in rel_path:
+                    continue
+
+            if pattern:
+                rel_path = file_path[len(directory) :].lstrip("/") if directory else file_path
+                target = rel_path if "/" in pattern else os.path.basename(file_path)
+                if not fnmatchcase(target, pattern):
                     continue
 
             files_list.append(self._create_file_info(file_path, self._files[file_path]))
