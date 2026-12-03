@@ -151,3 +151,22 @@ def test_list_files_filters_by_pattern(storage, recursive, expected):
     files = storage.list_files("docs", recursive=recursive, pattern="*.pdf")
 
     assert [file.path for file in files] == expected
+
+
+def test_list_files_pattern_with_a_path_matches_the_relative_path(storage):
+    storage.store("docs/a.pdf", b"a")
+    storage.store("docs/sub/c.pdf", b"c")
+    storage.store("docs/sub/d.txt", b"d")
+
+    files = storage.list_files("docs", recursive=True, pattern="sub/*.pdf")
+
+    assert [file.path for file in files] == ["docs/sub/c.pdf"]
+
+
+def test_list_files_empty_pattern_lists_everything(storage):
+    storage.store("docs/a.pdf", b"a")
+    storage.store("docs/b.txt", b"b")
+
+    files = storage.list_files("docs", pattern="")
+
+    assert [file.path for file in files] == ["docs/a.pdf", "docs/b.txt"]

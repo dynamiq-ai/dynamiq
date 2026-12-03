@@ -134,7 +134,12 @@ class InMemoryFileStore(FileStore):
         recursive: bool = False,
         pattern: str | None = None,
     ) -> list[FileInfo]:
-        """List files in storage, optionally filtering filenames with a glob pattern."""
+        """List files in storage, optionally filtered by a glob pattern.
+
+        A pattern without "/" matches the file name (``*.pdf``). A pattern with "/" matches the
+        path relative to ``directory`` (``sub/*.pdf``); there, as in ``fnmatch``, ``*`` also
+        matches "/". An empty pattern lists everything.
+        """
         directory = str(directory)
         prefix = directory if directory.endswith("/") else directory + "/"
         files_list = []
@@ -148,8 +153,11 @@ class InMemoryFileStore(FileStore):
                 if "/" in rel_path:
                     continue
 
-            if pattern is not None and not fnmatchcase(os.path.basename(file_path), pattern):
-                continue
+            if pattern:
+                rel_path = file_path[len(directory) :].lstrip("/") if directory else file_path
+                target = rel_path if "/" in pattern else os.path.basename(file_path)
+                if not fnmatchcase(target, pattern):
+                    continue
 
             files_list.append(self._create_file_info(file_path, self._files[file_path]))
 
