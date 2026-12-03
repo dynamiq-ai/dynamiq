@@ -166,19 +166,26 @@ class Pinecone(MemoryBackend):
             raise PineconeError(f"Error retrieving messages from Pinecone: {e}") from e
 
     def _prepare_filters(self, filters: dict | None = None) -> dict | None:
-        """Convert simple filters to Pinecone filter format."""
+        """Convert simple filters to Pinecone filter format. A list value matches any of its items."""
         if not filters:
             return None
 
-        if all(isinstance(v, (str, int, float, bool)) for v in filters.values()):
+        if "operator" in filters and ("conditions" in filters or "field" in filters):
+            return filters
+
+        if all(isinstance(v, (str, int, float, bool, list)) for v in filters.values()):
             conditions = []
             for key, value in filters.items():
-                conditions.append({"field": key, "operator": "==", "value": value})
+                operator = "in" if isinstance(value, list) else "=="
+                conditions.append({"field": key, "operator": operator, "value": value})
             return {"operator": "AND", "conditions": conditions}
         return filters
 
     def search(self, query: str | None = None, filters: dict | None = None, limit: int = 1000) -> list[Message]:
         """Searches for messages in Pinecone based on the query and/or filters."""
+        # An empty list value matches nothing, as in InMemory and PostgreSQL.
+        if filters and "operator" not in filters and any(isinstance(v, list) and not v for v in filters.values()):
+            return []
         try:
             normalized_filters = self._prepare_filters(filters)
 
