@@ -55,9 +55,9 @@ def get_knowledgebase(*, api: ApiClient, settings: Settings, knowledgebase_id: s
     echo_response(api.get(f"/v1/knowledgebases/{knowledgebase_id}"))
 
 
-# The update endpoint replaces these three: an omitted description is cleared and an omitted
-# runtime falls back to the latest one, so the CLI always sends all of them.
-KNOWLEDGEBASE_UPDATE_FIELDS = {"description", "runtime_id", "workflow_version_id"}
+# The update endpoint replaces both: an omitted description is cleared and workflow_version_id is
+# required, so the CLI always sends both.
+KNOWLEDGEBASE_UPDATE_FIELDS = {"description", "workflow_version_id"}
 
 
 @knowledgebase.command("update")
@@ -67,9 +67,9 @@ KNOWLEDGEBASE_UPDATE_FIELDS = {"description", "runtime_id", "workflow_version_id
 def update_knowledgebase(*, api: ApiClient, settings: Settings, knowledgebase_id: str, payload: str):
     """Update a knowledge base and redeploy it.
 
-    Accepted fields: `description`, `runtime_id`, `workflow_version_id`. Any field left out
-    keeps its current value (the knowledge base is fetched first and your fields are laid over
-    it), so `{"description": "..."}` alone is enough.
+    Accepted fields: `description`, `workflow_version_id`. Any field left out keeps its current
+    value (the knowledge base is fetched first and your fields are laid over it), so
+    `{"description": "..."}` alone is enough.
 
     The name cannot be changed, and the ingestion flow is not sent here directly: release a new
     version of the knowledge base's own workflow (`workflow_id` in `knowledge-base get`), then
