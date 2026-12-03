@@ -346,3 +346,24 @@ def test_write_if_unchanged_follows_the_route(store, team):
     assert (
         store.write_if_unchanged("team/escalation.md", "Escalate after 15 minutes.", None).path == "team/escalation.md"
     )
+
+
+def test_search_widens_a_crowded_page_only_up_to_the_store_maximum():
+    class CappedStore(FakeMemoryStore):
+        def search(self, query, prefix="", limit=10, user_id=None):
+            calls.append(limit)
+            if limit > 50:
+                raise MemoryStoreError("limit must be at most 50")
+            return super().search(query, prefix, limit, user_id)
+
+    calls = []
+    parent, child = CappedStore(), FakeMemoryStore()
+    store = CompositeMemoryStore(routes={"notes/": parent, "notes/nested/": child})
+    for i in range(40):
+        parent.write(f"nested/hidden-{i}.md", "billing weekend")
+    parent.write("visible.md", "billing")
+
+    hits = store.search("billing weekend", prefix="notes/", limit=8)
+
+    assert calls == [8, 16, 32, 50]
+    assert [hit.path for hit in hits] == ["notes/visible.md"]

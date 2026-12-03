@@ -12,6 +12,10 @@ from .base import MemoryEntry, MemoryHit, MemoryNote, MemoryNotFoundError, Memor
 
 _Entry = TypeVar("_Entry", bound=MemoryEntry)
 
+# The largest page a widened search asks a mounted store for. The platform memory store rejects
+# any search limit above 50.
+_MAX_SEARCH_PAGE = 50
+
 
 def normalize_path(path: str) -> str:
     """Normalize a memory path for route matching.
@@ -221,11 +225,12 @@ class CompositeMemoryStore(MemoryStore):
             while True:
                 found = store.search(query, inner, route_limit, user_id)
                 visible = self._visible_entries(route, found)
-                if len(visible) >= limit or len(found) < route_limit:
+                if len(visible) >= limit or len(found) < route_limit or route_limit >= _MAX_SEARCH_PAGE:
                     hits.extend(visible)
                     break
-                # Hidden results can crowd visible matches out of a full page.
-                route_limit *= 2
+                # Hidden results can crowd visible matches out of a full page. Each retry repeats the
+                # store's search, so the page grows only up to what every store accepts.
+                route_limit = min(route_limit * 2, _MAX_SEARCH_PAGE)
         hits.sort(key=lambda hit: -hit.score)
         return hits[:limit]
 
