@@ -59,8 +59,8 @@ class CustomLLM(BaseLLM):
             and model in {"MiniMax-M3.1-Flash", "MiniMax-M3"}
         )
 
-    def _build_stream_response(self, chunks, messages):
-        response = super()._build_stream_response(chunks, messages)
+    def _build_streamed_response(self, chunks, messages, stream=None):
+        response = super()._build_streamed_response(chunks, messages, stream)
         model = self.model.removeprefix(f"{self.provider_prefix}/")
         if self.provider_prefix == "anthropic" and self._is_official_minimax_route(
             urlsplit(self.connection.url), self.provider_prefix, model

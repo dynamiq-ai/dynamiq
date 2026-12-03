@@ -1,6 +1,5 @@
 from copy import deepcopy
 from typing import Any, ClassVar, Literal
-from urllib.parse import urljoin
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -8,6 +7,7 @@ from dynamiq.connections import Firecrawl
 from dynamiq.nodes import NodeGroup
 from dynamiq.nodes.agents.exceptions import ToolExecutionException
 from dynamiq.nodes.node import ConnectionNode, ensure_config
+from dynamiq.nodes.tools.utils import http_error_detail, join_base_url
 from dynamiq.nodes.types import ActionType
 from dynamiq.runnables import RunnableConfig
 from dynamiq.types.cancellation import check_cancellation
@@ -16,16 +16,17 @@ from dynamiq.utils.logger import logger
 DESCRIPTION_FIRECRAWL_SEARCH = """Search the internet and returns SERP results.
 
 Key capabilities:
-- Category biasing for focused searches (github, research, pdf)
+- Category biasing for focused searches (developer, research, pdf)
 - Geo and time filtering with country, location, and tbs parameters
 
 Usage strategy:
-- Use categories to focus on GitHub repos, research papers, or PDFs
+- Use categories to focus on GitHub repos and READMEs (developer, which takes no other category),
+  research papers, or PDFs
 - Use tbs for time-based filtering (e.g. qdr:d for past day, qdr:w for past week)
 
 Examples:
 {"query": "firecrawl docs", "limit": 5}
-{"query": "langchain github", "categories": ["github"], "tbs": "qdr:w"}
+{"query": "langchain", "categories": ["developer"], "tbs": "qdr:w"}
 {"query": "coffee shops", "location": "San Francisco,California,United States", "country": "US"}"""
 
 
@@ -50,7 +51,8 @@ class SourceNews(BaseModel):
 SourceType = SourceWeb | SourceImages | SourceNews
 
 
-CategoryType = Literal["github", "research", "pdf"]
+# Firecrawl replaced "github" with "developer"; "github" is still accepted and sent as "developer".
+CategoryType = Literal["developer", "github", "research", "pdf"]
 
 
 class FirecrawlSearchInputSchema(BaseModel):
@@ -67,7 +69,7 @@ class FirecrawlSearchInputSchema(BaseModel):
     )
     categories: list[CategoryType] | None = Field(
         default=None,
-        description="Optional category filters for GitHub/research/PDF focused searches.",
+        description="Optional category filters for developer (GitHub, alone), research or PDF focused searches.",
     )
     tbs: str | None = Field(
         default=None,
@@ -134,6 +136,12 @@ class FirecrawlSearchTool(ConnectionNode):
             return text
         return text[:limit].rsplit(" ", 1)[0].rstrip("\n") + "..."
 
+    @staticmethod
+    def _api_categories(categories: list[str] | None) -> list[str] | None:
+        if not categories:
+            return categories
+        return list(dict.fromkeys("developer" if c == "github" else c for c in categories))
+
     def _build_search_payload(self, query: str, overrides: FirecrawlSearchInputSchema) -> dict[str, Any]:
         """Construct the payload for the Firecrawl search API."""
 
@@ -154,7 +162,7 @@ class FirecrawlSearchTool(ConnectionNode):
                 source.model_dump(exclude_none=True, by_alias=True) if isinstance(source, BaseModel) else source
                 for source in sources
             ],
-            "categories": resolve("categories"),
+            "categories": self._api_categories(resolve("categories")),
             "location": resolve("location"),
             "tbs": resolve("tbs"),
             "country": resolve("country"),
@@ -199,11 +207,15 @@ class FirecrawlSearchTool(ConnectionNode):
         section = [f"### {label}"]
         for index, item in enumerate(results, start=1):
             title = item.get("title") or "Untitled result"
-            description = self._truncate(item.get("description") or item.get("snippet"), self.MAX_DESCRIPTION_CHARS)
+            description = self._truncate(
+                item.get("description") or item.get("snippet") or item.get("abstract"), self.MAX_DESCRIPTION_CHARS
+            )
             url = item.get("url") or item.get("imageUrl")
 
             if url:
                 section.append(f"- {index}. [{title}]({url})")
+            elif paper_id := item.get("primaryId"):
+                section.append(f"- {index}. {title} ({paper_id})")
             else:
                 section.append(f"- {index}. {title}")
             if description:
@@ -215,6 +227,8 @@ class FirecrawlSearchTool(ConnectionNode):
         sections.extend(self._format_result_list("Web Results", data.get("web", [])))
         sections.extend(self._format_result_list("News Results", data.get("news", [])))
         sections.extend(self._format_result_list("Image Results", data.get("images", [])))
+        # The research category returns paper records, which carry an abstract and a source id instead of a URL.
+        sections.extend(self._format_result_list("Research Results", data.get("research", [])))
 
         if len(sections) == 1:
             sections.append("No results returned.")
@@ -235,13 +249,14 @@ class FirecrawlSearchTool(ConnectionNode):
             logger.error(f"Tool {self.name} - {self.id}: failed to get input data.")
             raise ValueError("Query is required for search")
         search_payload = self._build_search_payload(query, input_data)
-        connection_url = urljoin(self.connection.url, "search")
+        connection_url = join_base_url(self.connection.url, "search")
         return query, search_payload, connection_url
 
     def _wrap_search_exception(self, exc: Exception) -> ToolExecutionException:
-        logger.error(f"Tool {self.name} - {self.id}: failed to get results. Error: {str(exc)}")
+        error = http_error_detail(exc)
+        logger.error(f"Tool {self.name} - {self.id}: failed to get results. Error: {error}")
         return ToolExecutionException(
-            f"Tool '{self.name}' failed to execute the requested action. Error: {str(exc)}. "
+            f"Tool '{self.name}' failed to execute the requested action. Error: {error}. "
             f"Please analyze the error and take appropriate action.",
             recoverable=True,
         )

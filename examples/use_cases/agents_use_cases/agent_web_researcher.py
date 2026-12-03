@@ -46,12 +46,14 @@ Open Questions, and References.
 
 
 def _create_agent() -> Agent:
-    llm = setup_llm(model_provider="gpt", model_name="o4-mini", temperature=0.4)
+    llm = setup_llm(model_provider="gpt", model_name="gpt-6.1-terra")
     file_store_backend = InMemoryFileStore()
     file_store_config = FileStoreConfig(enabled=True, backend=file_store_backend, agent_file_write_enabled=True)
 
     exa_tool = ExaTool(connection=ExaConnection(), name="exa-search")
-    code_tool = PythonCodeExecutor(name="code-executor")
+    code_tool = PythonCodeExecutor(
+        name="code-executor", extra_allowed_modules=["pandas", "openpyxl", "matplotlib", "seaborn"]
+    )
 
     return Agent(
         name="Cloud Sustainability Researcher",

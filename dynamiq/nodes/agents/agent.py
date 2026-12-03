@@ -1,10 +1,12 @@
+import html
 import json
+import posixpath
+import re
 import types
 from concurrent.futures import as_completed
 from typing import Any, Callable, Literal, Mapping, Union, get_args, get_origin
 
-from litellm import get_supported_openai_params, supports_response_schema
-from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, ValidationError, field_validator, model_validator
 from pydantic_core import from_json
 
 from dynamiq.callbacks import AgentStreamingParserCallback, StreamingQueueCallbackHandler
@@ -15,6 +17,8 @@ from dynamiq.nodes.agents.components import parser, schema_generator
 from dynamiq.nodes.agents.components.history_manager import HistoryManagerMixin
 from dynamiq.nodes.agents.exceptions import (
     ActionParsingException,
+    HookBlockedException,
+    HookStopException,
     JSONParsingError,
     MaxLoopsExceededException,
     OutputFileNotFoundError,
@@ -27,27 +31,30 @@ from dynamiq.nodes.agents.hooks import HookPoint
 from dynamiq.nodes.agents.prompts.manager import AgentPromptManager, ReactPromptConfig
 from dynamiq.nodes.agents.utils import (
     SummarizationConfig,
-    ToolCacheEntry,
     XMLParser,
+    drop_answer_after_xml_action,
     extract_message_text,
     first_xml_output_block,
+    xml_reply_has_action,
+    xml_reply_has_answer,
 )
 from dynamiq.nodes.node import Node, NodeDependency
 from dynamiq.nodes.schema_utils import strip_inaccessible_fields
 from dynamiq.nodes.tools.agent_tool import SubAgentTool
-from dynamiq.nodes.tools.context_manager import ContextManagerTool
+from dynamiq.nodes.tools.context_manager import TOOL_OUTPUT_METADATA_KEY, ContextManagerTool
 from dynamiq.nodes.tools.parallel_tool_calls import PARALLEL_TOOL_NAME, ParallelToolCallsInputSchema, ToolCallItem
 from dynamiq.nodes.tools.todo_tools import TodoItem, TodoWriteTool
 from dynamiq.nodes.types import ActionType, Behavior, InferenceMode
 from dynamiq.prompts import Message, MessageRole, VisionMessage
 from dynamiq.runnables import RunnableConfig, RunnableStatus
-from dynamiq.types.cancellation import check_cancellation
+from dynamiq.types.cancellation import CanceledException, check_cancellation
 from dynamiq.types.llm_tool import Tool
 from dynamiq.types.streaming import (
     AgentReasoningEventMessageData,
     AgentToolData,
     AgentToolInputErrorEventMessageData,
     AgentToolResultEventMessageData,
+    InputStreamingTimeoutError,
     StreamingMode,
 )
 from dynamiq.utils import generate_uuid, serialize_files_in_value
@@ -88,7 +95,7 @@ class ToolCallArguments(BaseModel):
 class FinalAnswerArguments(BaseModel):
     thought: str = ""
     answer: str | dict | list
-    output_files: str = ""
+    output_files: str | list[str] = ""
 
     @field_validator("thought", mode="before")
     @classmethod
@@ -101,6 +108,13 @@ class FinalAnswerArguments(BaseModel):
         return v or ""
 
 
+CUT_OFF_REPLY_MESSAGE = (
+    "Your previous response was cut off at the output token limit, so it was incomplete and was not used. "
+    "Send less in one response: split long content across several tool calls (for example, write a file in "
+    "parts and append the rest)."
+)
+
+
 class FunctionCall(BaseModel):
     name: str
     arguments: dict = Field(default_factory=dict)
@@ -109,6 +123,8 @@ class FunctionCall(BaseModel):
     @classmethod
     def parse_arguments(cls, v: Any) -> Any:
         if isinstance(v, str):
+            if not v.strip():
+                return {}
             try:
                 return json.loads(v, strict=False)
             except json.JSONDecodeError:
@@ -177,6 +193,20 @@ class AgentState(BaseModel):
 UNKNOWN_TOOL_NAME = "unknown_tool"
 
 TOOL_ERROR_PREFIX = "[tool_error]"
+
+RUN_FAILING_TOOL_RESULT = "The tool failed with an error that ended the run."
+
+# Calls these leave open: a canceled call and a timed-out wait for a person are ended by the run that resumes,
+# and a hook that ends the run streams its own event.
+CALL_LEFT_OPEN = (CanceledException, InputStreamingTimeoutError, HookBlockedException)
+
+
+def is_sub_agent_hook_stop(error: Exception) -> bool:
+    """A sub-agent stopped by its own hook: that hook's event is on the sub-agent's run, not on this call.
+
+    Its stop reaches this agent rebuilt without a hook name, which a block by this agent's own hooks always has.
+    """
+    return isinstance(error, HookStopException) and error.hook is None
 
 
 def mark_tool_failure(content: str, success: Any) -> str:
@@ -267,6 +297,7 @@ class Agent(HistoryManagerMixin, BaseAgent):
     # Raw text of the most recent LLM call; kept so loop-level recovery
     # handlers can echo it back to the model after a parsing failure.
     _last_llm_output: str = PrivateAttr(default="")
+    _fixed_context_over_limit_warned: bool = PrivateAttr(default=False)
 
     @field_validator("response_format", mode="before")
     @classmethod
@@ -289,9 +320,7 @@ class Agent(HistoryManagerMixin, BaseAgent):
         """
         Define attribute initializers for cloning.
 
-        Ensures that cloned agents get fresh instances of:
-        - _tool_cache: Independent tool execution cache
-        - state: Independent AgentState to avoid race conditions in parallel execution
+        Ensures that cloned agents get a fresh AgentState, to avoid race conditions in parallel execution.
 
         Returns:
             Dictionary mapping attribute names to initializer functions
@@ -299,7 +328,6 @@ class Agent(HistoryManagerMixin, BaseAgent):
         base = super().get_clone_attr_initializers()
         base.update(
             {
-                "_tool_cache": lambda _: {},
                 "state": lambda _: AgentState(),
             }
         )
@@ -318,6 +346,7 @@ class Agent(HistoryManagerMixin, BaseAgent):
         self._streaming_tool_run_id = None
         self._streaming_tool_run_ids = []
         self._pending_fc_tool_call_ids: list[str] = []
+        self._fixed_context_over_limit_warned = False
 
     def log_reasoning(self, thought: str, action: str, action_input: str, loop_num: int) -> None:
         """
@@ -417,6 +446,14 @@ class Agent(HistoryManagerMixin, BaseAgent):
         return False
 
     @staticmethod
+    def _annotation_accepts_str(annotation: Any) -> bool:
+        if annotation is str:
+            return True
+        if get_origin(annotation) in (Union, types.UnionType):
+            return str in get_args(annotation)
+        return False
+
+    @staticmethod
     def _extract_basemodel(annotation: Any) -> type[BaseModel] | None:
         """Return the BaseModel subclass in an annotation (handles ``Model | None``), else None."""
         if isinstance(annotation, type) and issubclass(annotation, BaseModel):
@@ -440,7 +477,9 @@ class Agent(HistoryManagerMixin, BaseAgent):
         - **Free-form ``dict[str, Any]`` shipped as a JSON string.** Strict mode
           can't express an open object, so the provider converters send those
           fields as JSON-encoded strings. When the field is dict-typed and the
-          model supplied a JSON string, parse it back into a dict.
+          model supplied a JSON string, parse it back into a dict. A nested model
+          below a recursive one (a tree's children) is described as an open object
+          too, so it comes back the same way and is parsed for its model.
         - **``None`` for a non-nullable field.** Strict mode keeps every property in
           ``required`` and uses ``null`` as the "leave it at the default" signal. A
           field with a non-nullable default (``encoding: str = "utf-8"``) can't take
@@ -471,14 +510,19 @@ class Agent(HistoryManagerMixin, BaseAgent):
         both wire-encoding reversals apply at any depth.
         """
         if isinstance(value, str):
-            # Free-form dict shipped as a JSON string — parse it back.
-            if self._annotation_is_dict_like(annotation):
+            # Free-form dict shipped as a JSON string — parse it back. So is a nested model, unless the field also
+            # takes a string, which may then be meant as text.
+            nested_model = None if self._annotation_accepts_str(annotation) else self._extract_basemodel(annotation)
+            if nested_model is not None or self._annotation_is_dict_like(annotation):
                 stripped = value.strip()
                 if stripped.startswith("{") and stripped.endswith("}"):
                     try:
-                        return json.loads(stripped)
+                        parsed = json.loads(stripped)
                     except json.JSONDecodeError:
-                        pass  # leave as string; Pydantic will surface the error
+                        return value  # leave as string; Pydantic will surface the error
+                    if nested_model is not None and isinstance(parsed, dict):
+                        self._normalize_fields(nested_model.model_fields, parsed)
+                    return parsed
             return value
         if isinstance(value, dict):
             nested_model = self._extract_basemodel(annotation)
@@ -633,15 +677,9 @@ class Agent(HistoryManagerMixin, BaseAgent):
                     self.inference_mode = fallback
                     return self
 
-                params = get_supported_openai_params(model=model) or []
-                schema_ok = True
-                try:
-                    schema_ok = bool(supports_response_schema(model=model))
-                except Exception:
-                    schema_ok = True
-                if "response_format" not in params or not schema_ok:
+                if not self.llm.is_response_schema_supported:
                     logger.warning(
-                        "Agent: LiteLLM reports model '%s' may not fully support json_schema "
+                        "Agent: model '%s' may not fully support json_schema "
                         "structured output. Proceeding anyway; if it fails at runtime, switch "
                         "to inference_mode=InferenceMode.FUNCTION_CALLING or InferenceMode.XML.",
                         model,
@@ -756,6 +794,7 @@ class Agent(HistoryManagerMixin, BaseAgent):
                 name=resolved.name if resolved else tp["name"],
                 type=resolved.type if resolved else "unknown",
                 action_type=resolved.action_type.value if resolved and resolved.action_type else None,
+                id=resolved.id if resolved else None,
             )
             per_tool_reasoning.append(
                 AgentReasoningEventMessageData(
@@ -826,6 +865,7 @@ class Agent(HistoryManagerMixin, BaseAgent):
                 name=resolved.name if resolved else tool_name,
                 type=resolved.type if resolved else "unknown",
                 action_type=resolved.action_type.value if resolved and resolved.action_type else None,
+                id=resolved.id if resolved else None,
             )
             per_tool_summary.append(
                 AgentToolResultEventMessageData(
@@ -838,6 +878,8 @@ class Agent(HistoryManagerMixin, BaseAgent):
                     status=(
                         RunnableStatus.SKIP
                         if tp.get("tool_run_id") in self._blocked_tool_run_ids
+                        # A call with no result never started: an earlier one failed the run.
+                        or not (result_entry or tp.get("refused"))
                         else RunnableStatus.SUCCESS if result_entry.get("success") else RunnableStatus.FAILURE
                     ),
                 ).model_dump()
@@ -880,7 +922,14 @@ class Agent(HistoryManagerMixin, BaseAgent):
         """
         if self.inference_mode == InferenceMode.FUNCTION_CALLING:
             self._pending_fc_tool_call_ids = []
-            if "tool_calls" in dict[Any, Any](llm_result.output):
+            if not llm_result.output.get("tool_calls"):
+                # A reply without a function call stays in history: the correction that follows refers to
+                # it, and the model can resend it through provide_final_answer instead of rewriting it.
+                if llm_generated_output:
+                    self._prompt.messages.append(
+                        Message(role=MessageRole.ASSISTANT, content=llm_generated_output, static=True)
+                    )
+            else:
                 try:
                     tool_calls = llm_result.output["tool_calls"]
                     payload: list[dict] = []
@@ -916,6 +965,8 @@ class Agent(HistoryManagerMixin, BaseAgent):
                                 reasoning_content=llm_result.output.get("reasoning_content"),
                                 thinking_blocks=llm_result.output.get("thinking_blocks"),
                                 tool_calls=payload,
+                                # The model's reasoning before these calls, which the next call continues from.
+                                reasoning_details=llm_result.output.get("reasoning_details"),
                                 static=True,
                             )
                         )
@@ -965,7 +1016,7 @@ class Agent(HistoryManagerMixin, BaseAgent):
             )
             return None, None, None
 
-        if "Answer:" in llm_generated_output:
+        if parser.is_default_final_answer(llm_generated_output, self._is_tool_action):
             thought, final_answer, output_files_raw = parser.extract_default_final_answer(llm_generated_output)
             self._requested_output_files = self._parse_output_files_csv(output_files_raw)
             self.log_final_output(thought, final_answer, loop_num)
@@ -992,7 +1043,7 @@ class Agent(HistoryManagerMixin, BaseAgent):
             logger.info(f"Agent {self.name} - {self.id}: using function calling inference mode")
 
         if not llm_result.output.get("tool_calls"):
-            logger.error("Error: No function called.")
+            logger.warning(f"Agent {self.name} - {self.id}: the model replied without calling a function.")
             raise ActionParsingException(
                 "You must always respond by calling a function. "
                 "Call a tool function to continue, or call 'provide_final_answer' to finish.",
@@ -1164,12 +1215,17 @@ class Agent(HistoryManagerMixin, BaseAgent):
             return None, None, None
 
         try:
+            if xml_reply_has_action(llm_generated_output, self._is_tool_action) and not xml_reply_has_answer(
+                llm_generated_output
+            ):
+                # The only <answer> in a reply that calls a tool is text inside its thought or its tool input.
+                raise TagNotFoundError("The reply has no <answer> of its own.")
             parsed_data = XMLParser.parse(
                 llm_generated_output,
-                required_tags=["thought", "answer"],
-                optional_tags=["output", "output_files"],
+                required_tags=["answer"],
+                optional_tags=["thought", "output", "output_files"],
             )
-            thought = parsed_data.get("thought")
+            thought = parsed_data.get("thought", "")
             final_answer = parsed_data.get("answer")
 
             self._requested_output_files = self._parse_output_files_csv(parsed_data.get("output_files") or "")
@@ -1182,17 +1238,19 @@ class Agent(HistoryManagerMixin, BaseAgent):
             try:
                 parsed_data = XMLParser.parse(
                     llm_generated_output,
-                    required_tags=["thought", "action", "action_input"],
-                    optional_tags=["output"],
+                    required_tags=["action"],
+                    optional_tags=["thought", "action_input", "output"],
                     json_fields=["action_input"],
                 )
-                thought = parsed_data.get("thought")
+                thought = parsed_data.get("thought", "")
                 action = parsed_data.get("action")
-                action_input = parsed_data.get("action_input")
+                action_input = parsed_data.get("action_input", {})
+                if action and not self.tool_by_names.get(self.sanitize_tool_name(action)):
+                    action, action_input = self._unnest_xml_action(action, action_input)
                 self.log_reasoning(thought, action, action_input, loop_num)
                 return thought, action, action_input
             except JSONParsingError as e:
-                logger.error(f"XMLParser: Invalid JSON in action_input: {e}")
+                logger.warning(f"XMLParser: Invalid JSON in action_input: {e}")
                 raise ActionParsingException(
                     "The <action_input> value must be valid JSON. Put the whole JSON on one line; "
                     'use \\n for newlines inside strings and \\" for quotes. '
@@ -1200,7 +1258,7 @@ class Agent(HistoryManagerMixin, BaseAgent):
                     recoverable=True,
                 )
             except ParsingError as e:
-                logger.error(f"XMLParser: Empty or invalid XML response for action parsing: {e}")
+                logger.warning(f"XMLParser: Empty or invalid XML response for action parsing: {e}")
                 raise ActionParsingException(
                     "The previous response was empty or invalid. "
                     "Provide <thought> with either <action>/<action_input> or <answer>.",
@@ -1208,11 +1266,37 @@ class Agent(HistoryManagerMixin, BaseAgent):
                 )
 
         except ParsingError as e:
-            logger.error(f"XMLParser: Empty or invalid XML response: {e}")
+            logger.warning(f"XMLParser: Empty or invalid XML response: {e}")
             raise ActionParsingException(
                 "The previous response was empty or invalid. " "Please provide the required XML tags.",
                 recoverable=True,
             )
+
+    def _is_tool_action(self, action: str) -> bool:
+        """Whether the action a reply names is one of the agent's tools, as its parsing resolves it."""
+        name = self._unnest_xml_action(action.strip(), None)[0]
+        return bool(self.tool_by_names.get(self.sanitize_tool_name(name)))
+
+    def _unnest_xml_action(self, action: str, action_input: Any) -> tuple[str, Any]:
+        """Read the tool from an action some models (e.g. Amazon Nova) wrap in extra elements.
+
+        ``<action><tool>input</tool></action>`` with no ``<action_input>`` takes the element's JSON, or its
+        child elements as a dict, as the input; an action whose name is a known tool once its tags are
+        removed, such as ``<action>tool``, keeps its own input. Anything else is returned unchanged.
+        """
+        text = html.unescape(action)
+        bare = re.sub(r"</?[\w.-]+>", "", text).strip()
+        if bare != text.strip() and self.tool_by_names.get(self.sanitize_tool_name(bare)):
+            return bare, action_input
+        nested = re.fullmatch(r"\s*<([\w.-]+)>(.*)</\1>\s*", text, re.DOTALL)
+        if action_input or not nested or not self.tool_by_names.get(self.sanitize_tool_name(nested.group(1))):
+            return action, action_input
+        body = nested.group(2).strip()
+        try:
+            return nested.group(1), json.loads(body) if body else {}
+        except json.JSONDecodeError:
+            fields = re.findall(r"<([\w.-]+)>(.*?)</\1>", body, re.DOTALL)
+            return (nested.group(1), {k: v.strip() for k, v in fields}) if fields else (action, action_input)
 
     def _setup_stop_sequences(self) -> None:
         """Configure LLM stop sequences based on the current inference mode."""
@@ -1236,12 +1320,22 @@ class Agent(HistoryManagerMixin, BaseAgent):
         """
         # Reflect a run-time borrowed shared sandbox (tools/env attached after the init-time build).
         self._sync_react_prompt_for_shared_sandbox()
+        tools = self._runtime_tools
         system_message = Message(
             role=MessageRole.SYSTEM,
             content=self.generate_prompt(
                 tools_name=self.tool_names,
                 tool_description=self.tool_description,
-                input_formats=schema_generator.generate_input_formats(self._runtime_tools, self.sanitize_tool_name),
+                input_formats=schema_generator.generate_input_formats(
+                    tools, self.sanitize_tool_name, offered_names=self._offered_tool_names(tools)
+                ),
+                tool_description_overflow=(
+                    schema_generator.function_description_overflow(
+                        tools, self.sanitize_tool_name, offered_names=self._offered_tool_names(tools)
+                    )
+                    if self.inference_mode == InferenceMode.FUNCTION_CALLING
+                    else ""
+                ),
             ),
             static=True,
         )
@@ -1307,7 +1401,7 @@ class Agent(HistoryManagerMixin, BaseAgent):
         tool_run_id: str | None = None,
         **kwargs,
     ) -> tuple[Any, list, bool, bool, dict | None]:
-        """Execute a single tool with caching support.
+        """Execute a single tool.
 
         Args:
             update_run_depends: Whether to update self._run_depends. Set to False for parallel execution.
@@ -1345,6 +1439,7 @@ class Agent(HistoryManagerMixin, BaseAgent):
             name=tool.name,
             type=tool.type,
             action_type=tool.action_type.value if tool.action_type else None,
+            id=tool.id,
         )
 
         self._stream_agent_event(
@@ -1360,16 +1455,31 @@ class Agent(HistoryManagerMixin, BaseAgent):
             config,
             **kwargs,
         )
+        result_streamed = False
         try:
             check_cancellation(config)
             if isinstance(tool, ContextManagerTool):
-                tool_result = None
                 to_summarize, to_preserve = self._split_history()
+                pending_ids = set(self._current_tool_call_ids())
+                if not to_preserve and to_summarize and pending_ids:
+                    # The assistant message carrying this call stays, with what follows it (such as the stub reply
+                    # to a provide_final_answer in the same batch): the replies to its tool calls follow it, and a
+                    # reply whose call was summarized away is dropped before the request is sent.
+                    start = next(
+                        (
+                            index
+                            for index in range(len(to_summarize) - 1, -1, -1)
+                            if pending_ids & {call.get("id") for call in to_summarize[index].tool_calls or []}
+                        ),
+                        len(to_summarize) - 1,
+                    )
+                    to_summarize, to_preserve = to_summarize[:start], [m.model_copy() for m in to_summarize[start:]]
                 if not to_summarize:
                     logger.info(f"Agent {self.name} - {self.id}: Nothing to summarize, skipping context compaction.")
                     skip_message = (
                         "Nothing was summarized because the conversation history is small enough to fit in context."
                     )
+                    result_streamed = True
                     self._stream_agent_event(
                         AgentToolResultEventMessageData(
                             tool_run_id=tool_run_id,
@@ -1390,16 +1500,14 @@ class Agent(HistoryManagerMixin, BaseAgent):
                 to_summarize = self._run_hooks(HookPoint.BEFORE_MODEL, to_summarize, config, **kwargs).value
                 tool_input = {**(action_input if isinstance(action_input, dict) else {}), "messages": to_summarize}
             else:
-                tool_cache_entry = ToolCacheEntry(action=action, action_input=action_input)
-                tool_result = self._tool_cache.get(tool_cache_entry, None)
                 tool_input = action_input
 
             delegate_final = self._should_delegate_final(tool, action_input)
 
+            # Every call runs, including one identical to an earlier call: tools are not assumed
+            # idempotent, and a shell, file or query result can change between two identical calls.
             dependency: dict | None = None
-            if not tool_result:
-                tool_kwargs = kwargs.copy()
-
+            try:
                 run_tool_result = self._run_tool(
                     tool,
                     tool_input,
@@ -1409,17 +1517,20 @@ class Agent(HistoryManagerMixin, BaseAgent):
                     collect_dependency=collect_dependency,
                     is_parallel=is_parallel,
                     tool_run_id=tool_run_id,
-                    **tool_kwargs,
+                    **kwargs,
                 )
-                if collect_dependency:
-                    tool_result, tool_files, tool_output_meta, dependency = run_tool_result
-                else:
-                    tool_result, tool_files, tool_output_meta = run_tool_result
-
+            except InputStreamingTimeoutError:
+                # An approval nobody answered in time pauses the run; it is not a summarizer failure.
+                raise
+            except (ValueError, RecoverableAgentException) as e:
+                # A call the tool rejects for its input is for the model to correct, with the history intact.
+                if not isinstance(tool, ContextManagerTool) or not self._accepts_input(tool, tool_input):
+                    raise
+                run_tool_result = self._summary_failure_fallback(e, len(to_summarize), collect_dependency)
+            if collect_dependency:
+                tool_result, tool_files, tool_output_meta, dependency = run_tool_result
             else:
-                logger.info(f"Agent {self.name} - {self.id}: Cached output of {action} found.")
-                tool_result, tool_output_meta = tool_result
-                tool_files = []
+                tool_result, tool_files, tool_output_meta = run_tool_result
 
             if delegate_final:
                 self.log_final_output(thought, tool_result, loop_num)
@@ -1431,6 +1542,7 @@ class Agent(HistoryManagerMixin, BaseAgent):
                     elif live_filter and isinstance(tool_result, str):
                         shown_result = live_filter.mask_all(tool_result)
                 # Stream tool result (with files) before streaming final answer
+                result_streamed = True
                 self._stream_agent_event(
                     AgentToolResultEventMessageData(
                         tool_run_id=tool_run_id,
@@ -1464,7 +1576,7 @@ class Agent(HistoryManagerMixin, BaseAgent):
                     preserved=to_preserve,
                 )
 
-            # Stream the result
+            result_streamed = True
             self._stream_agent_event(
                 AgentToolResultEventMessageData(
                     tool_run_id=tool_run_id,
@@ -1524,6 +1636,58 @@ class Agent(HistoryManagerMixin, BaseAgent):
             )
             return error_message, [], False, False, None
 
+        except Exception as error:
+            if result_streamed or (isinstance(error, CALL_LEFT_OPEN) and not is_sub_agent_hook_stop(error)):
+                raise
+            # The call still gets its end event, without the error's text: no AFTER_TOOL hook has seen it, so it
+            # could show what a hook would have masked.
+            try:
+                self._stream_agent_event(
+                    AgentToolResultEventMessageData(
+                        tool_run_id=tool_run_id,
+                        name=tool.name,
+                        tool=tool_data,
+                        input=action_input,
+                        result=RUN_FAILING_TOOL_RESULT,
+                        files=[],
+                        loop_num=loop_num,
+                        output={},
+                        status=RunnableStatus.FAILURE,
+                    ),
+                    "tool",
+                    config,
+                    **kwargs,
+                )
+            except Exception as stream_error:
+                # The run fails with the tool's error, not with the stream's.
+                logger.error(f"Failed to stream the end of tool call {tool_run_id}: {stream_error}")
+            raise
+
+    @staticmethod
+    def _accepts_input(tool: Node, tool_input: Any) -> bool:
+        try:
+            tool.input_schema.model_validate(tool_input)
+        except ValidationError:
+            return False
+        return True
+
+    def _summary_failure_fallback(self, error: Exception, dropped: int, collect_dependency: bool) -> tuple:
+        """What compaction does when no summary could be generated: drop the messages instead of ending the run.
+
+        The summarizer can fail or keep returning nothing (a provider outage, a reasoning model or a safety
+        filter answering with empty content). The messages it was given are removed with a note in their
+        place; the original request and the preserved recent messages are kept as after any compaction.
+        Returns the shape ``_run_tool`` returns.
+        """
+        logger.warning(
+            f"Agent {self.name} - {self.id}: context compaction could not generate a summary, so the "
+            f"{dropped} oldest messages are dropped instead. Error: {error}"
+        )
+        result = "The conversation history could not be summarized, so its oldest messages were removed."
+        summary = f"[{dropped} earlier messages were removed to fit the context window; no summary could be generated.]"
+        meta = {"summary": summary}
+        return (result, [], meta, None) if collect_dependency else (result, [], meta)
+
     def _add_observation(self, tool_result: Any) -> None:
         """Add observation to prompt.
 
@@ -1531,7 +1695,9 @@ class Agent(HistoryManagerMixin, BaseAgent):
             tool_result: The result from the tool execution.
         """
         observation = f"Observation: {tool_result}\n"
-        self._prompt.messages.append(Message(role=MessageRole.USER, content=observation, static=True))
+        self._prompt.messages.append(
+            Message(role=MessageRole.USER, content=observation, static=True, metadata={TOOL_OUTPUT_METADATA_KEY: True})
+        )
 
     def _unanswered_tool_call_ids(self) -> list[str]:
         """Recover tool_call ids from history that still have no ``role: tool`` reply.
@@ -1612,6 +1778,41 @@ class Agent(HistoryManagerMixin, BaseAgent):
             return
         self._add_observation(mark_tool_failure(str(tool_result), success) if success is False else tool_result)
 
+    def _repair_parallel_input(self, action_input: Any) -> Any:
+        """The batch in the shape ParallelToolCallsInputSchema takes, from the shapes models also write.
+
+        A bare list of calls; "arguments" or "parameters" for "input"; a tool's arguments written next to "name";
+        "input" as a JSON string, or as a plain string for a tool with one required parameter.
+        """
+        if isinstance(action_input, list):
+            action_input = {"tools": action_input}
+        if not isinstance(action_input, dict) or not isinstance(action_input.get("tools"), list):
+            return action_input
+        tools = []
+        for item in action_input["tools"]:
+            if not isinstance(item, dict):
+                tools.append(item)
+                continue
+            item = dict(item)
+            for alias in ("arguments", "parameters", "args"):
+                if alias in item and "input" not in item:
+                    item["input"] = item.pop(alias)
+            tool_input = item.get("input", {})
+            if isinstance(tool_input, str):
+                try:
+                    tool_input = json.loads(tool_input, strict=False)
+                except json.JSONDecodeError:
+                    tool = self.tool_by_names.get(self.sanitize_tool_name(str(item.get("name", ""))))
+                    required = [n for n, f in tool.input_schema.model_fields.items() if f.is_required()] if tool else []
+                    if len(required) == 1:
+                        tool_input = {required[0]: tool_input}
+            flattened = {k: item.pop(k) for k in list(item) if k not in ToolCallItem.model_fields}
+            if isinstance(tool_input, dict):
+                tool_input = {**flattened, **tool_input}
+            item["input"] = tool_input
+            tools.append(item)
+        return {**action_input, "tools": tools}
+
     def _validate_parallel_tool_input(self, action_input: Any) -> list[dict[str, Any]] | None:
         """Validate and parse parallel tool input schema.
 
@@ -1624,11 +1825,11 @@ class Agent(HistoryManagerMixin, BaseAgent):
             list: Validated tools list, or None if validation failed
         """
         try:
-            validated = ParallelToolCallsInputSchema.model_validate(action_input).model_dump()
-            return validated["tools"]
+            validated = ParallelToolCallsInputSchema.model_validate(self._repair_parallel_input(action_input))
+            return validated.model_dump()["tools"]
         except Exception as e:
             error_message = f"Invalid parallel tool input: {e}"
-            logger.error(error_message)
+            logger.warning(error_message)
             # Emitted, not added as a bare observation: every id in the batch needs a reply.
             self._emit_tool_observations(error_message, success=False)
             return None
@@ -1686,18 +1887,15 @@ class Agent(HistoryManagerMixin, BaseAgent):
                 - action_input: The tool input to use
                 - skipped_tools: List of tool names that were skipped
         """
-        # Get ContextManagerTool names
         context_manager_names = {
             self.sanitize_tool_name(t.name) for t in self.tools if isinstance(t, ContextManagerTool)
         }
 
-        # Check if ContextManagerTool is in a parallel tool list
         if isinstance(action_input, list):
             for tool_data in action_input:
                 if isinstance(tool_data, dict):
                     tool_name = self.sanitize_tool_name(tool_data.get("name", ""))
                     if tool_name in context_manager_names:
-                        # Collect names of other tools that will be skipped
                         skipped_tools = [
                             td.get("name", "unknown")
                             for td in action_input
@@ -1710,7 +1908,6 @@ class Agent(HistoryManagerMixin, BaseAgent):
                         )
                         return True, tool_data.get("name", ""), tool_data.get("input", {}), skipped_tools
         elif isinstance(action, str) and self.sanitize_tool_name(action) in context_manager_names:
-            # Single tool mode - ContextManagerTool detected, no tools skipped
             return True, action, action_input, []
 
         return False, action, action_input, []
@@ -1749,13 +1946,10 @@ class Agent(HistoryManagerMixin, BaseAgent):
                 if action_input is None:
                     return None
 
-            # Check if ContextManagerTool is in the action - if so, skip parallel mode
             skip_parallel, action, action_input, skipped_tools = self._should_skip_parallel_mode(action, action_input)
 
-            # Handle XML parallel mode (only for multiple tools, not for ContextManagerTool)
             tools_data = action_input if isinstance(action_input, list) else [action_input]
 
-            # Check subagent invocation limits before executing
             subagent_error = self._check_subagent_limits(tools_data, action)
             if subagent_error:
                 # Emitted, not added as a bare observation: every id in the batch needs a reply.
@@ -1803,8 +1997,6 @@ class Agent(HistoryManagerMixin, BaseAgent):
 
             self._emit_tool_observations(tool_result, ordered_results, success=tool_success)
 
-        # else: No action or no tools available - no reasoning to stream
-
         return None
 
     def _run_react_llm_step(self, config: RunnableConfig | None, loop_num: int, **kwargs) -> ReactStep:
@@ -1837,6 +2029,7 @@ class Agent(HistoryManagerMixin, BaseAgent):
                 and fc_tools
                 and "tool_choice" not in kwargs
                 and getattr(self.llm, "tool_choice", None) is None
+                and self.llm.supports_forced_tool_choice()
             ):
                 forced_tool_choice = "required"
             llm_result = self._run_llm(
@@ -1861,6 +2054,15 @@ class Agent(HistoryManagerMixin, BaseAgent):
             llm_generated_output = streaming_callback.accumulated_content
         else:
             llm_generated_output = llm_result.output.get("content", "")
+        if self.inference_mode == InferenceMode.DEFAULT and llm_generated_output:
+            llm_generated_output = parser.normalize_default_labels(llm_generated_output, self._is_tool_action)
+            cut = parser.cut_default_reply_at_observation(llm_generated_output, self._is_tool_action)
+            if cut != llm_generated_output:
+                logger.warning(
+                    f"Agent {self.name} - {self.id}: model wrote its own Observation after the action; "
+                    "keeping only the action."
+                )
+                llm_generated_output = cut
         if self.inference_mode == InferenceMode.XML and llm_generated_output:
             # Drop fabricated trailing <output> blocks so history and parsing see only the real step.
             first_block = self._first_output_block(llm_generated_output)
@@ -1870,6 +2072,12 @@ class Agent(HistoryManagerMixin, BaseAgent):
                     "keeping only the first block and dropping the rest."
                 )
                 llm_generated_output = first_block
+            without_answer = drop_answer_after_xml_action(llm_generated_output, self._is_tool_action)
+            if without_answer != llm_generated_output:
+                logger.warning(
+                    f"Agent {self.name} - {self.id}: model wrote an <answer> after its <action>; running the action."
+                )
+                llm_generated_output = without_answer
         self._last_llm_output = llm_generated_output
 
         llm_reasoning = (
@@ -1877,25 +2085,55 @@ class Agent(HistoryManagerMixin, BaseAgent):
         )
         logger.debug(f"Agent {self.name} - {self.id}: Loop {loop_num}, reasoning:\n{llm_reasoning}...")
 
-        # Append assistant message to conversation history BEFORE parsing
-        # This ensures the LLM can see its own output during error recovery
+        # Append BEFORE parsing so the LLM can see its own output during error recovery.
         self._append_assistant_message(llm_result, llm_generated_output)
 
-        # Parse LLM output based on inference mode
-        match self.inference_mode:
-            case InferenceMode.DEFAULT:
-                result = self._handle_default_mode(llm_generated_output, loop_num)
-            case InferenceMode.FUNCTION_CALLING:
-                result = self._handle_function_calling_mode(llm_result, loop_num)
-            case InferenceMode.STRUCTURED_OUTPUT:
-                result = self._handle_structured_output_mode(llm_generated_output, loop_num)
-            case InferenceMode.XML:
-                result = self._handle_xml_mode(llm_generated_output, loop_num, config, **kwargs)
+        cut_off = llm_result.output.get("finish_reason") == "length"
+        try:
+            match self.inference_mode:
+                case InferenceMode.DEFAULT:
+                    result = self._handle_default_mode(llm_generated_output, loop_num)
+                case InferenceMode.FUNCTION_CALLING:
+                    result = self._handle_function_calling_mode(llm_result, loop_num)
+                case InferenceMode.STRUCTURED_OUTPUT:
+                    result = self._handle_structured_output_mode(llm_generated_output, loop_num)
+                case InferenceMode.XML:
+                    result = self._handle_xml_mode(llm_generated_output, loop_num, config, **kwargs)
+        except (ActionParsingException, ParsingError) as e:
+            # A reply cut off inside its action fails to parse; saying why gets a shorter reply next time.
+            if cut_off:
+                raise ActionParsingException(CUT_OFF_REPLY_MESSAGE, recoverable=True) from e
+            raise
 
-        # Resolve the parsed result into a ReactStep.
+        # A cut-off action runs only if it is complete. Function calling parses a cut-off call's partial arguments,
+        # and XML reads an action without <action_input> as one that takes none; a DEFAULT or structured reply
+        # that ran on past a complete action parses as that action.
+        incomplete = self.inference_mode == InferenceMode.FUNCTION_CALLING or (
+            self.inference_mode == InferenceMode.XML and "</action_input>" not in (llm_generated_output or "").lower()
+        )
+        if cut_off and incomplete and result[1] not in (None, "final_answer"):
+            raise ActionParsingException(CUT_OFF_REPLY_MESSAGE, recoverable=True)
+
         if result[1] == "final_answer":
             self._resolve_requested_output_files(strict=True)
             final_answer = result[2]
+            if (
+                self.inference_mode == InferenceMode.DEFAULT
+                and streaming_callback
+                and not streaming_callback._answer_started
+                and final_answer
+                and not self._buffers_final_answer()
+            ):
+                # The stream reads labels as the model wrote them, so it carried no answer written under a label
+                # that had to be normalized first, such as "### Answer" or "answer:".
+                live_filter = self._live_answer_filter()
+                self.stream_content(
+                    content=live_filter.mask_all(final_answer) if live_filter else final_answer,
+                    source=self.name,
+                    step="answer",
+                    config=config,
+                    **kwargs,
+                )
             if self.response_format is not None:
                 final_answer = self._coerce_to_response_format(final_answer)
             return ReactStep(kind="final_answer", final_answer=final_answer)
@@ -2052,8 +2290,9 @@ class Agent(HistoryManagerMixin, BaseAgent):
                 elif self.inference_mode == InferenceMode.FUNCTION_CALLING:
                     extra_guidance = (
                         "You MUST respond by calling a function — never plain text. "
-                        "Call a tool with 'thought' and 'action_input', "
-                        "or call 'provide_final_answer' with 'thought' and 'answer' to finish."
+                        "Call a tool with 'thought' and the tool's parameters as its arguments, "
+                        "or call 'provide_final_answer' with 'thought' and 'answer' to finish. "
+                        "If your last reply was the final answer, send it through 'provide_final_answer'."
                     )
 
                 self._append_recovery_instruction(
@@ -2117,6 +2356,17 @@ class Agent(HistoryManagerMixin, BaseAgent):
             return
 
         if self.is_token_limit_exceeded():
+            if self.is_fixed_context_over_limit():
+                if not self._fixed_context_over_limit_warned:
+                    logger.warning(
+                        f"Agent {self.name} - {self.id}: the system prompt and tool schemas alone exceed the "
+                        "summarization limit, so only the history beyond max_preserved_tokens is summarized. "
+                        "Raise max_token_context_length or context_usage_ratio, or give the agent fewer tools."
+                    )
+                    self._fixed_context_over_limit_warned = True
+                to_summarize, _ = self._split_history()
+                if not to_summarize:
+                    return
             logger.info(
                 f"Agent {self.name} - {self.id}: Token limit exceeded. Automatically invoking Context Manager Tool."
             )
@@ -2139,14 +2389,27 @@ class Agent(HistoryManagerMixin, BaseAgent):
             )
 
     @staticmethod
-    def _parse_output_files_csv(raw: str) -> list[str]:
-        """Parse a comma-separated string of file paths into a list.
+    def _parse_output_files_csv(raw: str | list | tuple | None) -> list[str]:
+        """Parse a comma-separated string of file paths, or a list of them, into a list.
 
         Strips whitespace from each entry and drops empty entries.
         """
+        if isinstance(raw, (list, tuple)):
+            return [str(p).strip() for p in raw if str(p).strip()]
         if not raw or not raw.strip():
             return []
         return [p.strip() for p in raw.split(",") if p.strip()]
+
+    @staticmethod
+    def _output_file_candidates(path: str) -> list[str]:
+        """Spellings of a requested output path to look up, the path as given first.
+
+        The prompt asks for absolute paths while file store keys are relative, so ``/out/a.md`` and
+        ``./out/a.md`` also try ``out/a.md``; a bare file name at the root is the last resort.
+        """
+        normalized = posixpath.normpath(path)
+        candidates = [path, normalized, normalized.lstrip("/"), path.rsplit("/", 1)[-1]]
+        return list(dict.fromkeys(c for c in candidates if c and c != "."))
 
     def _resolve_requested_output_files(self, *, strict: bool = True) -> None:
         """Resolve ``_requested_output_files`` against the file backend.
@@ -2167,13 +2430,11 @@ class Agent(HistoryManagerMixin, BaseAgent):
         resolved: list[str] = []
         file_not_found: list[str] = []
         for f in self._requested_output_files:
-            basename = f.rsplit("/", 1)[-1]
-            if file_backend.exists(f):
-                resolved.append(f)
-            elif f != basename and file_backend.exists(basename):
-                resolved.append(basename)
-            else:
+            found = next((c for c in self._output_file_candidates(f) if file_backend.exists(c)), None)
+            if found is None:
                 file_not_found.append(f)
+            elif found not in resolved:
+                resolved.append(found)
 
         if file_not_found and strict:
             raise OutputFileNotFoundError(f"File not found: {file_not_found}.", recoverable=True)
@@ -2284,10 +2545,11 @@ class Agent(HistoryManagerMixin, BaseAgent):
                 self.delegation_allowed,
                 self.sanitize_tool_name,
                 response_format=self.response_format,
+                offered_names=self._offered_tool_names(tools),
             )
         elif self.inference_mode == InferenceMode.STRUCTURED_OUTPUT:
             response_format = schema_generator.generate_structured_output_schemas(
-                tools, self.sanitize_tool_name, self.delegation_allowed
+                tools, self.sanitize_tool_name, self.delegation_allowed, offered_names=self._offered_tool_names(tools)
             )
         return fc_tools, response_format
 
@@ -2299,20 +2561,23 @@ class Agent(HistoryManagerMixin, BaseAgent):
 
     def _init_prompt_blocks(self):
         """Initialize the prompt blocks required for the ReAct strategy."""
-        # Generate inference-mode schemas
+        offered = self._offered_tools(self.tools)
         if self.inference_mode == InferenceMode.FUNCTION_CALLING:
             self._tools = schema_generator.generate_function_calling_schemas(
-                self._offered_tools(self.tools),
+                offered,
                 self.delegation_allowed,
                 self.sanitize_tool_name,
                 response_format=self.response_format,
+                offered_names=self._offered_tool_names(offered),
             )
         elif self.inference_mode == InferenceMode.STRUCTURED_OUTPUT:
             self._response_format = schema_generator.generate_structured_output_schemas(
-                self._offered_tools(self.tools), self.sanitize_tool_name, self.delegation_allowed
+                offered,
+                self.sanitize_tool_name,
+                self.delegation_allowed,
+                offered_names=self._offered_tool_names(offered),
             )
 
-        # Build the entire prompt in one call
         model_name = getattr(self.llm, "model", None)
         response_format_schema = (
             schema_generator.unwrap_response_format(self.response_format) if self.response_format is not None else None
@@ -2535,18 +2800,36 @@ class Agent(HistoryManagerMixin, BaseAgent):
         # to a different tool. Only execution skips them.
         executable = [tp for tp in prepared_tools if not tp.get("refused")]
 
+        # A run-failing error is held until the batch has streamed its end.
+        run_failures: list[Exception] = []
+
         def _execute_single_tool_to_result(tool_payload: dict[str, Any], **extra) -> dict[str, Any]:
             """Execute a single tool and wrap the result as a dict."""
-            tool_result, tool_files, is_delegated, success, dependency = self._execute_single_tool(
-                tool_payload["name"],
-                tool_payload["input"],
-                tool_payload.get("thought") or thought or "",
-                loop_num,
-                config,
-                collect_dependency=True,
-                **extra,
-                **kwargs,
-            )
+            try:
+                tool_result, tool_files, is_delegated, success, dependency = self._execute_single_tool(
+                    tool_payload["name"],
+                    tool_payload["input"],
+                    tool_payload.get("thought") or thought or "",
+                    loop_num,
+                    config,
+                    collect_dependency=True,
+                    **extra,
+                    **kwargs,
+                )
+            except Exception as e:
+                if isinstance(e, CALL_LEFT_OPEN) and not is_sub_agent_hook_stop(e):
+                    # The batch stays open with this call, and the run still fails with the error that came first.
+                    if run_failures:
+                        raise run_failures[0]
+                    raise
+                run_failures.append(e)
+                tool_result, tool_files, is_delegated, success, dependency = (
+                    RUN_FAILING_TOOL_RESULT,
+                    [],
+                    False,
+                    False,
+                    None,
+                )
             return {
                 "order": tool_payload["order"],
                 "tool_call_id": tool_payload.get("tool_call_id"),
@@ -2583,7 +2866,6 @@ class Agent(HistoryManagerMixin, BaseAgent):
                     )
                     logger.info(f"Agent {self.name} - {self.id}: running sequentially ({reason}): {seq_names}")
 
-                # Phase 1: run parallel-eligible tools concurrently
                 if len(parallel_group) > 1:
                     # Bounded: the model decides how many tools to call, not thread count.
                     max_workers = min(len(parallel_group), self.max_parallel_tool_calls)
@@ -2606,7 +2888,8 @@ class Agent(HistoryManagerMixin, BaseAgent):
                             future_map[future] = tool_payload
 
                         for future in as_completed(future_map.keys()):
-                            check_cancellation(config)
+                            if not run_failures:
+                                check_cancellation(config)
                             all_results.append(future.result())
                 elif len(parallel_group) == 1:
                     all_results.append(
@@ -2624,8 +2907,9 @@ class Agent(HistoryManagerMixin, BaseAgent):
                     if parallel_deps:
                         self._run_depends = parallel_deps
 
-                # Phase 2: run sequential-only tools one-by-one
                 for tool_payload in sequential_group:
+                    if run_failures:
+                        break
                     check_cancellation(config)
                     all_results.append(
                         _execute_single_tool_to_result(
@@ -2635,9 +2919,18 @@ class Agent(HistoryManagerMixin, BaseAgent):
                         )
                     )
 
-                self._stream_batch_tool_result_event(
-                    batch_tool_run_id, prepared_tools, all_results, loop_num, config, **kwargs
-                )
+                try:
+                    self._stream_batch_tool_result_event(
+                        batch_tool_run_id, prepared_tools, all_results, loop_num, config, **kwargs
+                    )
+                except Exception as stream_error:
+                    if not run_failures:
+                        raise
+                    # The run fails with the tool's error, not with the stream's.
+                    logger.error(f"Failed to stream the end of tool batch {batch_tool_run_id}: {stream_error}")
+
+            if run_failures:
+                raise run_failures[0]
 
         observation_parts: list[str] = []
         aggregated_files: dict[str, Any] = {}

@@ -1,11 +1,13 @@
 import asyncio
+import sys
 import threading
+from collections import deque
 from enum import Enum
 from queue import Queue
-from typing import TYPE_CHECKING, Any, AsyncIterator, Iterator
+from typing import TYPE_CHECKING, Any, AsyncIterator, Callable, Iterator
 
 from dynamiq.callbacks import BaseCallbackHandler
-from dynamiq.callbacks.base import get_run_id
+from dynamiq.callbacks.base import get_run_id, reads_stream_serialization_only
 from dynamiq.callbacks.inner_thoughts_extractor import JSONInnerThoughtsExtractor
 from dynamiq.callbacks.json_string_decoder import JSONStringDecoder
 from dynamiq.types.streaming import (
@@ -25,6 +27,8 @@ if TYPE_CHECKING:
 
 
 FINAL_ANSWER_FUNCTION_NAME = "provide_final_answer"
+# Characters held back from the end of the buffer, so a tag split across two chunks is not streamed as text. It must
+# be at least as long as the longest tag, "</action_input>".
 TAIL_GUARD_SIZE = 16
 STREAMING_SEGMENT_SIZE = 8
 FIND_JSON_FIELD_MAX_OFFSET = 64
@@ -127,6 +131,7 @@ class StreamingQueueCallbackHandler(BaseStreamingCallbackHandler):
         """
         self.done_event.clear()
 
+    @reads_stream_serialization_only
     def on_node_execute_stream(
         self, serialized: dict[str, Any], chunk: dict[str, Any] | None = None, **kwargs: Any
     ) -> None:
@@ -286,6 +291,18 @@ class StreamingIteratorCallbackHandler(StreamingQueueCallbackHandler):
         yield from self._iterator
 
 
+class _ConsumerBoundQueue(asyncio.Queue):
+    """An asyncio.Queue that reports the loop of its first reader, so a handler built outside a loop can bind to it."""
+
+    def __init__(self, on_read: Callable[[], None]) -> None:
+        super().__init__()
+        self._on_read = on_read
+
+    async def get(self):
+        self._on_read()
+        return await super().get()
+
+
 class AsyncStreamingIteratorCallbackHandler(StreamingQueueCallbackHandler):
     """Callback handler for streaming events using an async iterator."""
 
@@ -300,36 +317,119 @@ class AsyncStreamingIteratorCallbackHandler(StreamingQueueCallbackHandler):
         Args:
             queue (asyncio.Queue | None): Queue for streaming events.
             done_event (asyncio.Event | None): Event to signal completion.
-            loop (asyncio.AbstractEventLoop | None): Event loop.
+            loop (asyncio.AbstractEventLoop | None): Event loop the consumer runs in. Defaults to the running loop,
+                else the loop set for this thread; with neither, the handler binds to the loop that first reads from it.
         """
+        self._loop_lock = threading.Lock()
+        self._pending: deque[StreamingEventMessage] = deque()
+        # True from binding until the held events that did not fit are all in the queue; events sent meanwhile are held.
+        self._replaying = False
+        self._replay_task: asyncio.Task | None = None
+        # Puts scheduled on the loop that have not run yet. While any has not, a put from the loop's thread queues
+        # behind them rather than going in directly, so events keep their send order.
+        self._scheduled_puts = 0
         if queue is None:
-            queue = asyncio.Queue()
+            queue = _ConsumerBoundQueue(on_read=self._bind_to_consumer_loop)
         if done_event is None:
             done_event = asyncio.Event()
         super().__init__(queue, done_event)
         self._iterator = self._iter_queue_events()
-        self.loop = loop or self._current_event_loop()
+        self.loop = loop or self._configured_loop()
 
     @staticmethod
-    def _current_event_loop() -> asyncio.AbstractEventLoop:
-        """The running or set event loop, creating one in the main thread when there is none.
+    def _configured_loop() -> asyncio.AbstractEventLoop | None:
+        """The loop running in this thread, else the open loop set for it, without creating one.
 
-        Python 3.14 made `asyncio.get_event_loop()` raise in the main thread when no loop is set, where earlier versions
-        created and set one. This keeps the earlier behavior so a handler built before its loop starts works the same on
-        every version.
+        A loop set with `asyncio.set_event_loop()` is the one a caller runs later with `run_until_complete()`, so the
+        handler keeps using it, as it always has. Before Python 3.14 `asyncio.get_event_loop()` creates a loop in the
+        main thread when none is set, so the set one is read from the policy instead.
         """
         try:
-            return asyncio.get_event_loop()
+            return asyncio.get_running_loop()
         except RuntimeError:
-            if threading.current_thread() is not threading.main_thread():
+            pass
+        if sys.version_info >= (3, 14):
+            try:
+                loop = asyncio.get_event_loop()
+            except RuntimeError:
+                return None
+        else:
+            loop = getattr(getattr(asyncio.get_event_loop_policy(), "_local", None), "_loop", None)
+        return None if loop is None or loop.is_closed() else loop
+
+    def _bind_to_consumer_loop(self) -> None:
+        """Bind to the loop reading the handler, if none was known at construction, and deliver what was held.
+
+        A handler built with no loop running or set, `handler = ...; asyncio.run(consume(handler))`, used to take
+        whatever `asyncio.get_event_loop()` returned there: a fresh loop that never runs, so every event went to it and
+        the consumer waited forever.
+        """
+        if self.loop is not None:
+            return
+        with self._loop_lock:
+            if self.loop is not None:
+                return
+            self.loop = asyncio.get_running_loop()
+            while self._pending and not self.queue.full():
+                self.queue.put_nowait(self._pending.popleft())
+            # A bounded queue is full: the rest waits for room through put() instead of raising QueueFull.
+            replay = self._replaying = bool(self._pending)
+        if replay:
+            # Started after releasing the lock: with asyncio.eager_task_factory the task runs right here, and its first
+            # step takes the same lock.
+            self._replay_task = self.loop.create_task(self._replay_pending())
+
+    async def _replay_pending(self) -> None:
+        """Put the held events that did not fit, in order. Events sent meanwhile are held behind them."""
+        while True:
+            with self._loop_lock:
+                if not self._pending:
+                    self._replaying = False
+                    return
+                event = self._pending.popleft()
+            try:
+                await self.queue.put(event)
+            except BaseException:
+                with self._loop_lock:
+                    self._replaying = False
                 raise
-            loop = asyncio.new_event_loop()
-            asyncio.set_event_loop(loop)
-            return loop
 
     def send_to_queue(self, event: StreamingEventMessage):
-        """Send the event to the queue."""
-        asyncio.run_coroutine_threadsafe(self.queue.put(event), self.loop)
+        """Send the event to the queue, holding it until a consumer binds the handler to its loop.
+
+        An unbounded queue never blocks a put, so on the loop's own thread the event goes in directly, and from any
+        other thread a put is scheduled on the loop with `call_soon_threadsafe`. A coroutine handed to
+        `run_coroutine_threadsafe` costs a task, a future and a loop wakeup per event, which at one event per streamed
+        token is much of a stream's CPU time. A bounded queue keeps that path, since its `put` waits for room.
+
+        Events keep their send order: while a scheduled put has not run, a put from the loop's thread is scheduled
+        behind it (the loop runs callbacks in the order they were scheduled) rather than overtaking it.
+        """
+        try:
+            running = asyncio.get_running_loop()
+        except RuntimeError:
+            running = None
+        with self._loop_lock:
+            # Also held while earlier held events are still being replayed, so they keep their order.
+            if self.loop is None or self._replaying:
+                self._pending.append(event)
+                return
+            loop = self.loop
+            if self.queue.maxsize > 0:
+                asyncio.run_coroutine_threadsafe(self.queue.put(event), loop)
+            elif running is loop and not self._scheduled_puts:
+                self.queue.put_nowait(event)
+            else:
+                # Scheduled under the lock, so puts from different threads keep the order they were sent in.
+                self._scheduled_puts += 1
+                schedule = loop.call_soon if running is loop else loop.call_soon_threadsafe
+                schedule(self._put_scheduled, event)
+
+    def _put_scheduled(self, event: StreamingEventMessage) -> None:
+        """Put an event whose put was scheduled on the loop."""
+        with self._loop_lock:
+            self._scheduled_puts -= 1
+        self.queue.put_nowait(event)
 
     async def _iter_queue_events(self) -> AsyncIterator[StreamingEventMessage]:
         """Async iterate over queue events.
@@ -337,8 +437,9 @@ class AsyncStreamingIteratorCallbackHandler(StreamingQueueCallbackHandler):
         Returns:
             AsyncIterator[StreamingEventMessage]: Async iterator for streaming events.
         """
+        self._bind_to_consumer_loop()
         try:
-            while not self.queue.empty() or not self.done_event.is_set():
+            while not self.queue.empty() or self._replaying or not self.done_event.is_set():
                 event = await self.queue.get()
                 yield event
         except Exception as e:
@@ -392,7 +493,6 @@ class AgentStreamingParserCallback(BaseStreamingCallbackHandler):
         self._current_action_name: str | None = None
         self._fc_object_tool_input: bool = False
         self._fc_object_answer: bool = False
-        # FC inline thought extractor + per-chunk delta.
         self._fc_extractor: JSONInnerThoughtsExtractor | None = None
         self._latest_fc_args_delta: str = ""
         # Decodes JSON string bodies for steps the client renders verbatim. Carries its own
@@ -404,6 +504,7 @@ class AgentStreamingParserCallback(BaseStreamingCallbackHandler):
         self._brace_scan_index: int = 0
         self._so_action_emitted: bool = False
         self._xml_turn_complete: bool = False
+        self._default_turn_complete: bool = False
         self._state_has_emitted: dict[str, bool] = {
             StreamingState.REASONING: False,
             StreamingState.ANSWER: False,
@@ -422,11 +523,11 @@ class AgentStreamingParserCallback(BaseStreamingCallbackHandler):
 
         self.mode_name = getattr(self.agent.inference_mode, "name", str(self.agent.inference_mode)).upper()
 
+    @reads_stream_serialization_only
     def on_node_execute_stream(self, serialized: dict[str, Any], chunk: dict[str, Any] | None = None, **kwargs: Any):
         if not chunk or not self.agent.streaming.enabled:
             return
 
-        # Only process the chunks from the LLM node
         if serialized.get("group") != "llms":
             return
 
@@ -435,24 +536,28 @@ class AgentStreamingParserCallback(BaseStreamingCallbackHandler):
             return
 
         if self.mode_name == InferenceMode.FUNCTION_CALLING.value:
-            text_delta, function_name, tc_index = self._extract_function_calling_text(chunk)
-            if tc_index != self._fc_current_index:
-                if self._fc_current_index != -1:
-                    self._reset_tool_call_state()
-                self._fc_current_index = tc_index
+            # One chunk can carry several tool calls; each one goes through the parser in order.
+            for text_delta, function_name, tc_index in self._extract_function_calling_text(chunk):
+                if tc_index != self._fc_current_index:
+                    if self._fc_current_index != -1:
+                        self._reset_tool_call_state()
+                    self._fc_current_index = tc_index
 
-            if function_name and function_name == FINAL_ANSWER_FUNCTION_NAME:
-                self._answer_started = True
-            elif function_name:
-                self._tool_input_started = True
-                self._current_action_name = self.agent.sanitize_tool_name(function_name)
-                new_id = generate_uuid()
-                self.agent._streaming_tool_run_id = new_id
-                self.agent._streaming_tool_run_ids.append(new_id)
-            self._latest_fc_args_delta = text_delta or ""
-        else:
-            text_delta = self._extract_text_delta(chunk)
+                if function_name and function_name == FINAL_ANSWER_FUNCTION_NAME:
+                    self._answer_started = True
+                elif function_name:
+                    self._tool_input_started = True
+                    self._current_action_name = self.agent.sanitize_tool_name(function_name)
+                    new_id = generate_uuid()
+                    self.agent._streaming_tool_run_id = new_id
+                    self.agent._streaming_tool_run_ids.append(new_id)
+                self._latest_fc_args_delta = text_delta or ""
+                self._process_text_delta(text_delta)
+            return
 
+        self._process_text_delta(self._extract_text_delta(chunk))
+
+    def _process_text_delta(self, text_delta: str) -> None:
         if not text_delta:
             return
 
@@ -472,6 +577,32 @@ class AgentStreamingParserCallback(BaseStreamingCallbackHandler):
                     if not text_delta:
                         return
 
+        # DEFAULT: the same for an Observation the model writes after its action ("Observation:" is the stop
+        # sequence reasoning models ignore), so the invented result and answer that follow are never streamed.
+        if self.mode_name == InferenceMode.DEFAULT.value:
+            if self._default_turn_complete:
+                return
+            # Local import: dynamiq.nodes.agents imports this module.
+            from dynamiq.nodes.agents.components.parser import cut_default_reply_at_observation
+
+            candidate = self.accumulated_content + text_delta
+            # Only this delta can complete the label, so only then is the whole reply read again.
+            label_window = candidate[max(0, len(self.accumulated_content) - len("Observation:")) :]
+            cut = candidate
+            if "Observation:" in label_window:
+                cut = cut_default_reply_at_observation(candidate, self.agent._is_tool_action)
+            if cut != candidate:
+                self._default_turn_complete = True
+                # The start of the label, and the line break before it, arrived in earlier chunks.
+                already_taken = len(self.accumulated_content) - len(cut)
+                if already_taken > 0:
+                    self.accumulated_content = cut
+                    self._buffer = self._buffer[: max(0, len(self._buffer) - already_taken)]
+                    return
+                text_delta = cut[len(self.accumulated_content) :]
+                if not text_delta:
+                    return
+
         self.accumulated_content += text_delta
         self._buffer += text_delta
 
@@ -489,7 +620,6 @@ class AgentStreamingParserCallback(BaseStreamingCallbackHandler):
         self._trim_buffer()
 
     def on_node_execute_end(self, serialized: dict[str, Any], output_data: dict[str, Any], **kwargs: Any):
-        # Clear the remaining buffer content when the LLM streaming ends
         if serialized.get("group") != "llms":
             return
 
@@ -585,36 +715,36 @@ class AgentStreamingParserCallback(BaseStreamingCallbackHandler):
 
         return extracted_content
 
-    def _extract_function_calling_text(self, chunk: dict[str, Any]) -> tuple[str, str | None, int]:
+    def _extract_function_calling_text(self, chunk: dict[str, Any]) -> list[tuple[str, str | None, int]]:
         """
         Extract incremental JSON values (arguments), function name, and tool call index
-        from the LLM streaming chunks in FUNCTION_CALLING inference mode.
+        for every tool call in an LLM streaming chunk in FUNCTION_CALLING inference mode.
 
         Returns:
-            tuple[str, str | None, int]: (arguments_text, function_name, tool_call_index)
+            list[tuple[str, str | None, int]]: (arguments_text, function_name, tool_call_index) per tool call.
+                A chunk without tool calls yields one empty entry at the current index.
         """
-        arguments_text = ""
-        function_name = None
-        tc_index = self._fc_current_index if self._fc_current_index != -1 else 0
-
         choices = chunk.get("choices") or []
-        if choices:
-            delta = choices[0].get("delta", {})
-            tool_calls = delta.get("tool_calls")
+        tool_calls = choices[0].get("delta", {}).get("tool_calls") if choices else None
 
-            if tool_calls and len(tool_calls) > 0:
-                tool_call = tool_calls[0]
-                tc_index = tool_call.get("index", 0)
-                if tool_call.get("type") == "function" and "function" in tool_call:
-                    function_data = tool_call["function"]
+        parsed = []
+        for tool_call in tool_calls or []:
+            arguments_text = ""
+            function_name = None
+            tc_index = tool_call.get("index", 0)
+            if tool_call.get("type") == "function" and "function" in tool_call:
+                function_data = tool_call["function"]
 
-                    if function_data.get("name"):
-                        function_name = function_data["name"]
+                if function_data.get("name"):
+                    function_name = function_data["name"]
 
-                    if function_data.get("arguments"):
-                        arguments_text = function_data["arguments"]
+                if function_data.get("arguments"):
+                    arguments_text = function_data["arguments"]
+            parsed.append((arguments_text, function_name, tc_index))
 
-        return arguments_text, function_name, tc_index
+        if not parsed:
+            parsed.append(("", None, self._fc_current_index if self._fc_current_index != -1 else 0))
+        return parsed
 
     def _resolve_tool_data(self) -> AgentToolData:
         """Resolve the current action name to an AgentToolData instance."""
@@ -626,6 +756,7 @@ class AgentStreamingParserCallback(BaseStreamingCallbackHandler):
                 name=tool.name,
                 type=tool.type,
                 action_type=tool.action_type.value if tool.action_type else None,
+                id=tool.id,
             )
         return AgentToolData(name=action_name, type="unknown")
 
@@ -713,18 +844,20 @@ class AgentStreamingParserCallback(BaseStreamingCallbackHandler):
             if not content:
                 return
 
-        # Skip streaming if in FINAL mode and not in answer step
         if self.agent.streaming.mode == StreamingMode.FINAL and step != StreamingState.ANSWER:
             return
 
-        # Skip tool input streaming if not in the allowlist
         if step == StreamingState.TOOL_INPUT:
             allowed = self.agent.streaming.stream_tool_input
             if allowed is not None:
                 raw_name = self._current_action_name or ""
                 sanitized_name = self.agent.sanitize_tool_name(raw_name)
                 if raw_name not in allowed and sanitized_name not in allowed:
-                    return
+                    # The allowlist names tools, and the model may be offered a tool under another name (two MCP
+                    # servers with a tool of the same name).
+                    tool = self.agent.tool_by_names.get(sanitized_name)
+                    if tool is None or not {tool.name, self.agent.sanitize_tool_name(tool.name)} & set(allowed):
+                        return
 
         if step in self._state_has_emitted:
             if not self._state_has_emitted[step]:
@@ -733,10 +866,8 @@ class AgentStreamingParserCallback(BaseStreamingCallbackHandler):
                     return
                 content = trimmed
 
-        # Accumulate small chunks if min_chunk_chars is set
         min_chars = self.agent.streaming.min_chunk_chars
         if min_chars > 0 and not force:
-            # Flush previous step's buffer before starting a new step
             if self._chunk_buffer_step and self._chunk_buffer_step != step:
                 self._flush_chunk_buffer()
 
@@ -755,7 +886,6 @@ class AgentStreamingParserCallback(BaseStreamingCallbackHandler):
             self._chunk_buffer = ""
             self._chunk_buffer_step = None
 
-        # Format content based on the step type
         if step == StreamingState.REASONING:
             thought_model = StreamingThought(thought=content)
             content_to_stream = thought_model.to_dict()
@@ -797,11 +927,25 @@ class AgentStreamingParserCallback(BaseStreamingCallbackHandler):
             **(self.kwargs | {"loop_num": self.loop_num}),
         )
 
+    def _reply_before(self, buffer_index: int) -> str:
+        """The reply up to an index of the buffer, which holds the end of the reply."""
+        return self.accumulated_content[: len(self.accumulated_content) - len(self._buffer) + buffer_index]
+
     def _process_default_mode(self, final_answer_only: bool) -> None:
+        # Local import: dynamiq.nodes.agents imports this module.
+        from dynamiq.nodes.agents.components.parser import has_default_action_input
+
         if self._current_state is None:
             start = self._state_last_emit_index
             idx_thought = self._buffer.find(DefaultModeTag.THOUGHT, start) if not final_answer_only else -1
             idx_answer = self._buffer.find(DefaultModeTag.ANSWER, start)
+            first_label = min((index for index in (idx_thought, idx_answer) if index != -1), default=-1)
+            if first_label != -1 and has_default_action_input(
+                self._reply_before(first_label), self.agent._is_tool_action
+            ):
+                # Past a tool call's "Action Input:" the text is the tool's input (a FAQ, a fixture), not a
+                # thought or the answer.
+                idx_thought = idx_answer = -1
 
             if not final_answer_only and idx_thought != -1 and (idx_answer == -1 or idx_thought < idx_answer):
                 self._current_state = StreamingState.REASONING
@@ -813,14 +957,12 @@ class AgentStreamingParserCallback(BaseStreamingCallbackHandler):
                 self._state_start_index = idx_answer + len(DefaultModeTag.ANSWER)
                 self._state_last_emit_index = self._state_start_index
 
-        # If the state was not detected, nothing to emit yet
         if self._current_state is None:
             return
 
         search_start = self._state_last_emit_index
 
         if self._current_state == StreamingState.REASONING:
-            # Check if there is a transition to Action or Answer
             next_tag_pos = -1
             next_tag_name = None
             for tag_text, name in ((DefaultModeTag.ACTION, "action"), (DefaultModeTag.ANSWER, "answer")):
@@ -829,7 +971,6 @@ class AgentStreamingParserCallback(BaseStreamingCallbackHandler):
                     next_tag_pos, next_tag_name = pos, name
 
             if next_tag_pos != -1:
-                # If a complete next tag is found, emit everything up to it
                 if next_tag_pos > self._state_last_emit_index:
                     self._emit(self._buffer[self._state_last_emit_index : next_tag_pos], step=StreamingState.REASONING)
                 if next_tag_name == "answer":
@@ -843,7 +984,6 @@ class AgentStreamingParserCallback(BaseStreamingCallbackHandler):
                     self._state_last_emit_index = next_tag_pos + len(DefaultModeTag.ACTION)
                 return
 
-            # If there is no next tag yet, emit incrementally using a tail guard
             safe_end = max(self._state_last_emit_index, len(self._buffer) - self._tail_guard)
             if safe_end > self._state_last_emit_index:
                 self._emit(self._buffer[self._state_last_emit_index : safe_end], step=StreamingState.REASONING)
@@ -857,6 +997,9 @@ class AgentStreamingParserCallback(BaseStreamingCallbackHandler):
             self._state_last_emit_index = safe_end
 
     def _process_xml_mode(self, final_answer_only: bool) -> None:
+        # Local import: dynamiq.nodes.agents imports this module.
+        from dynamiq.nodes.agents.utils import xml_reply_has_action
+
         if self._current_state is None:
             start = self._state_last_emit_index
 
@@ -897,7 +1040,12 @@ class AgentStreamingParserCallback(BaseStreamingCallbackHandler):
                 self._state_has_emitted[StreamingState.TOOL_INPUT] = False
                 self._state_start_index = idx_action_input + len(XMLModeTag.OPEN_ACTION_INPUT)
                 self._state_last_emit_index = self._state_start_index
-            elif idx_answer != -1:
+            elif idx_answer != -1 and not xml_reply_has_action(
+                self._reply_before(idx_answer), self.agent._is_tool_action
+            ):
+                # An answer after a tool call in the same reply predates the tool's result and is dropped
+                # (drop_answer_after_xml_action), so it is not streamed either. The answer's own text may mention
+                # <action>, so only the reply before it is checked.
                 self._current_state = StreamingState.ANSWER
                 self._answer_started = True
                 self._state_start_index = idx_answer + len(XMLModeTag.OPEN_ANSWER)
@@ -909,7 +1057,6 @@ class AgentStreamingParserCallback(BaseStreamingCallbackHandler):
         search_start = self._state_last_emit_index
 
         if self._current_state == StreamingState.REASONING:
-            # Check for the next boundary: either </thought>, <action>, or <answer>
             next_pos = -1
             next_tag = None
             for tag in (XMLModeTag.CLOSE_THOUGHT, XMLModeTag.OPEN_ACTION, XMLModeTag.OPEN_ANSWER):
@@ -918,7 +1065,6 @@ class AgentStreamingParserCallback(BaseStreamingCallbackHandler):
                     next_pos, next_tag = pos, tag
 
             if next_pos != -1:
-                # Emit everything up to the next tag
                 if next_pos > self._state_last_emit_index:
                     self._emit(self._buffer[self._state_last_emit_index : next_pos], step=StreamingState.REASONING)
 
@@ -933,14 +1079,12 @@ class AgentStreamingParserCallback(BaseStreamingCallbackHandler):
                     self._state_last_emit_index = next_pos + len(next_tag)
                 return
 
-            # If there is no next tag yet, emit incrementally using a tail guard
             safe_end = max(self._state_last_emit_index, len(self._buffer) - self._tail_guard)
             if safe_end > self._state_last_emit_index:
                 self._emit(self._buffer[self._state_last_emit_index : safe_end], step=StreamingState.REASONING)
                 self._state_last_emit_index = safe_end
             return
 
-        # If the current state is 'answer', stream up to the </answer> tag
         if self._current_state == StreamingState.ANSWER:
             end_pos = self._buffer.find(XMLModeTag.CLOSE_ANSWER, search_start)
             if end_pos != -1:
@@ -1092,7 +1236,6 @@ class AgentStreamingParserCallback(BaseStreamingCallbackHandler):
         current_index = start_quote_index + 1
         while current_index < len(input_string):
             if input_string[current_index] == '"':
-                # Count preceding backslashes
                 backslash_count = 0
                 previous_index = current_index - 1
                 while previous_index >= 0 and input_string[previous_index] == "\\":
@@ -1126,7 +1269,6 @@ class AgentStreamingParserCallback(BaseStreamingCallbackHandler):
         if colon_index == -1:
             return -1
 
-        # Skip the whitespace after the colon
         index = colon_index + 1
         while index < len(input_string) and input_string[index] in WHITESPACE_PATTERNS:
             index += 1
@@ -1181,7 +1323,6 @@ class AgentStreamingParserCallback(BaseStreamingCallbackHandler):
         if self._current_state is not None:
             return False
 
-        # Skip reasoning fields in final answer only mode
         if final_answer_only and state == StreamingState.REASONING:
             return False
 
@@ -1189,7 +1330,6 @@ class AgentStreamingParserCallback(BaseStreamingCallbackHandler):
             buf, field_name, max(0, self._state_last_emit_index - FIND_JSON_FIELD_MAX_OFFSET)
         )
 
-        # If the field is found, set the state and indices
         if field_start != -1:
             self._current_state = state
             self._state_start_index = field_start
@@ -1307,10 +1447,8 @@ class AgentStreamingParserCallback(BaseStreamingCallbackHandler):
         Returns:
             bool: True if field is complete and state should be reset, False otherwise
         """
-        # Find the closing quote of the current JSON field
         end_quote = self._find_unescaped_quote_end(buf, self._state_start_index - 1)
         if end_quote != -1:
-            # If the field is complete, emit it
             if end_quote > self._state_last_emit_index:
                 segment_start = self._state_last_emit_index
                 while segment_start < end_quote:
@@ -1320,13 +1458,11 @@ class AgentStreamingParserCallback(BaseStreamingCallbackHandler):
                 self._state_last_emit_index = end_quote
             # Close the string body while the step context is still current.
             self._reset_text_decoder()
-            # Mark the field as emitted and reset the state
             if step in self._state_has_emitted:
                 self._state_has_emitted[step] = True
             self._current_state = None
             return True
 
-        # Emit incrementally if the field is not complete
         if len(buf) > self._state_last_emit_index:
             segment_start = self._state_last_emit_index
             segment_end_target = len(buf)
@@ -1411,7 +1547,6 @@ class AgentStreamingParserCallback(BaseStreamingCallbackHandler):
             return
         self._buffer = self._buffer[keep_from:]
 
-        # Rebase the indices
         self._state_start_index = max(0, self._state_start_index - keep_from)
         self._state_last_emit_index = max(0, self._state_last_emit_index - keep_from)
         self._brace_scan_index = max(0, self._brace_scan_index - keep_from)

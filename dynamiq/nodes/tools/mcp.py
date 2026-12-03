@@ -5,16 +5,16 @@ from dataclasses import field
 from types import GenericAlias
 from typing import Any, ForwardRef, Literal, Union
 
-from mcp import ClientSession
-from mcp.types import PaginatedRequestParams
 from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, create_model
 
 from dynamiq.connections import MCPSse, MCPStdio, MCPStreamableHTTP
 from dynamiq.executors.context import ContextAwareThreadPoolExecutor
 from dynamiq.nodes import NodeGroup
 from dynamiq.nodes.agents.exceptions import ToolExecutionException
+from dynamiq.nodes.agents.hooks.core import sanitize_tool_name
 from dynamiq.nodes.node import ConnectionNode, ensure_config
 from dynamiq.runnables import RunnableConfig
+from dynamiq.types.cancellation import check_cancellation
 from dynamiq.types.mocking import MockConfig
 from dynamiq.utils import is_called_from_async_context
 from dynamiq.utils.logger import logger
@@ -546,8 +546,11 @@ class MCPTool(ConnectionNode):
         Returns:
             dict[str, Any]: A dictionary containing the tool's output.
         """
+        from mcp import ClientSession  # deferred: the MCP SDK loads a web server stack, which takes 0.3 s
+
         config = ensure_config(config)
         self.run_on_node_execute_run(config.callbacks, **kwargs)
+        check_cancellation(config)
 
         input_dict, http_headers = split_mcp_http_headers(input_data)
 
@@ -602,6 +605,8 @@ class MCPServer(ConnectionNode):
       exclude_tools (list[str]): Names of tools to exclude.
       discover_per_run (bool): List tools at the start of each agent run, with that run's
         ``mcp_http_headers``, instead of once when the agent is built.
+      discovery_required (bool): Whether a failure to list the server's tools, for any reason, fails the
+        agent. When False, the agent goes on without this server's tools.
       _mcp_tools (dict[str, MCPTool]): Internal dict of initialized MCP tools.
     """
 
@@ -634,6 +639,13 @@ Usage Strategy:
             "tools to different callers."
         ),
     )
+    discovery_required: bool = Field(
+        default=True,
+        description=(
+            "When False, a failure to list the server's tools is logged as a warning and the agent goes on "
+            "without them, instead of failing. A listing that neither fails nor answers is still waited for."
+        ),
+    )
     _mcp_tools: dict[str, MCPTool] = PrivateAttr(default_factory=dict)
 
     async def initialize_tools(self, headers: dict[str, Any] | None = None):
@@ -650,6 +662,9 @@ Usage Strategy:
 
     async def _list_tools(self, headers: dict[str, Any] | None = None) -> dict[str, MCPTool]:
         """Lists the server's tools over one session, following every page of tools/list."""
+        from mcp import ClientSession  # deferred: the MCP SDK loads a web server stack, which takes 0.3 s
+        from mcp.types import PaginatedRequestParams
+
         discovered: dict[str, MCPTool] = {}
         try:
             # Without headers this is the same connect() call as before, so build-time discovery is unchanged.
@@ -660,7 +675,13 @@ Usage Strategy:
                     await session.initialize()
                     page = await session.list_tools()
                     tools = list(page.tools)
+                    seen_cursors: set[str] = set()
                     while page.nextCursor:
+                        if page.nextCursor in seen_cursors:
+                            # A server that hands back a cursor it already gave would be paged forever.
+                            logger.warning(f"Tool {self.name}: MCP server repeated a tools/list cursor; stopping.")
+                            break
+                        seen_cursors.add(page.nextCursor)
                         page = await session.list_tools(params=PaginatedRequestParams(cursor=page.nextCursor))
                         tools.extend(page.tools)
                     for tool in tools:
@@ -692,6 +713,13 @@ Usage Strategy:
                     f"its tools. The agent will not see this server's tools this run. Error: {error}"
                 )
                 return discovered
+            if not self.discovery_required:
+                # A listing that failed part-way is left out whole rather than offered as an arbitrary subset.
+                logger.warning(
+                    f"Tool {self.name} - {self.id}: failed to initialize session; continuing without its tools "
+                    f"because discovery_required is off. Error: {error}"
+                )
+                return {}
             logger.error(f"Tool {self.name} - {self.id}: failed to initialize session. Error: {error}")
             raise ToolExecutionException(f"Tool {self.name} - {self.id}: failed to initialize session. Error: {error}")
         return discovered
@@ -753,14 +781,17 @@ Usage Strategy:
         return self._select_tools(await self._list_tools(headers))
 
     def _select_tools(self, tools: dict[str, MCPTool], select_all: bool = False) -> list[MCPTool]:
-        """Applies ``include_tools`` and ``exclude_tools`` to discovered tools."""
+        """Applies ``include_tools`` and ``exclude_tools`` by a tool's name as listed or as agents offer it."""
         if select_all or not self.include_tools and not self.exclude_tools:
             return list(tools.values())
 
-        if self.include_tools:
-            return [v for k, v in tools.items() if k in self.include_tools and k not in self.exclude_tools]
+        def listed(names: list[str], name: str) -> bool:
+            return name in names or sanitize_tool_name(name) in names
 
-        return [v for k, v in tools.items() if k not in self.exclude_tools]
+        if self.include_tools:
+            return [v for k, v in tools.items() if listed(self.include_tools, k) and not listed(self.exclude_tools, k)]
+
+        return [v for k, v in tools.items() if not listed(self.exclude_tools, k)]
 
     def execute(self, **kwargs):
         """

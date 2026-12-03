@@ -70,7 +70,7 @@ VERTEXAI_ENV_KEYS = [
 # strongest tool-calling model; MODEL_PREFIX is auto-prepended by each node class.
 PROVIDERS = {
     "openai": (["OPENAI_API_KEY"], _llm_factory(llms.OpenAI, conn.OpenAI, "gpt-4.1")),
-    "anthropic": (["ANTHROPIC_API_KEY"], _llm_factory(llms.Anthropic, conn.Anthropic, "claude-sonnet-4-5")),
+    "anthropic": (["ANTHROPIC_API_KEY"], _llm_factory(llms.Anthropic, conn.Anthropic, "claude-sonnet-4-6")),
     "gemini": (["GEMINI_API_KEY"], _llm_factory(llms.Gemini, conn.Gemini, "gemini-2.5-pro")),
     "bedrock": (
         ["AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_DEFAULT_REGION"],
@@ -164,8 +164,7 @@ EXPECTED_FILES = ["app.py", "index.html"]
 
 @pytest.fixture(scope="module")
 def run_config():
-    # Research + codegen + sandbox execution; matches the 150s per-case timeout cap.
-    return RunnableConfig(request_timeout=150)
+    return RunnableConfig()
 
 
 def find_recovery_events(agent: Agent) -> list[tuple[str, str]]:

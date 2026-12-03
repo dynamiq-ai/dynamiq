@@ -1,31 +1,35 @@
-"""Built-in hooks, registered under short names for YAML and UI use.
+"""Built-in hooks. A config names one by its import path (``type: dynamiq.nodes.agents.hooks.PIIHook``) or by the
+short name it is registered under (``type: pii``).
 
-transform         JSONPath rewrite of tool input (merged into the model's arguments) and of tool output.
-tool_policy       deny a tool, allow it only for matching users, or ask a human to approve each call.
-call_limit        at most N calls per run.
-regex             block or mask regex matches, with presets.
-pii               detect, mask and restore PII with numbered placeholders.
-prompt_injection  prompt-injection check of the user input and of tool results through a detector connection.
+TransformHook        transform         JSONPath rewrite of tool input (merged into the model's arguments) and output.
+ToolPolicyHook       tool_policy       deny a tool, allow it only for matching users, or have a human approve each call.
+CallLimitHook        call_limit        at most N calls per run.
+RegexHook            regex             block or mask regex matches, with presets.
+PIIHook              pii               detect, mask and restore PII with numbered placeholders.
+PromptInjectionHook  prompt_injection  check the user input and tool results with a detector node.
 """
 
+import bisect
 import copy
 import dataclasses
-import importlib
 import json
 import re
 import threading
+import unicodedata
 from collections import OrderedDict
-from collections.abc import Iterator, Sequence
+from collections.abc import Collection, Iterator, Sequence
 from contextlib import contextmanager
-from typing import Any, Literal
+from decimal import Decimal
+from typing import Annotated, Any, ClassVar, Literal
 from uuid import uuid4
 
 import regex
-from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, field_serializer, field_validator, model_validator
 
-from dynamiq.connections import HuggingFace, Lakera, Replicate
+from dynamiq.connections import BaseConnection, HuggingFace, Lakera, Replicate
 from dynamiq.nodes.agents.hooks.core import (
     ALLOW,
+    TRUSTED_SCOPE_KEY,
     Ask,
     Block,
     BlockAs,
@@ -40,23 +44,39 @@ from dynamiq.nodes.agents.hooks.core import (
     sanitize_tool_name,
 )
 from dynamiq.nodes.agents.utils import decode_text_payload
-from dynamiq.nodes.detectors import LlamaGuardDetector, PromptInjectionDetector
+from dynamiq.nodes.detectors import LlamaGuardDetector, PIIDetector, PromptInjectionDetector
+from dynamiq.nodes.detectors.prompt_injection_detector import split_windows
 from dynamiq.nodes.node import InputTransformer, Node, OutputTransformer
 from dynamiq.prompts import Message, MessageRole, VisionMessage, VisionMessageTextContent
 from dynamiq.runnables import RunnableConfig, RunnableStatus
 from dynamiq.types.feedback import FeedbackMethod
 from dynamiq.utils.jsonpath import _is_rooted, is_jsonpath
 from dynamiq.utils.jsonpath import mapper as jsonpath_mapper
+from dynamiq.utils.lazy_imports import import_type
 from dynamiq.utils.logger import logger
 
 REGEX_TIMEOUT_SECONDS = 1.0
+BATCH_OVERLAP_RATIO = 0.1
 
 RunPoint = Literal["input", "tool_result", "output"]
 _RUN_POINTS = {"input": HookPoint.ON_INPUT, "tool_result": HookPoint.AFTER_TOOL, "output": HookPoint.ON_OUTPUT}
 
 
+def _number_text(value: Any) -> str | None:
+    """The text of an int or a Decimal, which is how a parsed JSON body or SQL row can hold a card number; ``None``
+    for any other value. A bool is an int with no number in it, and a float's text is not the number as written."""
+    if isinstance(value, bool) or not isinstance(value, (int, Decimal)):
+        return None
+    try:
+        return str(value)
+    except ValueError:
+        # Python turns no int longer than sys.get_int_max_str_digits() into text, and no identifier is that long.
+        return None
+
+
 def iter_strings(value: Any) -> Iterator[str]:
-    """Every string leaf of a payload: dicts, lists and tuples are walked, and so is a ``ToolResult``.
+    """Every text of a payload: string leaves, dict keys and the text of int and Decimal leaves. Dicts, lists and
+    tuples are walked, and so is a ``ToolResult``.
 
     Bytes that hold text (an HTTP tool returns most JSON, HTML and XML bodies this way) count as a string.
     """
@@ -65,17 +85,26 @@ def iter_strings(value: Any) -> Iterator[str]:
     elif isinstance(value, (bytes, bytearray)):
         if (text := decode_text_payload(value)) is not None:
             yield text
+    elif (text := _number_text(value)) is not None:
+        yield text
     elif isinstance(value, ToolResult):
         yield from iter_strings([value.content, value.output, value.error])
     elif isinstance(value, dict):
-        yield from iter_strings(list(value.values()))
+        for key, item in value.items():
+            yield from iter_strings(key)
+            yield from iter_strings(item)
     elif isinstance(value, (list, tuple)):
         for item in value:
             yield from iter_strings(item)
 
 
 def map_strings(value: Any, fn) -> Any:
-    """Copy of a payload with ``fn`` applied to every string leaf (text bytes too: changed ones become ``str``)."""
+    """Copy of a payload with ``fn`` applied to every text that ``iter_strings`` yields. A key or leaf whose text ``fn``
+    changes is replaced with the new text, so changed bytes and numbers become ``str``; everything else is kept.
+
+    A dict whose keys ``fn`` makes equal, as a mask with a fixed replacement can, becomes a list of ``(key, value)``
+    pairs, so that no entry is lost.
+    """
     if isinstance(value, str):
         return fn(value)
     if isinstance(value, (bytes, bytearray)):
@@ -84,10 +113,15 @@ def map_strings(value: Any, fn) -> Any:
             return value
         mapped = fn(text)
         return value if mapped == text else mapped
+    if (text := _number_text(value)) is not None:
+        mapped = fn(text)
+        return value if mapped == text else mapped
     if isinstance(value, ToolResult):
-        return ToolResult(map_strings(value.content, fn), map_strings(value.output, fn), map_strings(value.error, fn))
+        return ToolResult(*(map_strings(part, fn) for part in (value.content, value.output, value.error)))
     if isinstance(value, dict):
-        return {key: map_strings(item, fn) for key, item in value.items()}
+        pairs = [(map_strings(key, fn), map_strings(item, fn)) for key, item in value.items()]
+        mapped = dict(pairs)
+        return mapped if len(mapped) == len(pairs) else pairs
     if isinstance(value, (list, tuple)):
         return type(value)(map_strings(item, fn) for item in value)
     return value
@@ -304,11 +338,13 @@ class TextGuardHook(GuardHook):
     Subclasses define ``_violates`` (``action: block``) and ``_mask`` (``action: mask``).
 
     Attributes:
-        on: ``input`` (the user's message, once per run), ``tool_result`` (each tool result), ``output`` (the answer).
+        on: ``input`` (the user's message and the run input's ``context``), ``tool_result`` (each tool result),
+            ``output`` (the answer).
     """
 
     on: list[RunPoint] = Field(default_factory=lambda: ["input", "tool_result", "output"], min_length=1)
     action: Literal["block", "mask"] = "block"
+    screens_context: ClassVar[bool] = True
     live_stream: bool = Field(
         default=False,
         description=(
@@ -325,18 +361,27 @@ class TextGuardHook(GuardHook):
         return self.stream_lookback if self.live_stream and self.action == "mask" else None
 
     def live_text(self, ctx: HookContext, text: str) -> str:
-        return self._mask(ctx, text, "output")
+        issued = _issued_placeholders(ctx, self)
+        return _map_outside_placeholders(text, lambda part: self._mask(ctx, part, "output", issued), issued)
 
     def _violates(self, text: str) -> bool:
         raise NotImplementedError
 
-    def _mask(self, ctx: HookContext, text: str, origin: str) -> str:
+    def _mask(self, ctx: HookContext, text: str, origin: str, issued: set[str] | None = None) -> str:
+        """``text`` masked. ``issued`` holds the placeholders of the run, read once per pass; a subclass that issues
+        more adds them to it."""
         raise NotImplementedError
 
     def _screen(self, ctx: HookContext, value: Any, origin: str) -> Decision:
+        issued = _issued_placeholders(ctx, self)
         if self.action == "block":
-            return self.violation() if any(self._violates(text) for text in iter_strings(value)) else ALLOW
-        masked = map_strings(value, lambda text: self._mask(ctx, text, origin))
+            texts = (_sub_issued(text, issued, lambda match: " ") for text in iter_strings(value))
+            return self.violation() if any(self._violates(text) for text in texts) else ALLOW
+
+        def mask(text: str) -> str:
+            return _map_outside_placeholders(text, lambda part: self._mask(ctx, part, origin, issued), issued)
+
+        masked = map_strings(value, mask)
         return Modify(masked) if masked != value else ALLOW
 
     def on_input(self, ctx: HookContext, text: str) -> Decision:
@@ -367,7 +412,26 @@ REGEX_PRESETS: dict[str, list[str]] = {
 }
 
 
-_ZERO_WIDTH = regex.compile("[\u200b-\u200f\u2060\ufeff\u00ad]")
+# Characters that render as nothing: zero-width and bidi controls, variation selectors and the Unicode tag block.
+_ZERO_WIDTH = regex.compile(
+    "[\u00ad\u180e\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069\ufe00-\ufe0f\ufeff\U000e0000-\U000e007f]"
+)
+# Tag characters mirror printable ASCII; an LLM reads text written in them, so patterns and detectors must too.
+_TAG_TEXT = regex.compile("[\U000e0020-\U000e007e]")
+
+
+def _untag(text: str) -> str:
+    """``text`` with Unicode tag characters replaced by the ASCII characters they encode, one for one."""
+    return _TAG_TEXT.sub(lambda match: chr(ord(match.group()) - 0xE0000), text)
+
+
+def _detection_text(text: str, issued: Collection[str]) -> str:
+    """``text`` as a detector should see it: the ``issued`` placeholders written as the words they stand for, tag
+    characters decoded, compatibility forms such as full-width letters folded (NFKC) and invisible characters removed.
+    An LLM reads through the last three; a classifier does not, and takes a bare ``<CREDIT_CARD_1>`` for an
+    injection."""
+    text = _sub_issued(text, issued, lambda match: match.group("label").replace("_", " ").lower())
+    return _ZERO_WIDTH.sub("", unicodedata.normalize("NFKC", _untag(text)))
 
 
 def _strip_zero_width(text: str) -> tuple[str, Sequence[int]]:
@@ -414,13 +478,16 @@ class RegexHook(TextGuardHook):
         return self
 
     def _violates(self, text: str) -> bool:
-        text = _ZERO_WIDTH.sub("", text)  # "ig\u200bnore" must not slip past a pattern
-        return any(pattern.search(text, timeout=REGEX_TIMEOUT_SECONDS) for pattern in self._compiled)
+        # Neither "ig\u200bnore" nor a full-width "ｉｇｎｏｒｅ" may slip past a pattern, and a
+        # pattern written in compatibility characters still matches them as written.
+        plain = _ZERO_WIDTH.sub("", _untag(text))
+        texts = {plain, unicodedata.normalize("NFKC", plain)}
+        return any(pattern.search(each, timeout=REGEX_TIMEOUT_SECONDS) for each in texts for pattern in self._compiled)
 
-    def _mask(self, ctx: HookContext, text: str, origin: str) -> str:
+    def _mask(self, ctx: HookContext, text: str, origin: str, issued: set[str] | None = None) -> str:
         # Match on the text without invisible characters (like _violates), but replace only the matched spans of the
         # original, so text that matches nothing comes back untouched.
-        cleaned, origins = _strip_zero_width(text)
+        cleaned, origins = _strip_zero_width(_untag(text))
         spans = sorted(
             (match.start(), match.end())
             for pattern in self._compiled
@@ -443,14 +510,58 @@ class RegexHook(TextGuardHook):
 PIIEntity = Literal["email", "phone", "credit_card", "ssn", "ip_address"]
 
 _PII_PATTERNS: dict[str, str] = {
-    "credit_card": (r"(?<![\d-])(?:\d{4}([ -])\d{4}\1\d{4}\1\d{1,7}|\d{4}([ -])\d{6}\2\d{5}|\d{13,19})(?![\d-]|[ ]\d)"),
+    "credit_card": r"(?<![\d-])(?:\d{4}([ -])\d{4}\1\d{4}\1\d{1,7}|\d{4}([ -])\d{6}\2\d{5}|\d{13,19})(?![\d-])",
     "ssn": r"(?<!\d)\d{3}-\d{2}-\d{4}(?!\d)",
     "email": r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9\-]+(?:\.[A-Za-z0-9\-]+)*\.[A-Za-z]{2,}",
     "ip_address": r"(?<![\d.])(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|1?\d?\d)(?![\d.])",
     "phone": r"(?<![\w.])\+?\d[\d\s().\-]{7,}\d(?![\w])",
 }
+# A 19-digit card grouped 4-4-4-4-3 starts with a 16-digit grouping, and only the Luhn check tells it from a 16-digit
+# card followed by its CVV, so it is looked for before the other forms.
+_GROUPED_19_DIGIT_CARD = r"(?<![\d-])\d{4}([ -])\d{4}\1\d{4}\1\d{4}\1\d{3}(?![\d-])"
+# An IBAN is written in groups of four like a card number, and a stretch of it can pass the Luhn check, so a card
+# number that lies inside an IBAN passing the ISO 13616 check (mod 97) is taken for part of the IBAN. Text that only
+# looks like an IBAN is scanned like any other: an IBAN masked as a card number is the safe failure.
+_IBAN = regex.compile(
+    r"(?<![A-Za-z0-9])[A-Z]{2}[0-9]{2}(?:[A-Z0-9]{11,30}|(?:[ ][A-Z0-9]{4}){0,7}(?:[ ][A-Z0-9]{1,3})?)(?![A-Za-z0-9])"
+)
 _VALIDATED_ENTITIES = {"credit_card", "phone"}
-_PLACEHOLDER = regex.compile(r"<[A-Z_]+_\d+(?:_\d+)?>")
+_PLACEHOLDER = regex.compile(r"<(?P<label>[A-Z_]+)_\d+(?:_\d+)?>")
+
+
+def _map_outside_placeholders(text: str, fn, issued: Collection[str]) -> str:
+    """``text`` with ``fn`` applied to the parts between the ``issued`` placeholders, which stay as they are. A pattern
+    that matches digits, such as an account number, would otherwise rewrite the number inside ``<EMAIL_..._1>``, which
+    could then never be restored."""
+    parts, pos = [], 0
+    for match in _PLACEHOLDER.finditer(text):
+        if match.group(0) in issued:
+            parts += [fn(text[pos : match.start()]), match.group(0)]
+            pos = match.end()
+    parts.append(fn(text[pos:]))
+    return "".join(parts)
+
+
+def _sub_issued(text: str, issued: Collection[str], repl) -> str:
+    """``text`` with each of the ``issued`` placeholders replaced by ``repl(match)``."""
+    return _PLACEHOLDER.sub(lambda match: repl(match) if match.group(0) in issued else match.group(0), text)
+
+
+def _issued_placeholders(ctx: HookContext, hook: Hook, callers: bool = True) -> set[str]:
+    """The placeholders the ``pii`` hooks issued in this run (``hook`` included) and, with ``callers``, in the runs
+    of the agents that called it, whose placeholders a brief carries. Only these are passed over by the patterns and
+    detectors: text that merely has their shape, such as ``<X_4111111111111111>``, is checked like any other, or it
+    would carry what the hooks look for past them. No hook of this run can restore a caller's placeholder, so the
+    check for placeholders a tool would get unrestored leaves ``callers`` out."""
+    issued: set[str] = set()
+    run, pairs = ctx, [(ctx.hook_key, hook), *ctx.hooks]
+    while run is not None:
+        for key, other in pairs:
+            if isinstance(other, PIIHook):
+                issued.update(_held_placeholders(run.for_call(hook_key=key)))
+        run = run.parent if callers else None
+        pairs = run.hooks if run is not None else []
+    return issued
 
 
 def _luhn_ok(digits: str) -> bool:
@@ -459,6 +570,10 @@ def _luhn_ok(digits: str) -> bool:
         number = int(char) * (2 if position % 2 else 1)
         total += number - 9 if number > 9 else number
     return total % 10 == 0
+
+
+def _iban_ok(iban: str) -> bool:
+    return 15 <= len(iban) <= 34 and int("".join(str(int(char, 36)) for char in iban[4:] + iban[:4])) % 97 == 1
 
 
 def _is_valid_match(entity: str | None, text: str) -> bool:
@@ -473,42 +588,136 @@ def _is_valid_match(entity: str | None, text: str) -> bool:
     return True
 
 
+def _iban_spans(text: str) -> list[tuple[int, int]]:
+    """The spans of ``text`` that hold an IBAN passing its check, in order. An IBAN can be followed by more groups,
+    such as those of a card number, so the IBAN of a run of groups is its longest start that passes."""
+    spans = []
+    for run in list(_IBAN.finditer(text, timeout=REGEX_TIMEOUT_SECONDS)):
+        iban, end = "", None
+        for group in re.finditer(r"\S+", run.group(0)):
+            iban += group.group(0)
+            if _iban_ok(iban):
+                end = run.start() + group.end()
+        if end is not None:
+            spans.append((run.start(), end))
+    return spans
+
+
+def _inside(span: tuple[int, int], spans: list[tuple[int, int]]) -> bool:
+    """Whether ``span`` lies inside one of ``spans``, which are in order and do not overlap."""
+    index = bisect.bisect_right(spans, span[0], key=lambda item: item[0]) - 1
+    return index >= 0 and span[1] <= spans[index][1]
+
+
 _SESSION_STORES: "OrderedDict[tuple, dict]" = OrderedDict()
 _SESSION_STORES_LOCK = threading.RLock()
 _MAX_SESSION_STORES = 1000
 
 
+def _session_key(ctx: HookContext) -> tuple | None:
+    """The key of the hook's mapping in ``_SESSION_STORES``, or ``None`` when the run keeps its own. With a scope
+    under ``TRUSTED_SCOPE_KEY`` it holds that scope and the trusted ``user_id``, not what may change between turns."""
+    if not (ctx.trusted and (ctx.session_id or ctx.user_id)):
+        return None
+    if scope := ctx.trusted.get(TRUSTED_SCOPE_KEY):
+        within = {"scope": scope, "user_id": ctx.trusted.get("user_id")}
+    else:
+        within = {"context": ctx.trusted}
+    return json.dumps(within, sort_keys=True, default=str), ctx.hook_key, ctx.user_id, ctx.session_id
+
+
+def _held_placeholders(ctx: HookContext) -> list[str]:
+    """The placeholders of the hook's mapping, read without the merge ``_locked_store`` does on every use."""
+    with ctx.lock:
+        held = list(ctx.state.get("hooks", {}).get(ctx.hook_key, {}).get("placeholder_to_value", {}))
+    if (key := _session_key(ctx)) is not None:
+        with _SESSION_STORES_LOCK:
+            held += list(_SESSION_STORES.get(key, {}).get("placeholder_to_value", {}))
+    return held
+
+
 @contextmanager
 def _locked_store(ctx: HookContext) -> Iterator[dict]:
-    """The placeholder mapping. With a ``session_id`` or ``user_id`` (the ids memory is keyed by) it is kept per
-    user and session (in process), so that the placeholders of earlier turns, which the history holds, keep their
-    meaning and numbering continues; otherwise per run.
-    The key has no ``agent_id``: an inherited hook runs in sub-agents under their own ids but shares one store."""
-    if not (ctx.session_id or ctx.user_id):
+    """The placeholder mapping. When the server scopes the run with ``trusted_context``, such as with its tenant,
+    and the run has a ``session_id`` or ``user_id`` (the ids memory is keyed by), it is kept per scope, user and
+    session (in process), so that the placeholders of earlier turns, which the history holds, keep their meaning and
+    numbering continues; otherwise per run. The client sets ``user_id`` and ``session_id``, so without a trusted
+    scope two tenants' runs could share a mapping and restore each other's values. A per-run mapping of a run with
+    those ids numbers its placeholders in a namespace of its own, so that an earlier turn's placeholder in the history
+    is never restored to another value.
+    The key has no ``agent_id``: an inherited hook runs in sub-agents under their own ids but shares one store.
+    The run keeps a copy of the session mapping in its own state, which is checkpointed, and puts it back into a
+    store that lost it (another process after a resume, or an eviction while the run went on). Placeholders the
+    process numbers next take the namespace of its store, so they never repeat one numbered elsewhere."""
+    if (key := _session_key(ctx)) is None:
         with ctx.lock:
+            if (ctx.session_id or ctx.user_id) and "namespace" not in ctx.hook_state:
+                ctx.hook_state["namespace"] = str(uuid4().int)
             yield ctx.hook_state
         return
-    key = (ctx.hook_key, ctx.user_id, ctx.session_id)
-    with _SESSION_STORES_LOCK:
+    with ctx.lock, _SESSION_STORES_LOCK:
         if key not in _SESSION_STORES:
             _SESSION_STORES[key] = {"namespace": str(uuid4().int)}
         store = _SESSION_STORES[key]
         _SESSION_STORES.move_to_end(key)
         while len(_SESSION_STORES) > _MAX_SESSION_STORES:
             _SESSION_STORES.popitem(last=False)
-        yield store
+        _merge_mapping(store, ctx.hook_state)
+        try:
+            yield store
+        finally:
+            _merge_mapping(ctx.hook_state, store)
+
+
+def _merge_mapping(target: dict, source: dict) -> None:
+    """Add to ``target`` the placeholders of ``source`` it lacks. A placeholder stands for one value wherever it is
+    held, so nothing ``target`` has is replaced, except that a value the user supplied stays marked as such."""
+    for placeholder, value in source.get("placeholder_to_value", {}).items():
+        target.setdefault("placeholder_to_value", {}).setdefault(placeholder, value)
+    for placeholder, origin in source.get("origin", {}).items():
+        origins = target.setdefault("origin", {})
+        if origin == "input" or placeholder not in origins:
+            origins[placeholder] = origin
+    for label, placeholders in source.get("value_to_placeholder", {}).items():
+        for value, placeholder in placeholders.items():
+            target.setdefault("value_to_placeholder", {}).setdefault(label, {}).setdefault(value, placeholder)
+
+
+def _valid_matches(pattern, text: str, entity: str | None) -> Iterator:
+    """The matches of ``pattern`` in ``text`` that pass validation, overlapping ones included, leftmost first. A card
+    number that lies inside an IBAN passing its check is left out. When the scan times out, the matches it found come
+    first and the ``TimeoutError`` after them, so that a value found before the timeout still blocks."""
+    # The scan is finished before any match is validated: its timeout also counts the time spent between matches,
+    # which validating every candidate of a long text would use up.
+    matches, timeout = [], None
+    try:
+        matches.extend(pattern.finditer(text, overlapped=True, timeout=REGEX_TIMEOUT_SECONDS))
+    except TimeoutError as e:
+        timeout = e
+    ibans = _iban_spans(text) if entity == "credit_card" and matches else []
+    for match in matches:
+        if _is_valid_match(entity, match.group(0)) and not _inside(match.span(), ibans):
+            yield match
+    if timeout is not None:
+        raise timeout
 
 
 def _sub_validated(pattern, text: str, replace, entity: str) -> str:
-    """Replace the matches that pass validation. A candidate that fails does not consume the text, so a real value
-    that starts inside it is still found (overlapped search, leftmost valid match first)."""
+    """Replace the matches that pass validation with ``replace`` of their text. A candidate that fails does not consume
+    the text, so a real value that starts inside it is still found (overlapped search, leftmost valid match first).
+    Valid matches that overlap are replaced as one: a card number can start inside digits written before it, and
+    replacing only the first valid window would leave the end of the card in clear."""
+    spans: list[list[int]] = []
+    for match in _valid_matches(pattern, text, entity):
+        start, end = match.span()
+        if spans and start < spans[-1][1]:
+            spans[-1][1] = max(spans[-1][1], end)
+        else:
+            spans.append([start, end])
     out, pos = [], 0
-    for match in pattern.finditer(text, overlapped=True, timeout=REGEX_TIMEOUT_SECONDS):
-        if match.start() < pos or not _is_valid_match(entity, match.group(0)):
-            continue
-        out.append(text[pos : match.start()])
-        out.append(replace(match))
-        pos = match.end()
+    for start, end in spans:
+        out += [text[pos:start], replace(text[start:end])]
+        pos = end
     out.append(text[pos:])
     return "".join(out)
 
@@ -517,13 +726,16 @@ def _sub_validated(pattern, text: str, replace, entity: str) -> str:
 class PIIHook(TextGuardHook):
     """Detect PII and mask it with numbered placeholders (``<EMAIL_1>``) so that the agent keeps working.
 
-    One mapping per run lives in the run context and is checkpointed with the agent. ``scope`` decides what is masked:
+    One mapping per run lives in the run context and is checkpointed with the agent. Runs the server scopes with
+    ``trusted_context`` share one per scope, user and session instead, so that the placeholders of earlier turns
+    keep their values. ``scope`` decides what is masked:
 
-    * ``persisted`` (default): masking at the source. The user's message and each tool result are masked once, so the
-      conversation history, memory, checkpoints and the summarizer only ever hold placeholders, and nothing is
-      re-scanned on later LLM calls.
+    * ``persisted`` (default): masking at the source. The user's message, the run input's ``context`` and each tool
+      result are masked once, so the conversation history, memory, checkpoints and the summarizer only ever hold
+      placeholders, and nothing is re-scanned on later LLM calls.
     * ``request``: masking of this request only. History, memory and checkpoints keep the raw values, and every LLM
-      call is sent a masked copy of the history (so the whole history is scanned again on each call).
+      call is sent a masked copy of the history (so the whole history is scanned again on each call). The system
+      prompt, ``context`` included, is sent as it is.
 
     Attributes:
         scope: ``persisted`` or ``request`` (see above); ``request`` needs ``action: mask``.
@@ -562,6 +774,8 @@ class PIIHook(TextGuardHook):
         if self.scope == "request" and self.action != "mask":
             raise ValueError("pii `scope: request` only applies to `action: mask`")
         built_in = [(name.upper(), name, _PII_PATTERNS[name]) for name in _PII_PATTERNS if name in self.entities]
+        if "credit_card" in self.entities:
+            built_in.insert(0, ("CREDIT_CARD", "credit_card", _GROUPED_19_DIGIT_CARD))
         custom = [(name, None, pattern) for name, pattern in self.custom_patterns.items()]
         self._detectors = [
             (label, entity, compile_regex(pattern, f"pattern for {label}"))
@@ -596,22 +810,25 @@ class PIIHook(TextGuardHook):
 
     def _violates(self, text: str) -> bool:
         return any(
-            _is_valid_match(entity, match.group(0))
-            for _, entity, pattern in self._detectors
-            for match in pattern.finditer(text, overlapped=True, timeout=REGEX_TIMEOUT_SECONDS)
+            next(_valid_matches(pattern, text, entity), None) is not None for _, entity, pattern in self._detectors
         )
 
-    def _mask(self, ctx: HookContext, text: str, origin: str) -> str:
+    def _mask(self, ctx: HookContext, text: str, origin: str, issued: set[str] | None = None) -> str:
+        if issued is None:
+            issued = _issued_placeholders(ctx, self)
         for label, entity, pattern in self._detectors:
 
-            def replace(match, label=label, entity=entity):
-                found = match.group(0)
-                return self._placeholder(ctx, label, found, origin) if _is_valid_match(entity, found) else found
+            def replace(found: str, label=label) -> str:
+                placeholder = self._placeholder(ctx, label, found, origin)
+                issued.add(placeholder)
+                return placeholder
 
-            if entity in _VALIDATED_ENTITIES:
-                text = _sub_validated(pattern, text, replace, entity)
-            else:
-                text = pattern.sub(replace, text, timeout=REGEX_TIMEOUT_SECONDS)
+            def mask(part: str, pattern=pattern, entity=entity, replace=replace) -> str:
+                if entity in _VALIDATED_ENTITIES:
+                    return _sub_validated(pattern, part, replace, entity)
+                return pattern.sub(lambda match: replace(match.group(0)), part, timeout=REGEX_TIMEOUT_SECONDS)
+
+            text = _map_outside_placeholders(text, mask, issued)
         return text
 
     def _restore(self, ctx: HookContext, text: str, only_origin: str | None = None) -> str:
@@ -646,22 +863,23 @@ class PIIHook(TextGuardHook):
     def live_text(self, ctx: HookContext, text: str) -> str:
         """The streamed answer is masked (and restored) on a copy of the run state, so that the partial texts of a
         stream leave no placeholder behind in the real mapping."""
+        issued = _issued_placeholders(ctx, self)  # read from the run: the copy holds only this hook's store
         with _locked_store(ctx) as store:
             snapshot = {"hooks": {ctx.hook_key: copy.deepcopy(store)}}
         preview = dataclasses.replace(ctx, state=snapshot, lock=threading.RLock(), session_id=None, user_id=None)
         if "output" in self.on:
-            text = self._mask(preview, text, "output")
+            text = self._mask(preview, text, "output", issued)
         if self.restore_in_output:
             text = self._restore(preview, text, only_origin="input")
         return text
 
     def before_model(self, ctx: HookContext, messages: list) -> Decision:
         """``scope: request``: send a masked copy of the history; the history itself is left alone."""
-        masked = []
+        masked, issued = [], _issued_placeholders(ctx, self)
         for message in messages:
             origin = self._origin_of(message)
             masked.append(
-                map_message_text(message, lambda text, origin=origin: self._mask(ctx, text, origin))
+                map_message_text(message, lambda text, origin=origin: self._mask(ctx, text, origin, issued))
                 if origin in self.on
                 else message
             )
@@ -690,9 +908,34 @@ class PIIHook(TextGuardHook):
 
         if args and isinstance(call.input, dict):
             restored = {key: put_back(value) if key in args else value for key, value in call.input.items()}
+            checked = [value for key, value in restored.items() if key in args]
         else:
             restored = put_back(call.input)
+            checked = [restored]
+        if lost := self._lost_placeholders(ctx, checked):
+            # A tool that is meant to get the real value never gets the placeholder in its place.
+            if len(lost) == 1:
+                reason = f"the value behind {lost[0]} is no longer available. Ask the user for it again."
+            else:
+                reason = f"the values behind {', '.join(lost)} are no longer available. Ask the user for them again."
+            return Block(f"The call was not run: {reason}", BlockAs.OBSERVATION)
         return Modify(restored) if restored != call.input else ALLOW
+
+    def _lost_placeholders(self, ctx: HookContext, values: list) -> list[str]:
+        """The placeholders of this hook in ``values`` that no ``pii`` hook of the run can restore, such as one from
+        an earlier turn of the session that ran in another process."""
+        labels = {label for label, _, _ in self._detectors}
+        found: list[str] = []
+
+        def collect(text: str) -> str:
+            found.extend(match.group(0) for match in _PLACEHOLDER.finditer(text) if match.group("label") in labels)
+            return text
+
+        map_strings(values, collect)
+        if not found:
+            return []
+        known = _issued_placeholders(ctx, self, callers=False)
+        return list(dict.fromkeys(placeholder for placeholder in found if placeholder not in known))
 
     def on_output(self, ctx: HookContext, answer: Any) -> Decision:
         value = answer
@@ -708,8 +951,12 @@ class PIIHook(TextGuardHook):
         return Modify(value) if value != answer else ALLOW
 
 
+DETECTOR_NODES = (PromptInjectionDetector, LlamaGuardDetector, PIIDetector)
+
+
 class DetectorConfig(BaseModel):
-    """The detector node to use and the workflow connection it talks through (no API key in the hook)."""
+    """The earlier way to write a ``detector``: a ``kind`` and the connection, still accepted and built into the
+    detector node (``prompt_injection``: ``PromptInjectionDetector``, ``llama_guard``: ``LlamaGuardDetector``)."""
 
     model_config = ConfigDict(extra="forbid", arbitrary_types_allowed=True)
 
@@ -724,11 +971,12 @@ class DetectorConfig(BaseModel):
         """A dumped connection (a dict with its dotted ``type``) is rebuilt as that connection class."""
         if not (isinstance(value, dict) and value.get("type")):
             return value
-        module_name, _, class_name = str(value["type"]).rpartition(".")
         try:
-            connection_class = getattr(importlib.import_module(module_name), class_name)
+            connection_class = import_type(str(value["type"]))
         except (ImportError, AttributeError, ValueError) as e:
             raise ValueError(f"connection type {value['type']!r} could not be imported: {e}") from e
+        if not (isinstance(connection_class, type) and issubclass(connection_class, (HuggingFace, Lakera, Replicate))):
+            raise ValueError(f"connection type {value['type']!r} is not a HuggingFace, Lakera or Replicate connection")
         return connection_class(**{key: item for key, item in value.items() if key != "type"})
 
     @model_validator(mode="after")
@@ -740,55 +988,121 @@ class DetectorConfig(BaseModel):
             )
         return self
 
+    def node(self) -> LlamaGuardDetector | PromptInjectionDetector:
+        node_class = LlamaGuardDetector if self.kind == "llama_guard" else PromptInjectionDetector
+        options = self.model_dump(include={"model", "timeout"}, exclude_none=True)
+        return node_class(connection=self.connection, **options)
+
+
+def _inline_defs(schema: dict) -> dict:
+    """``schema`` with the ``$ref``s to its own ``$defs`` replaced by the definitions, so it can be nested anywhere."""
+    definitions = schema.pop("$defs", {})
+
+    def inline(value):
+        if isinstance(value, dict):
+            if (ref := value.get("$ref", "")).startswith("#/$defs/"):
+                siblings = {key: item for key, item in value.items() if key != "$ref"}
+                return {**inline(definitions[ref.rpartition("/")[2]]), **siblings}
+            return {key: inline(item) for key, item in value.items()}
+        if isinstance(value, list):
+            return [inline(item) for item in value]
+        return value
+
+    return inline(schema)
+
+
+class _DetectorNodeSchema:
+    """JSON schema of ``detector``: one of ``DETECTOR_NODES``, written as a node config, like an agent's ``llm``."""
+
+    @classmethod
+    def __get_pydantic_json_schema__(cls, core_schema, handler) -> dict:
+        nodes = [_inline_defs(node._generate_json_schema(fields=["model", "timeout"])) for node in DETECTOR_NODES]
+        return {"anyOf": [{"type": "object", **schema} for schema in nodes]}
+
+
+def build_detector_node(data: dict) -> Node:
+    """A detector node from its config, built as the YAML loader builds a node. ``connection`` is an inline config
+    or a connection instance."""
+    from dynamiq.serializers.loaders.yaml import WorkflowYAMLLoader
+
+    data, connections = dict(data), {}
+    if isinstance(connection := data.get("connection"), BaseConnection):
+        connections[connection.id], data["connection"] = connection, connection.id
+    return WorkflowYAMLLoader.get_updated_node_init_data_with_initialized_nodes(
+        {"detector": data}, nodes={}, flows={}, connections=connections, prompts={}, registry={}, init_components=True
+    )["detector"]
+
 
 @register_hook("prompt_injection")
 class PromptInjectionHook(GuardHook):
-    """Check the user's input and tool results (failed calls included) with a hosted detector.
+    """Check the user's input and tool results (failed calls included) with a detector node.
 
-    ``detector.connection`` references a connection of the workflow (``connection: lakera-conn``). A detector that
-    errors fails per ``on_error`` (closed by default). Each message and each tool result is checked once, as one text
-    (several detector calls only when it is longer than ``max_chars``). The detector sees the text after the masking
-    hooks (``pii``) ran, whatever the order of the list.
+    ``detector`` is written as a node config, like an agent's ``llm``: ``type`` is the node
+    (``dynamiq.nodes.detectors.PromptInjectionDetector``, ``LlamaGuardDetector`` or ``PIIDetector``, or any node that
+    takes a ``message``) and ``connection`` references a connection of the workflow (``connection: lakera-conn``).
+    The earlier ``kind``/``connection`` form still loads. A detector that errors fails per ``on_error`` (closed by
+    default). Each message and each tool result is checked once, as one text (several detector calls only when it is
+    longer than ``max_chars``). The detector sees the text after the masking hooks (``pii``) ran, whatever the order
+    of the list.
     """
 
     message: str = "Potential prompt injection detected; the content was withheld."
-    detector: DetectorConfig
+    detector: Annotated[Node, _DetectorNodeSchema]
     on: list[Literal["input", "tool_result"]] = Field(default_factory=lambda: ["input", "tool_result"], min_length=1)
     max_chars: int = Field(default=20000, gt=0, description="The longest text sent to the detector in one call.")
+    screens_context: ClassVar[bool] = True
 
-    _node: LlamaGuardDetector | PromptInjectionDetector | None = PrivateAttr(default=None)
+    @field_validator("detector", mode="before")
+    @classmethod
+    def _build_detector(cls, value):
+        if isinstance(value, DetectorConfig):
+            return value.node()
+        if isinstance(value, dict):
+            return build_detector_node(value) if value.get("type") else DetectorConfig.model_validate(value).node()
+        return value
+
+    @field_validator("detector")
+    @classmethod
+    def _detector_takes_a_message(cls, value: Node):
+        input_schema = getattr(value, "input_schema", None)
+        if input_schema is None or "message" not in input_schema.model_fields:
+            raise ValueError(f"detector {value.type} does not take a `message`; use a detector node")
+        return value
+
+    @field_serializer("detector")
+    def _dump_detector(self, detector: Node) -> dict:
+        return detector.to_dict()
 
     def points(self) -> set[HookPoint]:
         return {_RUN_POINTS[name] for name in self.on}
-
-    def _detector_node(self) -> LlamaGuardDetector | PromptInjectionDetector:
-        if self._node is None:
-            node_class = LlamaGuardDetector if self.detector.kind == "llama_guard" else PromptInjectionDetector
-            options = self.detector.model_dump(include={"model", "timeout"}, exclude_none=True)
-            self._node = node_class(connection=self.detector.connection, **options)
-        return self._node
 
     def order(self, point: HookPoint) -> int:
         return 1
 
     def detect(self, ctx: HookContext, text: str) -> bool:
-        """Whether the detector flags ``text``. Override to plug another detector."""
+        """Whether the detector flags ``text``. Override to plug in a detector that is not a node."""
         config = ctx.config or RunnableConfig(callbacks=[])
         options = {"parent_run_id": ctx.run_id} if ctx.run_id else {}
-        result = self._detector_node().run_sync(input_data={"message": text}, config=config, **options)
+        result = self.detector.run_sync(input_data={"message": text}, config=config, **options)
         if result.status != RunnableStatus.SUCCESS:
             raise RuntimeError(f"detector failed: {result.error.message if result.error else result.status}")
         output = result.output or {}
-        return bool(output["prompt_detected"]) if "prompt_detected" in output else output.get("is_safe") is False
+        for flag in ("prompt_detected", "is_detected"):
+            if output.get(flag) is not None:
+                return bool(output[flag])
+        if output.get("is_safe") is not None:
+            return output["is_safe"] is False
+        raise ValueError(f"detector output has no verdict (prompt_detected, is_detected or is_safe): {sorted(output)}")
 
-    def _batches(self, value: Any) -> Iterator[str]:
-        """All the text of ``value`` joined, cut into pieces of at most ``max_chars``."""
-        text = "\n".join(part for part in iter_strings(value) if part)
-        for start in range(0, len(text), self.max_chars):
-            yield text[start : start + self.max_chars]
+    def _batches(self, ctx: HookContext, value: Any) -> Iterator[str]:
+        """All the text of ``value`` joined and normalized for detection, in windows of at most ``max_chars`` that
+        overlap by ``BATCH_OVERLAP_RATIO``, so that an injection one window cuts is whole in the next."""
+        joined = "\n".join(part for part in iter_strings(value) if part)
+        if text := _detection_text(joined, _issued_placeholders(ctx, self)):
+            yield from split_windows(text, self.max_chars, int(self.max_chars * BATCH_OVERLAP_RATIO))
 
     def on_input(self, ctx: HookContext, text: str) -> Decision:
-        return self.violation() if any(self.detect(ctx, batch) for batch in self._batches(text)) else ALLOW
+        return self.violation() if any(self.detect(ctx, batch) for batch in self._batches(ctx, text)) else ALLOW
 
     def after_tool(self, ctx: HookContext, call: ToolCall, result: ToolResult) -> Decision:
-        return self.violation() if any(self.detect(ctx, batch) for batch in self._batches(result)) else ALLOW
+        return self.violation() if any(self.detect(ctx, batch) for batch in self._batches(ctx, result)) else ALLOW

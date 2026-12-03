@@ -3,11 +3,18 @@
 import builtins
 import os
 import posixpath
-from typing import Any
+from typing import Any, TypeVar
 
 from pydantic import ConfigDict, Field, field_validator
 
-from .base import MemoryEntry, MemoryNotFoundError, MemoryStore, MemoryStoreError
+from .base import MemoryEntry, MemoryHit, MemoryNote, MemoryNotFoundError, MemoryStore, MemoryStoreError
+
+
+_Entry = TypeVar("_Entry", bound=MemoryEntry)
+
+# The largest page a widened search asks a mounted store for. The platform memory store rejects
+# any search limit above 50.
+_MAX_SEARCH_PAGE = 50
 
 
 def normalize_path(path: str) -> str:
@@ -104,6 +111,10 @@ class CompositeMemoryStore(MemoryStore):
         }
         return data
 
+    def scope_of(self, path: str) -> str:
+        store, inner, route = self._resolve(path)
+        return f"{route}{store.scope_of(inner)}"
+
     def describe_namespaces(self) -> dict[str, str]:
         """Compose the routes' descriptions the same way routing composes the routes themselves."""
         described: dict[str, str] = {}
@@ -111,6 +122,10 @@ class CompositeMemoryStore(MemoryStore):
             for sub_prefix, text in store.describe_namespaces().items():
                 described[f"{prefix}{sub_prefix}"] = text
         return described
+
+    def content_limit(self) -> int | None:
+        """The tightest of the routes' limits, since a memory may be written to any of them."""
+        return min((limit for store in self.routes.values() if (limit := store.content_limit())), default=None)
 
     def identity(self):
         """A composite is distinct from its routes, and from any other set of routes."""
@@ -131,37 +146,40 @@ class CompositeMemoryStore(MemoryStore):
             )
         return self.routes[match], normalized[len(match) :], match
 
-    @staticmethod
-    def _mounted(route: str, entries: builtins.list[MemoryEntry]) -> builtins.list[MemoryEntry]:
-        """Put the mount point back on paths coming out of a store."""
-        return [entry.model_copy(update={"path": f"{route}{entry.path}"}) for entry in entries]
+    def _visible_entries(self, route: str, entries: builtins.list[_Entry]) -> builtins.list[_Entry]:
+        """Mount paths and keep entries owned by this route."""
+        visible: list[_Entry] = []
+        for entry in entries:
+            path = f"{route}{entry.path}"
+            _, _, owning_route = self._resolve(path)
+            if owning_route == route:
+                visible.append(entry.model_copy(update={"path": path}))
+        return visible
 
     def list(self, prefix: str = "", user_id: str | None = None) -> builtins.list[MemoryEntry]:
-        """List memories under ``prefix``: the route it falls inside, plus every route at or below it.
+        """List visible memories under ``prefix``, using the longest matching mount for each path."""
+        entries: list[MemoryEntry] = []
+        for route, store, inner in self._routes_under(prefix):
+            entries.extend(self._visible_entries(route, store.list(inner, user_id)))
+        return entries
 
-        Both must answer, or a nested route's memories are missing from a listing of their own
-        directory. They never overlap: an enclosing route is no longer than ``prefix``, one at or
-        below it is strictly longer.
+    def _routes_under(self, prefix: str) -> builtins.list[tuple[str, MemoryStore, str]]:
+        """Each route a listing or search of ``prefix`` reaches, with the prefix inside that route.
+
+        Both the route ``prefix`` falls inside and every route at or below it, or a nested route's
+        memories go missing from a listing of their own directory. They never overlap: an enclosing
+        route is no longer than ``prefix``, one at or below it is strictly longer.
         """
         normalized = normalize_path(prefix)
         scope = f"{normalized}/" if normalized else ""
-        entries: list[MemoryEntry] = []
-
+        reached: list[tuple[str, MemoryStore, str]] = []
         if normalized:
             for route in sorted(self.routes, key=len, reverse=True):
                 if normalized.startswith(route):
-                    entries.extend(
-                        self._mounted(route, self.routes[route].list(normalized[len(route) :], user_id))
-                    )
+                    reached.append((route, self.routes[route], normalized[len(route) :]))
                     break
-
-        entries.extend(
-            entry
-            for route, store in self.routes.items()
-            if route.startswith(scope)
-            for entry in self._mounted(route, store.list(user_id=user_id))
-        )
-        return entries
+        reached.extend((route, store, "") for route, store in self.routes.items() if route.startswith(scope))
+        return reached
 
     def read(self, path: str, user_id: str | None = None) -> str:
         """Read from the memory owning the path."""
@@ -172,13 +190,70 @@ class CompositeMemoryStore(MemoryStore):
             # Name the path the caller used, not the one inside the store.
             raise MemoryNotFoundError(f"Memory '{route}{inner}' not found", operation="read", path=path) from None
 
+    def read_note(self, path: str, user_id: str | None = None) -> MemoryNote:
+        """Read from the memory owning the path, with its links mounted like its own path.
+
+        Links resolve inside one store, so a link and a backlink always share the note's route.
+        """
+        store, inner, route = self._resolve(path)
+        try:
+            note = store.read_note(inner, user_id)
+        except MemoryNotFoundError:
+            raise MemoryNotFoundError(f"Memory '{route}{inner}' not found", operation="read", path=path) from None
+        return note.model_copy(
+            update={
+                "path": f"{route}{note.path}",
+                "links": [
+                    link.model_copy(update={"path": f"{route}{link.path}"}) if link.path else link
+                    for link in note.links
+                ],
+                "backlinks": [f"{route}{backlink}" for backlink in note.backlinks],
+            }
+        )
+
+    def search(
+        self, query: str, prefix: str = "", limit: int = 10, user_id: str | None = None
+    ) -> builtins.list[MemoryHit]:
+        """Search visible memories under the prefix and merge the hits by score.
+
+        A score is the share of the query's words a memory holds, so scores for one query compare
+        across routes; equal scores keep each route's own order.
+        """
+        hits: list[MemoryHit] = []
+        for route, store, inner in self._routes_under(prefix):
+            route_limit = limit
+            while True:
+                found = store.search(query, inner, route_limit, user_id)
+                visible = self._visible_entries(route, found)
+                if len(visible) >= limit or len(found) < route_limit or route_limit >= _MAX_SEARCH_PAGE:
+                    hits.extend(visible)
+                    break
+                # Hidden results can crowd visible matches out of a full page. Each retry repeats the
+                # store's search, so the page grows only up to what every store accepts.
+                route_limit = min(route_limit * 2, _MAX_SEARCH_PAGE)
+        hits.sort(key=lambda hit: -hit.score)
+        return hits[:limit]
+
     def write(self, path: str, content: str, user_id: str | None = None) -> MemoryEntry:
         """Write to the memory owning the path."""
         store, inner, route = self._resolve(path)
         entry = store.write(inner, content, user_id)
         return entry.model_copy(update={"path": f"{route}{entry.path}"})
 
+    def write_if_unchanged(
+        self, path: str, content: str, expected_hash: str | None, user_id: str | None = None
+    ) -> MemoryEntry:
+        """Write to the memory owning the path, only while it holds what was read, or is absent."""
+        store, inner, route = self._resolve(path)
+        entry = store.write_if_unchanged(inner, content, expected_hash, user_id)
+        return entry.model_copy(update={"path": f"{route}{entry.path}"})
+
     def delete(self, path: str, user_id: str | None = None) -> bool:
         """Delete from the memory owning the path."""
         store, inner, _route = self._resolve(path)
         return store.delete(inner, user_id)
+
+    def delete_if_unchanged(self, path: str, expected_hash: str, user_id: str | None = None) -> bool:
+        """Delete from the memory owning the path, only while it holds what was read."""
+        store, inner, _route = self._resolve(path)
+        return store.delete_if_unchanged(inner, expected_hash, user_id)

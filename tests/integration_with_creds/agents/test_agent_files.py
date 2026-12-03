@@ -5,11 +5,10 @@ import pytest
 
 from dynamiq import ROOT_PATH, Workflow
 from dynamiq.callbacks import TracingCallbackHandler
-from dynamiq.connections import Gemini as GeminiConnection
 from dynamiq.connections import OpenAI as OpenAIConnection
 from dynamiq.flows import Flow
 from dynamiq.nodes.agents import Agent
-from dynamiq.nodes.llms import Gemini, OpenAI
+from dynamiq.nodes.llms import OpenAI
 from dynamiq.nodes.types import InferenceMode
 from dynamiq.runnables import RunnableConfig, RunnableStatus
 from dynamiq.storages.file import FileStoreConfig
@@ -17,7 +16,6 @@ from dynamiq.storages.file.in_memory import InMemoryFileStore
 from dynamiq.utils.logger import logger
 
 
-# Path fixtures
 @pytest.fixture(scope="module")
 def data_folder_path():
     return os.path.join(os.path.dirname(ROOT_PATH), "examples", "components", "data")
@@ -56,7 +54,6 @@ def image_bytes_2(image_file_path):
     return image_file
 
 
-# Test configuration fixtures
 @pytest.fixture(scope="module")
 def agent_role():
     return "helpful assistant that describes images and saves the description to a file when asked."
@@ -77,36 +74,19 @@ def expected_camera_keywords():
 
 @pytest.fixture(scope="module")
 def run_config():
-    return RunnableConfig(request_timeout=120)
+    return RunnableConfig()
 
 
-# Connection fixtures
 @pytest.fixture(scope="module")
 def openai_connection():
     return OpenAIConnection()
 
 
 @pytest.fixture(scope="module")
-def gemini_connection():
-    return GeminiConnection()
-
-
-# LLM fixtures
-@pytest.fixture(scope="module")
 def openai_llm(openai_connection):
     return OpenAI(
         connection=openai_connection,
         model="gpt-4o-mini",
-        max_tokens=3000,
-        temperature=0.1,
-    )
-
-
-@pytest.fixture(scope="module")
-def gemini_llm(gemini_connection):
-    return Gemini(
-        connection=gemini_connection,
-        model="gemini-3.0-flash-exp",
         max_tokens=3000,
         temperature=0.1,
     )
@@ -191,7 +171,6 @@ def _run_and_assert_agent(agent, input_data, expected_keywords, run_config, expe
     [
         ("openai_llm", InferenceMode.XML),
         ("openai_llm", InferenceMode.DEFAULT),
-        # ("openai_llm", InferenceMode.FUNCTION_CALLING),
         ("openai_llm", InferenceMode.STRUCTURED_OUTPUT),
     ],
 )

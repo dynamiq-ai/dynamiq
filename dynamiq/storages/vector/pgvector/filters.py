@@ -2,6 +2,7 @@ from datetime import datetime
 from typing import Any, Literal
 
 from psycopg.sql import SQL
+from psycopg.sql import Literal as SQLLiteral
 from psycopg.types.json import Jsonb
 
 from dynamiq.storages.vector.exceptions import VectorStoreFilterException
@@ -61,8 +62,16 @@ def _qualify_metadata_fields(filters: dict[str, Any], top_level_fields: set[str]
     if "field" in filters:
         condition = filters.copy()
         field = condition["field"]
-        if isinstance(field, str) and "." not in field and field not in top_level_fields:
-            condition["field"] = f"metadata.{field}"
+        if not isinstance(field, str):
+            msg = f"Filter field must be a string, got {type(field)}"
+            raise VectorStoreFilterException(msg)
+        if field in top_level_fields or field.startswith("metadata."):
+            return condition
+        if "." in field:
+            # Anything that is neither a known column nor a metadata key would be inlined into the SQL as-is.
+            msg = f"Unknown filter field '{field}'. Use a top-level field or 'metadata.<key>'"
+            raise VectorStoreFilterException(msg)
+        condition["field"] = f"metadata.{field}"
         return condition
 
     if "conditions" not in filters:
@@ -183,20 +192,19 @@ def _parse_metadata_fields_in_metadata(field: str, value: Any) -> str:
         str: The modified field with the correct type casting.
     """
 
-    # Get the field name from the metadata field
     field_name = field.split(".", 1)[-1]
 
-    # Retrieve the field using the ->> operator
-    field = f"metadata->>'{field_name}'"
+    # The key is user-controlled: quote it as a SQL string literal, and escape `%` so psycopg
+    # does not read it as a parameter placeholder.
+    key_literal = SQLLiteral(field_name).as_string(None).strip().replace("%", "%%")
+    field = f"metadata->>{key_literal}"
 
-    # Determine the type for casting
     type_value = None
     if isinstance(value, list) and value:
         type_value = PYTHON_TO_PGVECTOR_DATA_TYPE.get(type(value[0]))
     else:
         type_value = PYTHON_TO_PGVECTOR_DATA_TYPE.get(type(value))
 
-    # Cast the field to the correct type
     if type_value:
         field = f"({field})::{type_value}"
 
@@ -388,6 +396,21 @@ def _less_than_equal(field: str, value: Any) -> tuple[str, Any]:
     return _comparison_operator(field, value, "<=")
 
 
+def _array_type(field: str, value: list) -> str:
+    """
+    Returns the SQL type the `in` / `not in` array must be cast to so it matches the (possibly cast) field.
+
+    Args:
+        field (str): The field to compare, already cast by `_parse_metadata_fields_in_metadata` if needed.
+        value (list): The list of values to compare against.
+
+    Returns:
+        str: The type name of the array elements.
+    """
+    type_value = PYTHON_TO_PGVECTOR_DATA_TYPE.get(type(value[0])) if value else None
+    return type_value if type_value and field.endswith(f")::{type_value}") else "text"
+
+
 def _not_in(field: str, value: Any) -> tuple[str, list]:
     """
     Creates a `not in` comparison filter.
@@ -403,7 +426,7 @@ def _not_in(field: str, value: Any) -> tuple[str, list]:
         VectorStoreFilterException: If the value is not a list or contains unsupported types.
     """
     _validate_list_value(field, value, "not in")
-    return f"{field} IS NULL OR {field} != ALL(%s::text[])", value
+    return f"({field} IS NULL OR {field} != ALL(%s::{_array_type(field, value)}[]))", value
 
 
 def _in(field: str, value: Any) -> tuple[str, list]:
@@ -421,7 +444,7 @@ def _in(field: str, value: Any) -> tuple[str, list]:
         VectorStoreFilterException: If the value is not a list or contains unsupported types.
     """
     _validate_list_value(field, value, "in")
-    return f"{field} = ANY(%s::text[])", value
+    return f"{field} = ANY(%s::{_array_type(field, value)}[])", value
 
 
 def _contains_any(field: str, value: Any) -> tuple[str, list]:

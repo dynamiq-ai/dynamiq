@@ -37,11 +37,6 @@ def _contents(documents):
     return [doc.content for doc in documents]
 
 
-# ---------------------------------------------------------------------------
-# (a) Correctness + output ordering with multiple files of different types
-# ---------------------------------------------------------------------------
-
-
 def test_preserves_output_order_with_files(converter):
     """Documents map back to the input files in their original order."""
     files = [_txt(f"content number {i}", f"file_{i}.txt") for i in range(8)]
@@ -94,11 +89,6 @@ def test_file_paths_preserve_per_file_metadata(tmp_path, converter):
         assert f"body {idx}" in doc.content
 
 
-# ---------------------------------------------------------------------------
-# (b) Conversions actually run concurrently
-# ---------------------------------------------------------------------------
-
-
 def test_conversions_run_concurrently_via_barrier(converter):
     """All N converters must be inside run() simultaneously, proving real parallelism.
 
@@ -148,7 +138,6 @@ def test_parallel_is_faster_than_sequential(converter):
 
     assert result.status == RunnableStatus.SUCCESS
     sequential_estimate = n * sleep_s
-    # Parallel execution should be well under half the sequential time.
     assert (
         elapsed < sequential_estimate / 2
     ), f"Expected parallel run << {sequential_estimate:.3f}s sequential, got {elapsed:.3f}s"
@@ -354,11 +343,6 @@ def test_cancellation_during_extraction_is_not_masked(converter):
     assert converter_calls == []
 
 
-# ---------------------------------------------------------------------------
-# (c) Error propagation matches prior behavior
-# ---------------------------------------------------------------------------
-
-
 def test_single_file_failure_fails_the_node(converter):
     """A failure converting one file fails the whole node (no silent swallowing)."""
     files = [_txt(f"body {i}", f"f{i}.txt") for i in range(4)]
@@ -382,8 +366,18 @@ def test_single_file_failure_fails_the_node(converter):
     assert result.status == RunnableStatus.FAILURE
 
 
-def test_failure_stops_pending_files(converter):
+def test_failure_stops_pending_files(converter, monkeypatch):
     """An early failure stops files that have not started, mirroring sequential fail-fast."""
+    from dynamiq.nodes.converters import multi_file_type_converter
+
+    # A main thread slow to see the failure, as on a busy runner, must not let the worker start later files.
+    real_wait = multi_file_type_converter.wait
+
+    def slow_wait(fs, timeout=None):
+        time.sleep(0.2)
+        return real_wait(fs, timeout=timeout)
+
+    monkeypatch.setattr(multi_file_type_converter, "wait", slow_wait)
     n = 6
     converter.max_workers = 1  # serialize so the failure lands before later files start
     files = [_txt(f"body {i}", f"f{i}.txt") for i in range(n)]
@@ -407,7 +401,7 @@ def test_failure_stops_pending_files(converter):
         TextFileConverter.run = original_run
 
     assert result.status == RunnableStatus.FAILURE
-    assert len(started) < n  # files after the failure never started converting
+    assert started == ["f0.txt", "f1.txt"]  # files after the failure never started converting
 
 
 def test_failure_reports_first_error_in_input_order(converter):

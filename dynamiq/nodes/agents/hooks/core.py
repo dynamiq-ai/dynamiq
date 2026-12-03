@@ -7,7 +7,10 @@ and ``Skip`` end the evaluation, and an ``Ask`` (``before_tool``) is answered on
 ==============  ==========================================  ===============================================
 Point           When                                        Value (what ``Modify`` replaces)
 ==============  ==========================================  ===============================================
-on_input        once per run                                ``str``, the user's message text
+on_input        once per run; hooks that set                ``str``, the message text, or one text of
+                ``screens_context`` also run on each        ``context``
+                text of the run input's ``context``,
+                dict keys included
 before_model    every LLM call                              ``list[Message]``, what is sent
 after_model     every LLM call that succeeded               ``dict``, ``{"content", "tool_calls"}``
 before_tool     every tool call (sub-agents included)       the tool input, after ``tool_params`` merging
@@ -22,8 +25,8 @@ data goes in ``ctx.hook_state``, never on the hook.
 import contextvars
 import dataclasses
 import fnmatch
-import importlib
 import re
+import sys
 import threading
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
@@ -43,6 +46,7 @@ from dynamiq.nodes.agents.exceptions import (
 )
 from dynamiq.runnables import RunnableConfig
 from dynamiq.types.feedback import FeedbackMethod
+from dynamiq.utils.lazy_imports import import_type
 from dynamiq.utils.logger import logger
 
 
@@ -56,6 +60,8 @@ class HookPoint(str, Enum):
 
 
 TOOL_POINTS = (HookPoint.BEFORE_TOOL, HookPoint.AFTER_TOOL)
+# Where a server puts what tells its tenants apart in ``RunnableConfig.trusted_context``.
+TRUSTED_SCOPE_KEY = "dynamiq"
 REVERSED_POINTS = (HookPoint.AFTER_MODEL, HookPoint.AFTER_TOOL, HookPoint.ON_OUTPUT)
 
 
@@ -182,9 +188,12 @@ class HookContext:
     hooks: list[tuple[str, "Hook"]] = field(default_factory=list)
     memory_transforms: list = field(default_factory=list)
     approval_lock: Any = field(default_factory=threading.Lock)
-    pending_approvals: dict[str, tuple["HookContext", ToolCall]] = field(default_factory=dict)
+    # Calls that are waiting for an approval or running: a checkpoint taken meanwhile leaves out the slots they
+    # took (e.g. a call count), since such a call is replayed on resume and takes them again.
+    pending_calls: dict[str, tuple["HookContext", ToolCall]] = field(default_factory=dict)
     approver: Any = None  # the agent whose input stream carries this run's approval requests
     trusted: dict[str, Any] = field(default_factory=dict)
+    parent: "HookContext | None" = None  # the run of the agent that called this one as a tool
 
     def for_call(self, **changes) -> "HookContext":
         """A view for one call that shares ``state`` and ``lock`` with the run context."""
@@ -233,10 +242,13 @@ def sanitize_tool_name_pattern(pattern: str) -> str:
 
 
 def register_hook(name: str):
-    """Class decorator: make ``type: <name>`` resolve to the decorated hook."""
+    """Class decorator: make the short name ``type: <name>`` resolve to the decorated hook too. A hook is written
+    with its import path (``Hook.import_path``); the short name stays a shorthand that configs may use."""
 
     def decorator(cls):
-        if HOOK_REGISTRY.get(name, cls) is not cls:
+        registered = HOOK_REGISTRY.get(name, cls)
+        # The same class registers again when its module runs again after a failed import.
+        if (registered.__module__, registered.__qualname__) != (cls.__module__, cls.__qualname__):
             raise ValueError(f"Hook type {name!r} is already registered")
         cls.hook_type = name
         HOOK_REGISTRY[name] = cls
@@ -246,18 +258,25 @@ def register_hook(name: str):
 
 
 class Hook(BaseModel):
-    """Base class of every hook. Override the points you need; reference a Python subclass from YAML with
-    ``type: my_pkg.my_module.MyHook``. Unknown fields are rejected, so a typo cannot yield a hook that does nothing.
+    """Base class of every hook. Override the points you need. A config names a hook by its import path, as it
+    names a node (``type: dynamiq.nodes.agents.hooks.PIIHook``, ``type: my_pkg.my_module.MyHook``); built-ins also
+    load from their short name (``type: pii``). Unknown fields are rejected, so a typo cannot yield a hook that does
+    nothing.
 
     Attributes:
         name: Shown in traces, stream events and block outcomes, and keys the hook's saved state (so it is unique
-            per agent; unnamed hooks of one type are told apart by their order). Defaults to the hook type.
+            per agent; unnamed hooks of one type are told apart by their order). Defaults to the hook's short type
+            name (``pii``).
         tools: Tool points only: the tools the hook applies to (``*`` or empty = all). An entry is a tool name, an MCP
-            server name (all its tools) or a ``*`` pattern of either, e.g. ``github`` or ``delete_*``.
+            server name (all its tools) or a ``*`` pattern of either, e.g. ``github`` or ``delete_*``. It may also be
+            a tool's ``id``, written as it is: a hook that names the id keeps applying when the tool is renamed.
         inherit: Also apply in the sub-agents this agent calls (and theirs), sharing the run state, so that for
             example a PII mapping stays consistent across agents.
         on_error: What to do if the hook itself raises or times out.
         timeout_seconds: Per-call budget; a hook that overruns counts as failed. The worker thread cannot be killed.
+        screens_context: Class attribute. ``on_input`` also runs on each text of the run input's ``context``, dict
+            keys included, which the system prompt shows the model, so the hook cannot tell it from the message.
+            Off unless a hook class opts in, as the built-in text guards do.
     """
 
     model_config = ConfigDict(extra="forbid")
@@ -269,16 +288,24 @@ class Hook(BaseModel):
     timeout_seconds: float | None = Field(default=None, gt=0)
 
     hook_type: ClassVar[str | None] = None
+    screens_context: ClassVar[bool] = False
 
     @model_serializer(mode="wrap")
     def _serialize_with_type(self, handler):
         data = handler(self)
         cls = type(self)
-        if cls.__dict__.get("hook_type"):
-            return {"type": cls.hook_type, **data}
         if cls is Hook:
             return data
-        return {"type": f"{cls.__module__}.{cls.__qualname__}", **data}
+        return {"type": cls.import_path(), **data}
+
+    @classmethod
+    def import_path(cls) -> str:
+        """The ``type`` the hook is written with: the path of its package when the package exports it, as for nodes
+        (``dynamiq.nodes.agents.hooks.PIIHook``), else of its module."""
+        package = cls.__module__.rpartition(".")[0]
+        if package and getattr(sys.modules.get(package), cls.__name__, None) is cls:
+            return f"{package}.{cls.__name__}"
+        return f"{cls.__module__}.{cls.__qualname__}"
 
     def on_input(self, ctx: HookContext, text: str) -> Decision:
         return ALLOW
@@ -328,6 +355,13 @@ class Hook(BaseModel):
         patterns = [sanitize_tool_name_pattern(pattern) for pattern in self.tools]
         return any(fnmatch.fnmatchcase(name, pattern) for pattern in patterns for name in names)
 
+    def lists_tool_id(self, tool_id: str | None) -> bool:
+        """Whether ``tools`` names the tool by its ``id``, matched whole and as written, never by a pattern."""
+        return tool_id is not None and tool_id in self.tools
+
+    def applies_to(self, call: ToolCall) -> bool:
+        return self.matches_tool(call.name, call.group) or self.lists_tool_id(call.tool_id)
+
     def hides_tool(self, tool_name: str, group: str | None = None) -> bool:
         """Whether the model should not be offered the tool at all (it could only be refused)."""
         return False
@@ -342,15 +376,21 @@ class Hook(BaseModel):
         give back what ``before_tool`` took, e.g. a call count."""
 
 
+def builtin_hook_types() -> list[str]:
+    """The import paths of the built-in hooks, for messages and schemas."""
+    return sorted(hook_class.import_path() for hook_class in HOOK_REGISTRY.values())
+
+
 def resolve_hook(item: Any) -> Hook:
-    """Build a hook from an instance or a dict (``type: pii`` or ``type: pkg.mod.Class``, plus its fields)."""
+    """Build a hook from an instance or a dict (``type: pkg.mod.Class``, or a built-in's short name such as
+    ``type: pii``, plus its fields)."""
     if isinstance(item, Hook):
         return item
     if not isinstance(item, dict):
         raise ValueError(f"A hook must be a mapping with a `type`, got {type(item).__name__}")
     hook_type = item.get("type")
     if not hook_type:
-        raise ValueError(f"Hook is missing `type` (built-in: {sorted(HOOK_REGISTRY)}, or a dotted class path): {item}")
+        raise ValueError(f"Hook is missing `type` (built-in: {builtin_hook_types()}, or a class path): {item}")
     hook_type = str(hook_type)
     fields = {key: value for key, value in item.items() if key != "type"}
     if True in fields and "on" not in fields:
@@ -359,15 +399,14 @@ def resolve_hook(item: Any) -> Hook:
     if hook_type in HOOK_REGISTRY:
         hook_class = HOOK_REGISTRY[hook_type]
     elif "." in hook_type:
-        module_name, _, class_name = hook_type.rpartition(".")
         try:
-            hook_class = getattr(importlib.import_module(module_name), class_name)
+            hook_class = import_type(hook_type)
         except (ImportError, AttributeError, ValueError) as e:
             raise ValueError(f"Hook type {hook_type!r} could not be imported: {e}") from e
         if not (isinstance(hook_class, type) and issubclass(hook_class, Hook)):
             raise ValueError(f"Hook type {hook_type!r} is not a Hook subclass")
     else:
-        raise ValueError(f"Unknown hook type {hook_type!r}. Built-in types: {sorted(HOOK_REGISTRY)}")
+        raise ValueError(f"Unknown hook type {hook_type!r}. Built-in types: {builtin_hook_types()}")
     return hook_class.model_validate(fields)
 
 
@@ -511,7 +550,7 @@ class HookRunner:
         for index, hook in indexed:
             if point not in hook.points():
                 continue
-            if point in TOOL_POINTS and call is not None and not hook.matches_tool(call.name, call.group):
+            if point in TOOL_POINTS and call is not None and not hook.applies_to(call):
                 continue
             hook_ctx = ctx.for_call(hook_key=self.keys[index])
             try:
@@ -563,7 +602,7 @@ class HookRunner:
         """Tell the hooks that let ``call`` through (all matching ones by default) that it did not run."""
         hooks = passed if passed is not None else list(enumerate(self.hooks))
         for index, hook in hooks:
-            if hook.matches_tool(call.name, call.group):
+            if hook.applies_to(call):
                 hook.refund(ctx.for_call(hook_key=self.keys[index]), call)
 
     @staticmethod

@@ -28,11 +28,7 @@ def create_openai_llm_with_error_handling() -> OpenAI:
     )
 
     return OpenAI(
-        connection=connection,
-        model="gpt-4o-mpini",
-        max_tokens=1000,
-        temperature=0.7,
-        error_handling=error_handling
+        connection=connection, model="gpt-6-luna", max_tokens=1000, temperature=0.7, error_handling=error_handling
     )
 
 
@@ -84,7 +80,7 @@ def run_agent_workflow(input_prompt: str = INPUT_PROMPT) -> tuple[str, bool]:
     try:
         print(f"Running agent with input: {input_prompt}")
 
-        config = RunnableConfig(request_timeout=120)
+        config = RunnableConfig()
 
         result = workflow.run(
             input_data={"input": input_prompt},

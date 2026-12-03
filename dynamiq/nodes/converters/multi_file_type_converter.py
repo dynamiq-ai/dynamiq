@@ -1,6 +1,7 @@
 import copy
 import csv
 import logging
+import threading
 from concurrent.futures import wait
 from io import BytesIO
 from pathlib import Path
@@ -55,6 +56,10 @@ DEFAULT_TIMEOUT_SECONDS = 600.0
 
 # How often the main thread polls for cancellation while parallel conversions run.
 _CANCELLATION_POLL_INTERVAL = 0.05
+
+
+class _SkippedAfterFailure(Exception):
+    """A file not converted because an earlier file failed; never surfaced, as that earlier failure is raised first."""
 
 
 class MultiFileTypeConverterInputSchema(BaseModel):
@@ -197,7 +202,6 @@ class MultiFileTypeConverter(Node):
         self.extension_converter_mapping = {}
 
         if not self.converters:
-            # Create default converter instances
             self.converter_mapping = {
                 file_type: converter_class()
                 for file_type, converter_class in DEFAULT_FILE_TYPE_TO_CONVERTER_CLASS_MAP.items()
@@ -213,7 +217,6 @@ class MultiFileTypeConverter(Node):
 
         self.converter_mapping = {}
 
-        # Map each converter instance to its supported file types
         for converter_instance in converter_instances:
             supported_file_types = self._get_supported_file_types(converter_instance)
 
@@ -221,10 +224,8 @@ class MultiFileTypeConverter(Node):
                 if file_type not in self.converter_mapping:
                     self.converter_mapping[file_type] = converter_instance
 
-        # Add default converters for missing file types
         self._add_missing_default_converters()
 
-        # Add fallback converter for remaining unmapped file types
         self._add_fallback_mapping()
 
     @staticmethod
@@ -245,17 +246,14 @@ class MultiFileTypeConverter(Node):
     def _add_missing_default_converters(self):
         """Instantiate default converters for standard file types that don't have converters yet."""
 
-        # Check which file types are missing converters
         for file_type, converter_class in DEFAULT_FILE_TYPE_TO_CONVERTER_CLASS_MAP.items():
             if file_type not in self.converter_mapping:
-                # Create the default converter for the file type
                 default_converter = converter_class()
                 self.converter_mapping[file_type] = default_converter
 
     def _add_fallback_mapping(self):
         """Setup fallback converter for file types that don't have specific converters from instances list."""
 
-        # Find file types that don't have converters
         file_types_without_converters = [
             file_type for file_type in EXTENSION_MAP.keys() if file_type not in self.converter_mapping
         ]
@@ -432,11 +430,28 @@ class MultiFileTypeConverter(Node):
 
         max_workers = self._resolve_max_workers(len(work_items), config)
 
+        # The lowest index that failed. A worker skips any later file instead of starting it, so a failure stops the
+        # files after it however soon the main thread sees it; earlier files still run, keeping the first error the
+        # one sequential processing would raise.
+        first_failure = len(work_items)
+        failure_lock = threading.Lock()
+
+        def convert(index: int, file: BytesIO, filename: str, meta: dict) -> tuple[list, list[dict]]:
+            nonlocal first_failure
+            if index > first_failure:
+                raise _SkippedAfterFailure(filename)
+            try:
+                return self._convert_one(file, filename, meta, base_run_depends, config, **kwargs)
+            except Exception:
+                with failure_lock:
+                    first_failure = min(first_failure, index)
+                raise
+
         executor = ContextAwareThreadPoolExecutor(max_workers=max_workers)
         try:
             futures = [
-                executor.submit(self._convert_one, file, filename, meta, base_run_depends, config, **kwargs)
-                for file, filename, meta in work_items
+                executor.submit(convert, index, file, filename, meta)
+                for index, (file, filename, meta) in enumerate(work_items)
             ]
             # Resolve futures in input order so the first surfaced error matches sequential
             # processing, while still polling for cancellation; ``finally`` cancels the unstarted

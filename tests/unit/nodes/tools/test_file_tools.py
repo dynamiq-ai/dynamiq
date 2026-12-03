@@ -3,6 +3,7 @@ from datetime import datetime
 from io import BytesIO
 
 import pytest
+from pptx import Presentation
 
 from dynamiq.connections import OpenAI as OpenAIConnection
 from dynamiq.nodes.llms import OpenAI
@@ -17,6 +18,7 @@ from dynamiq.nodes.tools.file_tools import (
     FileType,
     FileWriteInputSchema,
     FileWriteTool,
+    encode_extracted_text,
     validate_file_path,
 )
 from dynamiq.runnables import RunnableResult, RunnableStatus
@@ -115,35 +117,30 @@ def llm_model():
 
 def test_file_read_tool(file_store, sample_file_path, llm_model):
     """Test FileReadTool functionality including initialization, successful read, and error handling."""
-    # Test initialization
     tool = FileReadTool(file_store=file_store, llm=llm_model)
     assert tool.name == "file-read"
     assert tool.group == "tools"
     assert tool.file_store == file_store
 
-    # Create a test file first
     test_content = "Hello, this is test content!"
     file_store.store(sample_file_path, test_content)
 
-    # Test successful read
     input_data = {"file_path": sample_file_path, "brief": "Read test file"}
     result = tool.run(input_data)
 
     assert isinstance(result, RunnableResult)
     assert result.status == RunnableStatus.SUCCESS
-    # FileReadTool now returns text content (string) after processing
+    # FileReadTool returns text content (string) after processing
     assert result.output["content"] == test_content
 
 
 def test_file_write_tool(file_store):
     """Test FileWriteTool functionality including initialization, successful writes, and error handling."""
-    # Test initialization
     tool = FileWriteTool(file_store=file_store)
     assert tool.name == "file-write"
     assert tool.group == "tools"
     assert tool.file_store == file_store
 
-    # Test successful text write
     input_data = {
         "file_path": "test/output.txt",
         "content": "Hello, World!",
@@ -155,12 +152,10 @@ def test_file_write_tool(file_store):
     assert result.status == RunnableStatus.SUCCESS
     assert "written successfully" in result.output["content"]
 
-    # Verify file was actually written
     assert file_store.exists("test/output.txt")
     stored_content = file_store.retrieve("test/output.txt")
     assert stored_content == b"Hello, World!"
 
-    # Test custom content type
     input_data = {
         "file_path": "test/data.csv",
         "content": "name,age\nJohn,30",
@@ -172,7 +167,6 @@ def test_file_write_tool(file_store):
     result = tool.run(input_data)
     assert result.status == RunnableStatus.SUCCESS
 
-    # Verify file with custom content type
     assert file_store.exists("test/data.csv")
     stored_content = file_store.retrieve("test/data.csv")
     assert stored_content == b"name,age\nJohn,30"
@@ -180,18 +174,15 @@ def test_file_write_tool(file_store):
 
 def test_file_list_tool(file_store):
     """Test FileListTool functionality including initialization, listing files, and empty directory."""
-    # Test initialization
     tool = FileListTool(file_store=file_store)
     assert tool.name == "file-list"
     assert tool.group == "tools"
     assert tool.file_store == file_store
 
-    # Create some test files
     file_store.store("test/file1.txt", "content1")
     file_store.store("test/file2.txt", "content2")
     file_store.store("docs/readme.md", "readme content")
 
-    # Test listing files from root
     input_data = {"file_path": "", "recursive": True}
     result = tool.run(input_data)
 
@@ -201,7 +192,6 @@ def test_file_list_tool(file_store):
     assert "file2.txt" in result.output["content"]
     assert "readme.md" in result.output["content"]
 
-    # Test listing from specific directory
     input_data = {"file_path": "test/", "recursive": False}
     result = tool.run(input_data)
 
@@ -210,7 +200,6 @@ def test_file_list_tool(file_store):
     assert "file2.txt" in result.output["content"]
     assert "readme.md" not in result.output["content"]  # Should not be in test/ directory
 
-    # Test empty directory
     input_data = {"file_path": "empty/", "recursive": False}
     result = tool.run(input_data)
 
@@ -266,11 +255,9 @@ def test_file_read_tool_missing_file_returns_recoverable_error(file_store, llm_m
 
 def test_file_tools_integration(file_store, llm_model):
     """Test file tools working together."""
-    # Test tools working together
     write_tool = FileWriteTool(file_store=file_store)
     read_tool = FileReadTool(file_store=file_store, llm=llm_model)
 
-    # Write file
     write_input = {
         "file_path": "test/integration.txt",
         "content": "Integration test content",
@@ -280,13 +267,11 @@ def test_file_tools_integration(file_store, llm_model):
     write_result = write_tool.run(write_input)
     assert write_result.status == RunnableStatus.SUCCESS
 
-    # Read file
     read_input = {"file_path": "test/integration.txt", "brief": "Read integration file"}
     read_result = read_tool.run(read_input)
     assert read_result.status == RunnableStatus.SUCCESS
     assert read_result.output["content"] == "Integration test content"
 
-    # Test different storage instances
     storage2 = InMemoryFileStore()
     storage2.store("test.txt", "Content from storage 2")
 
@@ -345,6 +330,21 @@ def test_file_read_tool_limits_spreadsheet_preview(file_store, llm_model):
     assert "Spreadsheet preview" in content
     assert "Rows: 60" in content
     assert "showing up to 5 row(s)" in content
+
+
+def test_file_read_tool_extracts_text_from_pptx(file_store, llm_model):
+    presentation = Presentation()
+    slide = presentation.slides.add_slide(presentation.slide_layouts[1])
+    slide.shapes.title.text = "Quarterly review"
+    slide.placeholders[1].text = "Checkout conversion improved after the redesign."
+    buffer = BytesIO()
+    presentation.save(buffer)
+    file_store.store("decks/review.pptx", buffer.getvalue())
+
+    result = FileReadTool(file_store=file_store, llm=llm_model).run({"file_path": "decks/review.pptx", "brief": "Read"})
+
+    assert result.status == RunnableStatus.SUCCESS
+    assert "Checkout conversion improved after the redesign." in result.output["content"]
 
 
 def test_file_read_tool_with_sandbox_like_backend(llm_model):
@@ -552,11 +552,6 @@ def test_file_read_tool_unknown_extension_binary_stays_bytes(file_store, llm_mod
 
     assert result.status == RunnableStatus.SUCCESS
     assert result.output["content"] == payload
-
-
-# ---------------------------------------------------------------------------
-# FileWriteTool – edit mode tests
-# ---------------------------------------------------------------------------
 
 
 def test_edit_sequential_and_replace_all(file_store):
@@ -1216,3 +1211,153 @@ def test_file_read_tool_line_range_binary_fallback(file_store, llm_model):
     assert "beta" in result.output["content"]
     assert "gamma" in result.output["content"]
     assert "alpha" not in result.output["content"]
+
+
+@pytest.mark.parametrize("file_path", ["notes/plan.md", "notes/todo.txt"])
+def test_file_read_tool_md_and_txt_are_fresh_after_write(llm_model, file_path):
+    """.md and .txt go through their converter and cache, and a write never leaves the old text served."""
+    file_store = InMemoryFileStore()
+    file_store.store(file_path, b"\n# Plan\n- alpha\n- beta\n")
+    tool = FileReadTool(file_store=file_store, llm=llm_model)
+
+    first = tool.run({"file_path": file_path, "brief": "Read v1"})
+    file_store.store(file_path, b"\n# Plan\n- alpha\n- gamma\n", overwrite=True)
+    second = tool.run({"file_path": file_path, "brief": "Read v2"})
+
+    assert "beta" in first.output["content"]
+    assert "gamma" in second.output["content"]
+    assert "beta" not in second.output["content"]
+
+
+def test_file_read_tool_rereads_a_converted_file_that_changed(file_store, llm_model):
+    """A converted format (here CSV) is re-extracted when the file changes, not served from its old cache."""
+    file_store.store("data/sales.csv", b"region,total\nEMEA,10\n")
+    tool = FileReadTool(file_store=file_store, llm=llm_model)
+    tool.run({"file_path": "data/sales.csv", "brief": "Read v1"})
+
+    file_store.store("data/sales.csv", b"region,total\nAPAC,99\n", overwrite=True)
+    second = tool.run({"file_path": "data/sales.csv", "brief": "Read v2"})
+
+    assert second.status == RunnableStatus.SUCCESS
+    assert "APAC" in second.output["content"]
+    assert "EMEA" not in second.output["content"]
+
+
+def test_file_search_tool_ignores_extracted_text_of_an_older_version(file_store, llm_model):
+    file_store.store("data/sales.csv", b"region,total\nEMEA,10\n")
+    FileReadTool(file_store=file_store, llm=llm_model).run({"file_path": "data/sales.csv", "brief": "Read"})
+    file_store.store("data/sales.csv", b"region,total\nAPAC,99\n", overwrite=True)
+    search_tool = FileSearchTool(file_store=file_store)
+
+    current = search_tool.run({"query": "APAC", "file_path": "data/sales.csv", "brief": "Search"})
+    stale = search_tool.run({"query": "EMEA", "file_path": "data/sales.csv", "brief": "Search stale"})
+
+    assert current.output["content"]["total_matches"] == 1
+    assert stale.output["content"]["total_matches"] == 0
+
+
+def test_file_list_and_search_do_not_show_extracted_text_caches(file_store, llm_model):
+    """The cache is the read tool's own bookkeeping: listing it, or counting a match in it twice, misleads the model."""
+    file_store.store("data/sales.csv", b"region,total\nEMEA,10\n")
+    FileReadTool(file_store=file_store, llm=llm_model).run({"file_path": "data/sales.csv", "brief": "Read"})
+
+    listing = FileListTool(file_store=file_store).run({"brief": "List", "recursive": True})
+    search = FileSearchTool(file_store=file_store).run({"query": "EMEA", "brief": "Search", "recursive": True})
+
+    assert "data/sales.csv" in listing.output["content"]
+    assert EXTRACTED_TEXT_SUFFIX not in listing.output["content"]
+    assert search.output["content"]["total_matches"] == 1
+
+
+def test_file_search_tool_searches_a_cache_named_by_the_read_hint_without_its_header(file_store, llm_model):
+    file_store.store("data/sales.csv", b"region,total\nEMEA,10\n")
+    FileReadTool(file_store=file_store, llm=llm_model).run({"file_path": "data/sales.csv", "brief": "Read"})
+
+    search = FileSearchTool(file_store=file_store).run(
+        {"query": "[0-9]+", "mode": "regex", "file_path": f"data/sales.csv{EXTRACTED_TEXT_SUFFIX}", "brief": "Search"}
+    )
+
+    assert [m["match"] for m in search.output["content"]["matches"]] == ["10"]
+
+
+class MetadataFreeFileStore(InMemoryFileStore):
+    """A store that keeps no metadata, which the FileStore interface allows."""
+
+    def list_files(self, *args, **kwargs):
+        return [info.model_copy(update={"metadata": {}}) for info in super().list_files(*args, **kwargs)]
+
+
+def test_extracted_text_cache_works_on_a_store_that_keeps_no_metadata(llm_model, mocker):
+    """A conversion can be an LLM call (images), so a cache that never validates costs one per read."""
+    file_store = MetadataFreeFileStore()
+    file_store.store("data/sales.csv", b"region,total\nEMEA,10\n")
+    read_tool = FileReadTool(file_store=file_store, llm=llm_model)
+    conversions = mocker.spy(read_tool, "_process_file_with_converter")
+
+    read_tool.run({"file_path": "data/sales.csv", "brief": "Read"})
+    read_tool.run({"file_path": "data/sales.csv", "brief": "Read again"})
+    file_store.store("data/sales.csv", b"region,total\nAPAC,99\n", overwrite=True)
+    after_write = read_tool.run({"file_path": "data/sales.csv", "brief": "Read the new version"})
+
+    assert conversions.call_count == 2
+    assert "APAC" in after_write.output["content"] and "EMEA" not in after_write.output["content"]
+
+
+def test_a_file_named_like_a_cache_without_its_source_stays_visible(file_store):
+    file_store.store("exports/notes.extracted.txt", b"my notes")
+
+    listing = FileListTool(file_store=file_store).run({"brief": "List", "recursive": True})
+
+    assert "exports/notes.extracted.txt" in listing.output["content"]
+
+
+def test_file_search_tool_says_which_files_it_did_not_scan(file_store):
+    """Past max_files the search stops; "no matches" alone would tell the model the text does not exist."""
+    for index in range(25):
+        file_store.store(f"logs/{index:02d}.log", b"NEEDLE" if index == 24 else b"hay")
+
+    result = FileSearchTool(file_store=file_store).run({"query": "NEEDLE", "brief": "Search", "recursive": True})
+
+    content = result.output["content"]
+    assert content["files_scanned"] == 20
+    assert content["files_not_scanned"] == 5
+    assert "5 more file(s) were not searched" in content["message"]
+
+
+@pytest.mark.parametrize(
+    "cache",
+    [b"Quarterly revenue", encode_extracted_text("Quarterly revenue", b"the version that was read")],
+    ids=["read_by_an_older_version", "replaced_since_it_was_read"],
+)
+def test_file_search_tool_names_a_file_whose_extracted_text_is_out_of_date(file_store, cache):
+    """A PDF's bytes are not its text: searching them finds nothing, which tells the model the text is not there."""
+    file_store.store("report.pdf", b"%PDF-1.4\n%\xe2\xe3\xcf\xd3\n")
+    file_store.store(f"report.pdf{EXTRACTED_TEXT_SUFFIX}", cache)
+
+    search = FileSearchTool(file_store=file_store)
+    content = search.run({"query": "revenue", "file_path": "report.pdf", "brief": "Search"}).output["content"]
+
+    assert content["files_scanned"] == 0
+    assert "report.pdf" in content["message"] and "file-read" in content["message"]
+
+
+@pytest.mark.parametrize(
+    "edits",
+    [
+        '[{"find": "x = 1", "replace": "x = 2"}]',
+        {"find": "x = 1", "replace": "x = 2"},
+        '{"find": "x = 1", "replace": "x = 2"}',
+        '[{"find": "x = 1\n", "replace": "x = 2\n"}]',
+    ],
+    ids=["json-string-list", "single-object", "json-string-object", "json-string-with-raw-newlines"],
+)
+def test_edit_accepts_edits_sent_as_a_json_string_or_a_single_object(file_store, edits):
+    """Models often send the list encoded as a string, or one edit without the list around it."""
+    file_store.store("app.py", b"x = 1\n")
+
+    result = FileWriteTool(file_store=file_store).run(
+        {"file_path": "app.py", "action": "edit", "edits": edits, "brief": "Edit"}
+    )
+
+    assert result.status == RunnableStatus.SUCCESS
+    assert file_store.retrieve("app.py") == b"x = 2\n"

@@ -232,6 +232,43 @@ def test_parallel_tool_calls_get_unique_ids():
     assert agent._streaming_tool_run_ids == [id_tool_0, id_tool_1]
 
 
+def test_parallel_tool_calls_in_one_chunk_all_get_ids():
+    """Two tool calls delivered in the same chunk must both be tracked, not only the first."""
+    agent = MagicMock()
+    agent.streaming.enabled = True
+    agent.streaming.mode = StreamingMode.ALL
+    agent.streaming.min_chunk_chars = 0
+    agent.inference_mode.name = InferenceMode.FUNCTION_CALLING.value
+    agent.name = "test-agent"
+    agent._streaming_tool_run_id = None
+    agent._streaming_tool_run_ids = []
+    agent.tool_by_names = {}
+    agent.sanitize_tool_name = lambda name: name
+    agent.llm = MagicMock()
+    agent.llm.id = "llm-1"
+
+    cb = AgentStreamingParserCallback(agent=agent, config=None, loop_num=1)
+    serialized = {"group": "llms", "id": "llm-1"}
+
+    chunk = {
+        "choices": [
+            {
+                "delta": {
+                    "tool_calls": [
+                        {"index": 0, "type": "function", "function": {"name": "exa_search", "arguments": ""}},
+                        {"index": 1, "type": "function", "function": {"name": "tavily_search", "arguments": ""}},
+                    ]
+                }
+            }
+        ]
+    }
+    cb.on_node_execute_stream(serialized, chunk)
+
+    assert len(agent._streaming_tool_run_ids) == 2
+    assert agent._streaming_tool_run_ids[0] != agent._streaming_tool_run_ids[1]
+    assert cb._current_action_name == "tavily_search"
+
+
 @pytest.mark.parametrize(
     "stream_tool_input, action_name, should_stream",
     [
@@ -255,3 +292,18 @@ def test_stream_tool_input_allowlist(stream_tool_input, action_name, should_stre
         assert cb.agent.stream_content.call_count == 2
     else:
         cb.agent.stream_content.assert_not_called()
+
+
+def test_stream_tool_input_allowlist_covers_a_tool_the_model_knows_by_another_name():
+    """Two MCP servers have a `search` tool, so the model is offered `github_search`; the allowlist names the tool."""
+    cb = _make_callback()
+    tool = MagicMock(type="dynamiq.nodes.tools.MCPTool", action_type=None, id="mcp-search")
+    tool.name = "search"
+    cb.agent.tool_by_names = {"github_search": tool}
+    cb.agent.streaming.stream_tool_input = ["search"]
+    cb._current_action_name = "github_search"
+    cb.agent._streaming_tool_run_id = "test-run-id"
+
+    cb._emit("some input content", step=StreamingState.TOOL_INPUT)
+
+    assert cb.agent.stream_content.call_count == 2

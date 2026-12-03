@@ -4,6 +4,7 @@ import base64
 import mimetypes
 import os
 from datetime import datetime
+from fnmatch import fnmatchcase
 from io import BytesIO
 from pathlib import Path
 from typing import Any, BinaryIO, Collection
@@ -75,7 +76,6 @@ class InMemoryFileStore(FileStore):
             logger.info(f"File '{file_path}' already exists. Skipping...")
             return self._create_file_info(file_path, self._files[file_path])
 
-        # Convert content to bytes
         if isinstance(content, str):
             content_bytes = content.encode("utf-8")
         elif isinstance(content, bytes):
@@ -132,18 +132,31 @@ class InMemoryFileStore(FileStore):
         self,
         directory: str | Path = "",
         recursive: bool = False,
+        pattern: str | None = None,
     ) -> list[FileInfo]:
-        """List files in storage."""
+        """List files in storage, optionally filtered by a glob pattern.
+
+        A pattern without "/" matches the file name (``*.pdf``). A pattern with "/" matches the
+        path relative to ``directory`` (``sub/*.pdf``); there, as in ``fnmatch``, ``*`` also
+        matches "/". An empty pattern lists everything.
+        """
         directory = str(directory)
+        prefix = directory if directory.endswith("/") else directory + "/"
         files_list = []
 
         for file_path in self._files.keys():
-            if directory and not file_path.startswith(directory):
+            if directory and not (file_path == directory or file_path.startswith(prefix)):
                 continue
 
             if not recursive:
                 rel_path = file_path[len(directory) :].lstrip("/")
                 if "/" in rel_path:
+                    continue
+
+            if pattern:
+                rel_path = file_path[len(directory) :].lstrip("/") if directory else file_path
+                target = rel_path if "/" in pattern else os.path.basename(file_path)
+                if not fnmatchcase(target, pattern):
                     continue
 
             files_list.append(self._create_file_info(file_path, self._files[file_path]))

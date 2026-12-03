@@ -33,7 +33,7 @@ ANTHROPIC_CONNECTION = connections.Anthropic(
 )
 OPENAI_NODE = OpenAI(
     name="OpenAI",
-    model="gpt-3.5-turbo",
+    model="gpt-6.1-terra",
     connection=OPENAI_CONNECTION,
     prompt=prompts.Prompt(
         messages=[
@@ -47,7 +47,7 @@ OPENAI_NODE = OpenAI(
 )
 OPENAI_2_NODE = OpenAI(
     name="OpenAI2",
-    model="gpt-3.5-turbo",
+    model="gpt-6.1-terra",
     connection=OPENAI_CONNECTION,
     prompt=prompts.Prompt(
         messages=[
@@ -62,7 +62,7 @@ OPENAI_2_NODE = OpenAI(
 )
 ANTHROPIC_NODE = Anthropic(
     name="Anthropic",
-    model="claude-3-opus-20240229",
+    model="claude-sonnet-5-5",
     connection=ANTHROPIC_CONNECTION,
     prompt=prompts.Prompt(
         messages=[
@@ -106,7 +106,7 @@ CHOICE_NODE = Choice(
 
 ANTHROPIC_2_NODE = Anthropic(
     name="Anthropic2",
-    model="claude-3-opus-20240229",
+    model="claude-sonnet-5-5",
     connection=ANTHROPIC_CONNECTION,
     input_transformer=InputTransformer(
         selector={
@@ -139,7 +139,7 @@ ANTHROPIC_2_NODE = Anthropic(
 )
 OPENAI_3_NODE = OpenAI(
     name="OpenAI3",
-    model="gpt-3.5-turbo",
+    model="gpt-6.1-terra",
     connection=OPENAI_CONNECTION,
     prompt=prompts.Prompt(
         messages=[
@@ -157,7 +157,7 @@ OPENAI_3_NODE = OpenAI(
 )
 OPENAI_4_NODE = OpenAI(
     name="OpenAI4",
-    model="gpt-3.5-turbo",
+    model="gpt-6.1-terra",
     connection=OPENAI_CONNECTION,
     prompt=prompts.Prompt(
         messages=[

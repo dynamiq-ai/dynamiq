@@ -19,6 +19,7 @@ from dynamiq.nodes import ErrorHandling
 from dynamiq.nodes.agents.exceptions import ToolExecutionException
 from dynamiq.nodes.node import ConnectionNode, NodeGroup, ensure_config
 from dynamiq.runnables import RunnableConfig
+from dynamiq.utils.litellm import get_litellm
 from dynamiq.utils.logger import logger
 
 
@@ -122,7 +123,7 @@ class ImageGeneration(ConnectionNode):
     Attributes:
         FILE_PREFIX (str): Prefix for new file names. Default to "generated".
         name (str): The name of the node.
-        model (str): The model to use for image generation (e.g., 'dall-e-3', 'gpt-image-1',
+        model (str): The model to use for image generation (e.g., 'dall-e-3', 'gpt-image-2',
             'bedrock/stability.stable-diffusion-xl-v0').
         connection (OpenAIConnection | GeminiConnection | VertexAIConnection | AWSConnection | AzureAIConnection):
         The connection to the API.
@@ -164,7 +165,7 @@ Examples:
 - {"prompt": "A serene mountain landscape at sunset, photorealistic"}
 - {"prompt": "Modern minimalist logo for tech startup, blue and white", "n": 3}
 - {"prompt": "Abstract art with vibrant colors", "size": "1792x1024", "quality": "hd"}"""
-    model: str = "gpt-image-1"
+    model: str = "gpt-image-2"
     connection: (
         OpenAIConnection
         | GeminiConnection
@@ -204,10 +205,7 @@ Examples:
         if kwargs.get("client") is None and kwargs.get("connection") is None:
             kwargs["connection"] = OpenAIConnection()
         super().__init__(**kwargs)
-
-        from litellm import image_generation
-
-        self._image_generation = image_generation
+        self._image_generation = get_litellm().image_generation
 
     @property
     def generation_params(self) -> dict:

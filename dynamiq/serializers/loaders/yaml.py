@@ -14,6 +14,7 @@ from dynamiq.prompts import Prompt
 from dynamiq.serializers.types import RequirementData, WorkflowYamlData
 from dynamiq.utils import generate_uuid
 from dynamiq.utils.jsonpath import filter_all as jsonpath_filter_all
+from dynamiq.utils.lazy_imports import OptionalDependencyError
 from dynamiq.utils.logger import logger
 
 
@@ -239,19 +240,23 @@ class WorkflowYAMLLoader:
         if entity := entity_registry.get(entity_type):
             return entity
 
+        error = None
         try:
             entity = ConnectionManager.get_connection_by_type(entity_type)
-        except ValueError:
-            pass
+        except ValueError as e:
+            error = e.__cause__
+        except OptionalDependencyError as e:
+            raise WorkflowYAMLLoaderException(f"Entity '{entity_type}' is not available. {e}") from e
 
         if not entity:
             try:
                 entity = NodeManager.get_node_by_type(entity_type)
-            except ValueError:
-                pass
+            except ValueError as e:
+                error = e.__cause__ or error
 
         if not entity:
-            raise WorkflowYAMLLoaderException(f"Entity '{entity_type}' is not valid.")
+            reason = f" {error}" if error else ""
+            raise WorkflowYAMLLoaderException(f"Entity '{entity_type}' is not valid.{reason}") from error
 
         entity_registry[entity_type] = entity
         return entity
@@ -323,7 +328,6 @@ class WorkflowYAMLLoader:
         conn_init_data = conn_data.copy()
         conn_init_data.pop("type", None)
 
-        # Generate UUID for connection id if not provided
         if "id" not in conn_init_data:
             conn_init_data["id"] = generate_uuid()
 
@@ -581,17 +585,20 @@ class WorkflowYAMLLoader:
         return node_depends
 
     @classmethod
-    def get_hooks_with_connections(
-        cls, hooks_data: Any, connections: dict[str, BaseConnection], registry: dict[str, Any]
-    ) -> Any:
-        """Pass agent hook configs through untouched (their ``type`` is a hook type, not a node type), except that
-        a ``detector.connection`` reference (``connection: lakera-conn``) is resolved to the workflow connection."""
+    def get_hooks_with_initialized_nodes(cls, hooks_data: Any, **kwargs) -> Any:
+        """Pass agent hook configs through untouched (their ``type`` is a hook's, not a node's), except for a
+        ``detector``: a node config (``type: dynamiq.nodes.detectors.PromptInjectionDetector``) is built like any
+        nested node, and in the earlier ``kind`` form the ``connection`` reference is resolved to the workflow
+        connection."""
         if not isinstance(hooks_data, list):
             return hooks_data
         resolved = []
         for hook_data in hooks_data:
             detector = hook_data.get("detector") if isinstance(hook_data, dict) else None
-            if (
+            if isinstance(detector, dict) and cls.is_node_type(detector.get("type")):
+                node = cls.get_updated_node_init_data_with_initialized_nodes({"detector": detector}, **kwargs)
+                hook_data = {**hook_data, "detector": node["detector"]}
+            elif (
                 isinstance(detector, dict)
                 and detector.get("connection") is not None
                 and not isinstance(detector["connection"], BaseConnection)
@@ -600,8 +607,8 @@ class WorkflowYAMLLoader:
                 connection = cls.get_node_connection(
                     node_id=f"hook {hook_id}",
                     node_data=detector,
-                    connections=connections,
-                    registry=registry,
+                    connections=kwargs["connections"],
+                    registry=kwargs["registry"],
                 )
                 hook_data = {**hook_data, "detector": {**detector, "connection": connection}}
             resolved.append(hook_data)
@@ -649,12 +656,12 @@ class WorkflowYAMLLoader:
             max_workers=max_workers,
         )
         for param_name, param_data in node_init_data.items():
+            if param_name == "hooks":
+                updated_node_init_data[param_name] = cls.get_hooks_with_initialized_nodes(param_data, **kwargs)
+
             # TODO: dummy fix, revisit this!
             # We had to add this condition because some nodes have a `schema`/`response_format` params,
             # that have a `type` field that contains types supported by JSON schema (e.g., string, object).
-            if param_name == "hooks":
-                updated_node_init_data[param_name] = cls.get_hooks_with_connections(param_data, connections, registry)
-
             elif param_name in ("schema", "response_format", "agent_factory"):
                 updated_node_init_data[param_name] = param_data
 
@@ -662,8 +669,8 @@ class WorkflowYAMLLoader:
                 updated_param_data = {}
                 for param_name_inner, param_data_inner in param_data.items():
                     if param_name_inner == "hooks":
-                        updated_param_data[param_name_inner] = cls.get_hooks_with_connections(
-                            param_data_inner, connections, registry
+                        updated_param_data[param_name_inner] = cls.get_hooks_with_initialized_nodes(
+                            param_data_inner, **kwargs
                         )
                     elif param_name_inner in ("prompt", "schema", "response_format", "agent_factory", "connection"):
                         updated_param_data[param_name_inner] = param_data_inner
@@ -769,6 +776,12 @@ class WorkflowYAMLLoader:
 
             return new_nodes
 
+        # Resolve the node types first: resolving one can import its module, and threads importing modules that
+        # import each other can deadlock.
+        for node_data in nodes_to_create.values():
+            if node_type := node_data.get("type"):
+                cls.get_entity_by_type(entity_type=node_type, entity_registry=registry)
+
         with ContextAwareThreadPoolExecutor(max_workers=max_workers) as executor:
             future_to_node_id = {
                 executor.submit(
@@ -830,7 +843,6 @@ class WorkflowYAMLLoader:
 
         node_cls = cls.get_entity_by_type(entity_type=node_type, entity_registry=registry)
 
-        # Init node params
         node_init_data = node_data.copy()
         if node_id:
             node_init_data["id"] = node_id

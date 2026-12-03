@@ -13,9 +13,12 @@ from dynamiq.nodes import ErrorHandling
 from dynamiq.nodes.agents.exceptions import ToolExecutionException
 from dynamiq.nodes.node import ConnectionNode, NodeGroup, ensure_config
 from dynamiq.runnables import RunnableConfig
+from dynamiq.utils.litellm import get_litellm
 from dynamiq.utils.logger import logger
 
 from .generation import ImageResponseFormat, ImageSize, create_image_file, download_image_from_url
+
+OPENROUTER_MODEL_PREFIX = "openrouter/"
 
 
 def prepare_single_image(img: bytes | io.BytesIO) -> io.BytesIO:
@@ -97,7 +100,7 @@ class ImageEdit(ConnectionNode):
     Attributes:
         FILE_PREFIX (str): Prefix for new file names. Default to "edited".
         name (str): The name of the node.
-        model (str): The model to use for image editing (e.g., 'dall-e-2', 'gpt-image-1').
+        model (str): The model to use for image editing (e.g., 'dall-e-2', 'gpt-image-2').
         connection (OpenAIConnection): The connection to the API.
         n (int): Number of edited images to generate.
         size (ImageSize | str): Size of the output images.
@@ -135,7 +138,7 @@ Examples:
 - {"prompt": "Add a sunset background behind the subject", "files": <source_image>}
 - {"prompt": "Change the shirt color to blue", "files": <source_image>, "mask": <mask_image>}
 - {"prompt": "Make the image more vibrant and colorful", "n": 3, "files": <source_image>}"""
-    model: str = "gpt-image-1"
+    model: str = "gpt-image-2"
     connection: OpenAIConnection | OpenRouterConnection | None = None
     n: int | None = None
     size: ImageSize | str = ImageSize.SIZE_1024x1024
@@ -163,10 +166,7 @@ Examples:
         if kwargs.get("client") is None and kwargs.get("connection") is None:
             kwargs["connection"] = OpenAIConnection()
         super().__init__(**kwargs)
-
-        from litellm import image_edit
-
-        self._image_edit = image_edit
+        self._image_edit = get_litellm().image_edit
 
     @property
     def edit_params(self) -> dict:
@@ -241,9 +241,13 @@ Examples:
             "image": image,
             "prompt": input_data.prompt,
             "size": size,
-            "drop_params": True,
             **self.edit_params,
         }
+        # litellm's image_edit sends keywords it does not know, drop_params among them, to OpenAI-style APIs as
+        # form fields, and OpenAI rejects them. Those APIs take every param this node sets; OpenRouter lacks mask
+        # and response_format, and its requests are JSON, so it is the only route that needs drop_params.
+        if self.model.startswith(OPENROUTER_MODEL_PREFIX):
+            edit_kwargs["drop_params"] = True
 
         n = input_data.n or self.n
         if n:

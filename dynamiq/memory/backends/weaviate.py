@@ -269,7 +269,7 @@ class Weaviate(MemoryBackend):
         If the input `filters` already seem to be in Weaviate format (contain 'operator'
         or 'field'), they are passed through directly. Otherwise, assumes a simple
         dictionary where keys are fields and values are the values to match with '=='
-        operator, combined with 'AND'.
+        operator ('in' for list values), combined with 'AND'.
 
         Args:
             filters: Raw filters dictionary.
@@ -291,7 +291,8 @@ class Weaviate(MemoryBackend):
         conditions = []
         for key, value in filters.items():
             if self._vector_store and self._vector_store.is_valid_property_name(key):
-                conditions.append({"field": key, "operator": "==", "value": value})
+                operator = "in" if isinstance(value, list) else "=="
+                conditions.append({"field": key, "operator": operator, "value": value})
             else:
                 logger.warning(f"Skipping filter key '{key}' as it's not a valid Weaviate property name.")
 
@@ -313,13 +314,16 @@ class Weaviate(MemoryBackend):
 
         Returns:
             List of matching messages sorted by relevance (if query provided)
-            or potentially unsorted/timestamp-sorted (if only filters provided).
-            Note: Sorting for filter-only results happens in the Memory class if needed.
+            or the most recent matches, oldest first (if only filters provided).
         """
         if self._vector_store is None:
             raise WeaviateMemoryError("Weaviate vector store not initialized.")
         if query and self.embedder is None:
             raise WeaviateMemoryError("Embedder is required for search with query.")
+
+        # An empty list value matches nothing, as in InMemory and PostgreSQL.
+        if filters and "operator" not in filters and any(isinstance(v, list) and not v for v in filters.values()):
+            return []
 
         prepared_filters = self._prepare_filters(filters)
 
@@ -350,8 +354,11 @@ class Weaviate(MemoryBackend):
                     filters=prepared_filters, content_key=self.content_property_name
                 )
                 retrieved_messages = [self._document_to_message(doc) for doc in documents]
+                # filter_documents has no ordering, so truncating it would keep an arbitrary
+                # subset. Keep the most recent messages, oldest first, like get_all and InMemory.search.
+                retrieved_messages.sort(key=lambda msg: msg.metadata.get("timestamp", 0))
                 if effective_limit > 0:
-                    retrieved_messages = retrieved_messages[:effective_limit]
+                    retrieved_messages = retrieved_messages[-effective_limit:]
 
             else:
                 logger.debug(

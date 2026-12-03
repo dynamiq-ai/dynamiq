@@ -5,17 +5,6 @@ import warnings
 from enum import Enum
 from typing import TYPE_CHECKING, Any, Callable, ClassVar, Literal, Union
 
-from litellm import get_max_tokens, get_model_info, get_supported_openai_params, supports_vision
-from litellm.exceptions import (
-    APIConnectionError,
-    BudgetExceededError,
-    InternalServerError,
-    RateLimitError,
-    ServiceUnavailableError,
-    Timeout,
-)
-from litellm.utils import supports_pdf_input
-from litellm.utils import supports_prompt_caching as litellm_supports_prompt_caching
 from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, field_validator, model_validator
 
 from dynamiq.callbacks.streaming import BaseStreamingCallbackHandler
@@ -25,12 +14,22 @@ from dynamiq.nodes import ErrorHandling, NodeGroup
 from dynamiq.nodes.llms._fc_sanitization import sanitize_fc_messages
 from dynamiq.nodes.llms.registry import model_registry
 from dynamiq.nodes.llms.utils import litellm_video_input_flag
-from dynamiq.nodes.node import ConnectionNode, NodeDependency, ensure_config
+from dynamiq.nodes.node import ConnectionNode, NodeDependency, ensure_config, stream_serialization_scope
 from dynamiq.nodes.types import InferenceMode
 from dynamiq.prompts import Prompt
 from dynamiq.runnables import RunnableConfig, RunnableResult, RunnableStatus
 from dynamiq.types.cancellation import check_cancellation
 from dynamiq.types.llm_tool import Tool
+from dynamiq.utils.litellm import (
+    get_litellm,
+    get_max_tokens,
+    get_model_info,
+    get_supported_openai_params,
+    on_litellm_import,
+    supports_pdf_input,
+)
+from dynamiq.utils.litellm import supports_prompt_caching as litellm_supports_prompt_caching
+from dynamiq.utils.litellm import supports_response_schema, supports_vision
 from dynamiq.utils.logger import logger
 
 if TYPE_CHECKING:
@@ -38,6 +37,27 @@ if TYPE_CHECKING:
 
     from litellm import CustomStreamWrapper, ModelResponse
 
+
+def _build_litellm_response_models() -> None:
+    """Build litellm's response models before an LLM node runs.
+
+    pydantic builds a model whose annotations it could not resolve at class creation on the model's first use, and
+    that build is not thread-safe. LLM nodes that stream in parallel, such as the ones a Map node runs, can otherwise
+    catch a half-built ``ModelResponse`` and fail with "'MockValSer' object cannot be converted to 'SchemaSerializer'".
+    """
+    from litellm.types import utils as litellm_types  # deferred: importing litellm takes seconds
+
+    for value in vars(litellm_types).values():
+        if (
+            isinstance(value, type)
+            and issubclass(value, BaseModel)
+            and value.__module__ == litellm_types.__name__
+            and not value.__pydantic_complete__
+        ):
+            value.model_rebuild(raise_errors=False)
+
+
+on_litellm_import(_build_litellm_response_models)
 
 LLM_RATE_LIMIT_ERROR_INDICATORS = (
     "rate limit",
@@ -82,6 +102,8 @@ class ModelInfo(BaseModel):
     supports_pdf_input: bool | None = None
     supports_video_input: bool | None = None
     supports_function_calling: bool | None = None
+    supports_response_schema: bool | None = None
+    supports_prompt_caching: bool | None = None
 
 
 class FallbackTrigger(str, Enum):
@@ -119,6 +141,20 @@ class FallbackConfig(BaseModel):
         if self.enabled and self.llm is None:
             raise ValueError("FallbackConfig requires 'llm' when 'enabled' is True")
         return self
+
+
+def _without_reasoning_details(messages: list[dict]) -> list[dict]:
+    """`messages` without the `reasoning_details` of their assistant turns, copying only the messages that had some."""
+    if not any("reasoning_details" in message for message in messages):
+        return messages
+    return [
+        (
+            {key: value for key, value in message.items() if key != "reasoning_details"}
+            if "reasoning_details" in message
+            else message
+        )
+        for message in messages
+    ]
 
 
 class BaseLLMUsageData(BaseModel):
@@ -187,8 +223,10 @@ _SAMPLING_UNSUPPORTED_MIN_VERSION: dict[str, tuple[int, int]] = {
     "haiku": (5, 5),
 }
 
-# Matches `claude-<family>-<major>[-<minor>]` anywhere in a model id
-_CLAUDE_MODEL_RE = re.compile(r"claude-(opus|sonnet|haiku|fable|mythos)(?:-(\d{1,2})(?!\d)(?:-(\d{1,2})(?!\d))?)?")
+# Matches `claude-<family>[-<major>[-<minor>]]` anywhere in a model id
+# Dashed versions ("claude-sonnet-5-5") as Anthropic, Bedrock and Vertex name them, and dotted ones
+# ("claude-sonnet-5.5") as OpenRouter does.
+_CLAUDE_MODEL_RE = re.compile(r"claude-(opus|sonnet|haiku|fable|mythos)(?:-(\d{1,2})(?!\d)(?:[-.](\d{1,2})(?!\d))?)?")
 
 _SAMPLING_UNSUPPORTED_INDICATORS: tuple[str, ...] = (
     "not permitted",
@@ -206,6 +244,23 @@ _STOP_PARAM_RE = re.compile(r"(?<![a-z_])stop(?:[_ ]?sequences?)?(?![a-z])")
 
 # "only `"auto"` is supported for `tool_choice`": the provider naming the one value it accepts.
 _ONLY_AUTO_TOOL_CHOICE_RE = re.compile(r"only\W*auto\b")
+
+# How providers reject a forced tool call while thinking is on: Anthropic ("Thinking may not be enabled
+# when tool_choice forces tool use.") and Kimi ("tool_choice 'specified' is incompatible with thinking").
+_FORCED_TOOL_CHOICE_THINKING_INDICATORS: tuple[str, ...] = ("forces tool use", "incompatible with thinking")
+
+# Claude families that reject a forced tool_choice ("any" or a named tool) at or above a (major, minor) version.
+_FORCED_TOOL_CHOICE_UNSUPPORTED_MIN_VERSION: dict[str, tuple[int, int]] = {
+    "opus": (5, 5),
+    "sonnet": (5, 5),
+    "fable": (5, 1),
+    "mythos": (5, 1),
+}
+
+
+def _chunk_data(chunk: Any) -> dict:
+    """A streamed chunk as the stream callbacks read it: LiteLLM's chunk dumped, or the dict a transport streams."""
+    return chunk if isinstance(chunk, dict) else chunk.model_dump()
 
 
 def provider_error_text(exc: BaseException) -> str:
@@ -239,6 +294,9 @@ class BaseLLM(ConnectionNode):
 
     Attributes:
         MODEL_PREFIX (ClassVar[str | None]): Optional model prefix.
+        REPLAYS_REASONING_DETAILS (ClassVar[bool]): Whether the node sends an assistant message's
+            ``reasoning_details`` back to the model. Off, the node drops them from its requests, since
+            only a provider that returned them can read them.
         name (str | None): Name of the LLM node. Defaults to "LLM".
         model (str): Model to use for the LLM.
         prompt (Prompt | None): Prompt to use for the LLM.
@@ -264,6 +322,7 @@ class BaseLLM(ConnectionNode):
     """
 
     MODEL_PREFIX: ClassVar[str | None] = None
+    REPLAYS_REASONING_DETAILS: ClassVar[bool] = False
     name: str | None = "LLM"
     model: str
     prompt: Prompt | None = None
@@ -370,13 +429,10 @@ class BaseLLM(ConnectionNode):
         """
         super().__init__(**kwargs)
 
-        # Save a bit of loading time as litellm is slow
-        from litellm import acompletion, completion, stream_chunk_builder
-
-        # Avoid the same imports multiple times and for future usage in execute
-        self._completion = completion
-        self._acompletion = acompletion
-        self._stream_chunk_builder = stream_chunk_builder
+        litellm = get_litellm()
+        self._completion = litellm.completion
+        self._acompletion = litellm.acompletion
+        self._stream_chunk_builder = litellm.stream_chunk_builder
 
     def init_components(self, connection_manager=None):
         """Initialize components including fallback LLM if configured.
@@ -430,6 +486,10 @@ class BaseLLM(ConnectionNode):
             return get_model_info(model=self.model)
         except Exception:
             return None
+
+    def replayed_reasoning_details(self, details: list[dict] | None) -> list[dict]:
+        """The part of an assistant message's `reasoning_details` that the node sends back to the model."""
+        return list(details or ()) if self.REPLAYS_REASONING_DETAILS else []
 
     def get_token_limit(self) -> int:
         """Returns token limits of a llm.
@@ -509,6 +569,21 @@ class BaseLLM(ConnectionNode):
         return True
 
     @property
+    def is_response_schema_supported(self) -> bool:
+        """Check if the LLM supports a JSON schema ``response_format``, as LiteLLM reports it.
+
+        A model LiteLLM cannot say anything about counts as supporting it.
+        """
+        if self.model_info and self.model_info.supports_response_schema is not None:
+            return self.model_info.supports_response_schema
+        if "response_format" not in (get_supported_openai_params(model=self.model) or []):
+            return False
+        try:
+            return bool(supports_response_schema(model=self.model))
+        except Exception:
+            return True
+
+    @property
     def is_pdf_input_supported(self) -> bool:
         """Check if the LLM supports PDF input."""
         if self.model_info and self.model_info.supports_pdf_input is not None:
@@ -582,8 +657,6 @@ class BaseLLM(ConnectionNode):
         Returns:
             BaseLLMUsageData: A model containing the usage data for the LLM.
         """
-        from litellm import cost_per_token
-
         usage = cls._extract_usage(completion=completion)
         prompt_tokens = cls._usage_value(usage, "prompt_tokens", 0) or 0
         completion_tokens = cls._usage_value(usage, "completion_tokens", 0) or 0
@@ -600,20 +673,17 @@ class BaseLLM(ConnectionNode):
 
         cache_read_input_tokens = min(cache_read_input_tokens or 0, prompt_tokens)
 
-        try:
-            cost_kwargs: dict[str, Any] = {
-                "model": model,
-                "prompt_tokens": prompt_tokens,
-                "completion_tokens": completion_tokens,
-                "cache_read_input_tokens": cache_read_input_tokens,
-            }
-            if cache_creation_input_tokens is not None:
-                cost_kwargs["cache_creation_input_tokens"] = cache_creation_input_tokens
-
-            prompt_tokens_cost_usd, completion_tokens_cost_usd = cost_per_token(**cost_kwargs)
-            total_tokens_cost_usd = prompt_tokens_cost_usd + completion_tokens_cost_usd
-        except Exception:
-            prompt_tokens_cost_usd, completion_tokens_cost_usd, total_tokens_cost_usd = None, None, None
+        cost_kwargs: dict[str, Any] = {
+            "model": model,
+            "prompt_tokens": prompt_tokens,
+            "completion_tokens": completion_tokens,
+            "cache_read_input_tokens": cache_read_input_tokens,
+        }
+        if cache_creation_input_tokens is not None:
+            cost_kwargs["cache_creation_input_tokens"] = cache_creation_input_tokens
+        prompt_tokens_cost_usd, completion_tokens_cost_usd, total_tokens_cost_usd = cls._usage_costs(
+            completion, usage, **cost_kwargs
+        )
 
         return BaseLLMUsageData(
             prompt_tokens=prompt_tokens,
@@ -625,6 +695,32 @@ class BaseLLM(ConnectionNode):
             cache_read_input_tokens=cache_read_input_tokens,
             cache_creation_input_tokens=cache_creation_input_tokens,
         )
+
+    @classmethod
+    def _usage_costs(
+        cls, completion: "ModelResponse", usage: Any, **tokens: Any
+    ) -> tuple[float | None, float | None, float | None]:
+        """The call's prompt, completion and total cost in USD, from LiteLLM's price map for the model.
+
+        `tokens` are LiteLLM's `cost_per_token` arguments. A model missing from the price map, as most OpenRouter
+        models are, gets only the total cost the provider reported, or no cost at all.
+        """
+        from litellm import cost_per_token  # deferred: importing litellm takes seconds
+
+        try:
+            prompt_cost, completion_cost = cost_per_token(**tokens)
+        except Exception:
+            return None, None, cls._reported_cost(completion, usage)
+        return prompt_cost, completion_cost, prompt_cost + completion_cost
+
+    @classmethod
+    def _reported_cost(cls, completion: "ModelResponse", usage: Any) -> float | None:
+        """The call's cost in USD as the provider reported it, or None when it reported none."""
+        hidden = getattr(completion, "_hidden_params", None) or {}
+        for cost in (cls._usage_value(usage, "cost", None), hidden.get("response_cost")):
+            if isinstance(cost, (int, float)) and not isinstance(cost, bool) and cost >= 0:
+                return float(cost)
+        return None
 
     def _handle_completion_response(
         self,
@@ -662,6 +758,11 @@ class BaseLLM(ConnectionNode):
                     call["function"]["arguments"] = raw_args
                 tool_calls_parsed.append(call)
             result["tool_calls"] = tool_calls_parsed
+
+        # Only when the reply was cut off at max_tokens, so every other output keeps its shape. A caller
+        # must not act on a tool call cut short: its arguments may still parse as valid but partial JSON.
+        if response.choices[0].finish_reason == "length":
+            result["finish_reason"] = "length"
 
         usage_data = self.get_usage_data(model=self.model, completion=response).model_dump()
         self.run_on_node_execute_run(callbacks=config.callbacks, usage_data=usage_data, **kwargs)
@@ -734,20 +835,21 @@ class BaseLLM(ConnectionNode):
         # A stream forced by a streaming-only model is transport: its chunks are not for clients.
         emit_chunks = self.streaming.enabled
         try:
-            for chunk in response:
-                check_cancellation(config)
-                chunks.append(chunk)
+            with stream_serialization_scope():
+                for chunk in response:
+                    check_cancellation(config)
+                    chunks.append(chunk)
 
-                if emit_chunks:
-                    self.run_on_node_execute_stream(
-                        config.callbacks,
-                        chunk.model_dump(),
-                        **kwargs,
-                    )
+                    if emit_chunks:
+                        self.run_on_node_execute_stream(
+                            config.callbacks,
+                            _chunk_data(chunk),
+                            **kwargs,
+                        )
         finally:
             self._close_stream(response)
 
-        full_response = self._build_stream_response(chunks, messages)
+        full_response = self._build_streamed_response(chunks=chunks, messages=messages, stream=response)
         return self._handle_completion_response(response=full_response, config=config, **kwargs)
 
     async def _handle_streaming_completion_response_async(
@@ -772,22 +874,32 @@ class BaseLLM(ConnectionNode):
         # A stream forced by a streaming-only model is transport: its chunks are not for clients.
         emit_chunks = self.streaming.enabled
         try:
-            async for chunk in response:
-                check_cancellation(config)
-                chunks.append(chunk)
-                if emit_chunks:
-                    self.run_on_node_execute_stream(
-                        config.callbacks,
-                        chunk.model_dump(),
-                        **kwargs,
-                    )
+            with stream_serialization_scope():
+                async for chunk in response:
+                    check_cancellation(config)
+                    chunks.append(chunk)
+                    if emit_chunks:
+                        self.run_on_node_execute_stream(
+                            config.callbacks,
+                            _chunk_data(chunk),
+                            **kwargs,
+                        )
         finally:
             await self._aclose_stream(response)
 
-        full_response = self._build_stream_response(chunks, messages)
+        full_response = self._build_streamed_response(chunks=chunks, messages=messages, stream=response)
         return self._handle_completion_response(response=full_response, config=config, **kwargs)
 
-    def _build_stream_response(self, chunks, messages):
+    def _call_completion(self, params: dict[str, Any]) -> Union["ModelResponse", "CustomStreamWrapper"]:
+        """Send one completion request. A provider with its own transport overrides this and its async twin."""
+        return self._completion(**params)
+
+    async def _acall_completion(self, params: dict[str, Any]) -> Union["ModelResponse", "CustomStreamWrapper"]:
+        """Send one completion request asynchronously."""
+        return await self._acompletion(**params)
+
+    def _build_streamed_response(self, chunks: list, messages: list[dict], stream: Any = None) -> "ModelResponse":
+        """Assemble a streamed response's chunks into one complete response. `stream` is the response they came from."""
         return self._stream_chunk_builder(chunks=chunks, messages=messages)
 
     def _get_response_format_and_tools(
@@ -810,7 +922,7 @@ class BaseLLM(ConnectionNode):
         response_format = response_format or self.response_format or prompt.response_format
         tools = tools or self.tools or prompt.tools
 
-        # Suppress DeprecationWarning if deprecated parameters are not set
+        # Pydantic warns on every read of a deprecated field, including this internal one.
         with warnings.catch_warnings():
             warnings.simplefilter("ignore", category=DeprecationWarning)
             use_inference_mode = (not response_format or not tools) and self.inference_mode != InferenceMode.DEFAULT
@@ -852,6 +964,24 @@ class BaseLLM(ConnectionNode):
         if cutoff is None or major is None:
             return False
         return (int(major), int(minor or 0)) >= cutoff
+
+    def supports_forced_tool_choice(self) -> bool:
+        """Whether the model accepts a ``tool_choice`` that forces a call (``"required"`` or a named tool).
+
+        False for the Claude models that reject one (Opus and Sonnet from 5.5, Fable and Mythos from 5.1)
+        and for any Claude model with thinking enabled, where forcing a call fails or switches thinking
+        off. A model that rejects it without being recognized here is caught by ``_recover_completion_params``.
+        """
+        match = _CLAUDE_MODEL_RE.search(self.model.lower())
+        if not match:
+            return True
+        if self.thinking_enabled:
+            return False
+        family, major, minor = match.group(1), match.group(2), match.group(3)
+        cutoff = _FORCED_TOOL_CHOICE_UNSUPPORTED_MIN_VERSION.get(family)
+        if cutoff is None or major is None:
+            return True
+        return (int(major), int(minor or 0)) < cutoff
 
     def _tool_params_to_force(self) -> list[str]:
         """Params to push through litellm's per-model filter so ``tools`` is not dropped.
@@ -1043,6 +1173,8 @@ class BaseLLM(ConnectionNode):
         Returns:
             Dict of params ready to pass to _completion or _acompletion.
         """
+        if not self.REPLAYS_REASONING_DETAILS:
+            messages = _without_reasoning_details(messages)
         extra = copy.deepcopy(self.__pydantic_extra__)
         params = self.connection.completion_params.copy()
         if include_sync_client and self.client and not isinstance(self.connection, HttpApiKey):
@@ -1062,8 +1194,7 @@ class BaseLLM(ConnectionNode):
             forced_tool_params = self._tool_params_to_force()
             tools = self.transform_tool_schemas(tools)
             messages = self._sanitize_fc_messages(messages)
-        # Check if a streaming callback is available in the config and enable streaming only if it is.
-        # This is to avoid unnecessary streaming to reduce CPU usage.
+        # Stream only if a streaming callback is available: unnecessary streaming costs CPU.
         is_streaming_callback_available = any(
             isinstance(callback, BaseStreamingCallbackHandler) for callback in config.callbacks
         )
@@ -1154,7 +1285,11 @@ class BaseLLM(ConnectionNode):
         # "auto", and any other value is a misconfiguration that has to surface.
         tool_choice = common_params.get("tool_choice")
         forces_a_call = tool_choice == "required" or isinstance(tool_choice, dict)
-        rejects_forced_choice = looks_unsupported or bool(_ONLY_AUTO_TOOL_CHOICE_RE.search(msg))
+        rejects_forced_choice = (
+            looks_unsupported
+            or bool(_ONLY_AUTO_TOOL_CHOICE_RE.search(msg))
+            or any(ind in msg for ind in _FORCED_TOOL_CHOICE_THINKING_INDICATORS)
+        )
         if forces_a_call and "tool_choice" in msg and rejects_forced_choice:
             logger.warning(
                 "LLM '%s': model '%s' accepts only tool_choice='auto'; retrying with it.",
@@ -1233,7 +1368,7 @@ class BaseLLM(ConnectionNode):
 
         used_params = common_params
         try:
-            response = self._completion(**common_params)
+            response = self._call_completion(common_params)
         except Exception as e:
             attempt_params = common_params
             for _ in range(_MAX_COMPLETION_RECOVERIES):
@@ -1241,7 +1376,7 @@ class BaseLLM(ConnectionNode):
                 if recovered is None:
                     raise e
                 try:
-                    response = self._completion(**recovered)
+                    response = self._call_completion(recovered)
                 except Exception as retry_exc:
                     e, attempt_params = retry_exc, recovered
                     continue
@@ -1274,7 +1409,7 @@ class BaseLLM(ConnectionNode):
     ):
         """Execute the LLM node asynchronously using litellm.acompletion.
 
-        This method mirrors execute() but uses await self._acompletion(...)
+        This method mirrors execute() but uses await self._acall_completion(...)
         and async streaming iteration.
 
         Args:
@@ -1309,7 +1444,7 @@ class BaseLLM(ConnectionNode):
 
         used_params = common_params
         try:
-            response = await self._acompletion(**common_params)
+            response = await self._acall_completion(common_params)
         except Exception as e:
             attempt_params = common_params
             for _ in range(_MAX_COMPLETION_RECOVERIES):
@@ -1317,7 +1452,7 @@ class BaseLLM(ConnectionNode):
                 if recovered is None:
                     raise e
                 try:
-                    response = await self._acompletion(**recovered)
+                    response = await self._acall_completion(recovered)
                 except Exception as retry_exc:
                     e, attempt_params = retry_exc, recovered
                     continue
@@ -1346,7 +1481,8 @@ class BaseLLM(ConnectionNode):
         Returns:
             bool: True if it's a rate limit error.
         """
-        if issubclass(exception_type, (RateLimitError, BudgetExceededError)):
+        errors = get_litellm().exceptions
+        if issubclass(exception_type, (errors.RateLimitError, errors.BudgetExceededError)):
             return True
         return any(indicator in error_str for indicator in LLM_RATE_LIMIT_ERROR_INDICATORS)
 
@@ -1360,7 +1496,11 @@ class BaseLLM(ConnectionNode):
         Returns:
             bool: True if it's a connection error.
         """
-        if issubclass(exception_type, (APIConnectionError, Timeout, ServiceUnavailableError, InternalServerError)):
+        errors = get_litellm().exceptions
+        if issubclass(
+            exception_type,
+            (errors.APIConnectionError, errors.Timeout, errors.ServiceUnavailableError, errors.InternalServerError),
+        ):
             return True
         if issubclass(exception_type, (ConnectionError, TimeoutError, OSError)):
             return True
@@ -1463,7 +1603,6 @@ class BaseLLM(ConnectionNode):
         )
 
         # Use the primary's already transformed input for fallback
-        # This ensures fallback works with the same prepared input as primary
         fallback_input = result.input.model_dump() if hasattr(result.input, "model_dump") else result.input
         fallback_result = fallback_llm.run_sync(
             input_data=fallback_input,

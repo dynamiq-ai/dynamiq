@@ -19,7 +19,15 @@ from dynamiq.types import Document
 from dynamiq.types.dry_run import DryRunConfig
 from dynamiq.utils.logger import logger
 
-from .attributes import MAX_FILTERABLE_BYTES, STRING, coerce_value, infer_type, longest_string_bytes, normalize_value
+from .attributes import (
+    MAX_FILTERABLE_BYTES,
+    STRING,
+    coerce_value,
+    infer_type,
+    is_numeric_type,
+    longest_string_bytes,
+    normalize_value,
+)
 from .filters import MATCH_ALL, MATCH_NONE, combine_and, convert_filters, referenced_fields, to_turbopuffer_filter
 
 if TYPE_CHECKING:
@@ -133,8 +141,6 @@ class TurbopufferVectorStore(BaseVectorStore, DryRunMixin):
         if self.client:
             self.client.close()
 
-    # Schema
-
     def _load_schema(self, refresh: bool = False) -> dict[str, dict]:
         """Return the namespace schema, empty when the namespace does not exist yet."""
         if self._schema is None or refresh:
@@ -164,8 +170,6 @@ class TurbopufferVectorStore(BaseVectorStore, DryRunMixin):
         preferred = (content_key, *DEFAULT_SEARCHABLE_TEXT_METADATA_FIELDS)
         return [name for name in dict.fromkeys(preferred) if schema.get(name, {}).get("full_text_search")]
 
-    # Writing
-
     def _encode_vector(self, embedding: list[float]) -> str:
         return base64.b64encode(np.asarray(embedding, dtype="<f4").tobytes()).decode("ascii")
 
@@ -177,14 +181,14 @@ class TurbopufferVectorStore(BaseVectorStore, DryRunMixin):
         declarations: dict[str, dict],
         content_key: str,
     ) -> tuple[Any, bool]:
-        """Fit a value to the attribute's type, declaring the attribute when it is new.
+        """Fit a value to the attribute's type, declaring the attribute when it is new or numeric.
 
         Returns the value to store and whether to store it.
         """
         config = declarations.get(name) or schema.get(name)
 
         if config is None:
-            if len(schema) + len(declarations) >= MAX_ATTRIBUTES:
+            if len(schema.keys() | declarations.keys()) >= MAX_ATTRIBUTES:
                 logger.warning(
                     f"Namespace '{self.index_name}' reached {MAX_ATTRIBUTES} attributes, so '{name}' is not stored."
                 )
@@ -201,6 +205,12 @@ class TurbopufferVectorStore(BaseVectorStore, DryRunMixin):
         if value is None:
             logger.warning(f"Value of '{name}' does not fit type '{config['type']}' and is not stored.")
             return None, False
+
+        if is_numeric_type(config["type"]):
+            # Turbopuffer lists an attribute in the schema before the write declaring it commits, and until
+            # then it types an undeclared number as int and rejects floats. New namespaces hit this while
+            # their first writes commit, so every write declares its numbers.
+            declarations.setdefault(name, config)
 
         if self._is_filterable(config) and longest_string_bytes(value) > MAX_FILTERABLE_BYTES:
             # Turbopuffer rejects filterable values over 4 KiB, so the attribute stops being filterable.
@@ -365,8 +375,6 @@ class TurbopufferVectorStore(BaseVectorStore, DryRunMixin):
         ]
         if documents:
             self.write_documents(documents, policy=DuplicatePolicy.OVERWRITE)
-
-    # Reading
 
     def _attributes(self, include_embeddings: bool) -> dict[str, Any]:
         if include_embeddings:
@@ -534,8 +542,6 @@ class TurbopufferVectorStore(BaseVectorStore, DryRunMixin):
             documents.extend(self._to_document(row, content_key=content_key) for row in rows)
         return documents
 
-    # Deleting
-
     def delete_documents(self, document_ids: list[str] | None = None, delete_all: bool = False) -> None:
         """
         Delete documents from the namespace.
@@ -606,8 +612,6 @@ class TurbopufferVectorStore(BaseVectorStore, DryRunMixin):
             pass
         if name == self.index_name:
             self._schema = None
-
-    # Retrieval
 
     def _embedding_retrieval(
         self,

@@ -7,6 +7,7 @@ import inspect
 import logging
 import random
 import reprlib
+import sys
 import threading
 import time
 from abc import ABC, abstractmethod
@@ -20,11 +21,11 @@ from types import FunctionType, ModuleType
 from typing import TYPE_CHECKING, Any, Callable, ClassVar, Union
 from uuid import uuid4
 
-from jinja2 import Template
 from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, computed_field, create_model, model_validator
 
 from dynamiq.cache.utils import cache_wf_entity, cache_wf_entity_async
 from dynamiq.callbacks import BaseCallbackHandler, NodeCallbackHandler, TracingCallbackHandler
+from dynamiq.callbacks.base import READS_STREAM_SERIALIZATION_ONLY
 from dynamiq.checkpoints.checkpoint import CheckpointNodeMixin
 from dynamiq.checkpoints.types import RunPausedException
 from dynamiq.connections import BaseConnection
@@ -32,7 +33,7 @@ from dynamiq.connections import BaseConnection
 if TYPE_CHECKING:
     from dynamiq.checkpoints.checkpoint import BaseCheckpointState
 
-from dynamiq.connections.managers import ConnectionManager, ConnectionManagerException
+from dynamiq.connections.managers import ConnectionClientInitType, ConnectionManager, ConnectionManagerException
 from dynamiq.executors.context import ContextAwareThreadPoolExecutor
 from dynamiq.nodes.dry_run import DryRunMixin
 from dynamiq.nodes.exceptions import (
@@ -46,6 +47,7 @@ from dynamiq.nodes.schema_utils import apply_param_modes, strip_inaccessible_fie
 from dynamiq.nodes.types import ActionType, Behavior, ChoiceCondition, DependencyTrigger, InputParamMode, NodeGroup
 from dynamiq.runnables import Runnable, RunnableConfig, RunnableResult, RunnableStatus
 from dynamiq.runnables.base import RunnableResultError
+from dynamiq.storages.file.in_memory import InMemoryFileStore
 from dynamiq.storages.vector.base import BaseVectorStoreParams
 from dynamiq.types.cancellation import CanceledException, check_cancellation
 from dynamiq.types.dry_run import DryRunConfig
@@ -66,6 +68,7 @@ from dynamiq.types.streaming import (
 )
 from dynamiq.utils import format_value, generate_uuid, merge
 from dynamiq.utils.duration import format_duration
+from dynamiq.utils.jinja import compile_template
 from dynamiq.utils.jsonpath import filter as jsonpath_filter
 from dynamiq.utils.jsonpath import mapper as jsonpath_mapper
 from dynamiq.utils.logger import logger
@@ -108,6 +111,47 @@ def ensure_config(config: RunnableConfig = None) -> RunnableConfig:
     return config
 
 
+# Node serializations reused by `run_on_node_execute_stream` inside `stream_serialization_scope`, keyed by
+# (id(node), for_tracing). A context variable, so concurrent streams on other tasks or threads never share one.
+_stream_serializations: contextvars.ContextVar[dict | None] = contextvars.ContextVar(
+    "dynamiq_stream_serializations", default=None
+)
+
+
+@contextmanager
+def stream_serialization_scope() -> Iterator[None]:
+    """Serialize each node once for all the stream events emitted inside the block.
+
+    Every stream event hands its callbacks the emitting node's `to_dict()`, and a token stream emits one event per
+    token. Inside this block the first event's serialization is reused for the rest. Wrap only stretches in which no
+    emitting node changes a serialized field, such as one LLM response stream.
+    """
+    token = _stream_serializations.set({})
+    try:
+        yield
+    finally:
+        _stream_serializations.reset(token)
+
+
+def _copy_serialized(value: Any) -> Any:
+    """A copy of a `to_dict()` result sharing no mutable value with it.
+
+    `copy.deepcopy` costs more than serializing the node again, so the plain dicts, lists and tuples a serialization
+    is made of are walked here, at a fraction of that. Any other container (a subclass, a set), rare in one, goes to
+    `copy.deepcopy`; what is left (scalars, enums) is immutable.
+    """
+    value_type = type(value)
+    if value_type is dict:
+        return {key: _copy_serialized(item) for key, item in value.items()}
+    if value_type is list:
+        return [_copy_serialized(item) for item in value]
+    if value_type is tuple:
+        return tuple(_copy_serialized(item) for item in value)
+    if isinstance(value, (dict, list, tuple, set)):
+        return copy.deepcopy(value)
+    return value
+
+
 # retry waits are spread by this fraction so nodes failing together do not all wake at once
 RETRY_JITTER_RATIO = 0.1
 
@@ -120,23 +164,25 @@ def is_retryable_error(exc: BaseException) -> bool:
     """
     if getattr(exc, "retryable", True) is False:
         return False
-    try:
-        from litellm.exceptions import (
-            AuthenticationError,
-            BadRequestError,
-            BudgetExceededError,
-            NotFoundError,
-            PermissionDeniedError,
-        )
-    except ImportError:  # provider library unavailable: keep retrying as before
-        return True
-
+    # Only a litellm that finished importing raises its own errors, so its exceptions are read where its import left
+    # them. Importing them here would take seconds where litellm is not imported, and could deadlock on the import
+    # lock of a litellm that another thread is still importing.
+    exceptions = sys.modules.get("litellm.exceptions")
     # BadRequestError also covers ContextWindowExceededError and UnsupportedParamsError.
     # RateLimitError is deliberately absent — retryable, and does not subclass these.
-    return not isinstance(
-        exc,
-        (AuthenticationError, PermissionDeniedError, BadRequestError, NotFoundError, BudgetExceededError),
+    permanent = tuple(
+        getattr(exceptions, name, None)
+        for name in (
+            "AuthenticationError",
+            "PermissionDeniedError",
+            "BadRequestError",
+            "NotFoundError",
+            "BudgetExceededError",
+        )
     )
+    if None in permanent:
+        return True
+    return not isinstance(exc, permanent)
 
 
 # The time.monotonic() by which the innermost node with a timeout that is running this code must finish.
@@ -201,6 +247,26 @@ def share_input_queues(nodes: Iterable["Node"], config: RunnableConfig) -> Itera
                 shared.maps -= 1
                 if not shared.maps:
                     del _shared_input_queues[key]
+
+
+# The copies made on this thread while isolated_in_memory_file_stores runs, by the id of the store copied.
+_in_memory_file_store_copies = threading.local()
+
+
+@contextmanager
+def isolated_in_memory_file_stores() -> Iterator[None]:
+    """Make the nodes cloned on this thread while the block runs copy the in-memory file stores they hold.
+
+    Node.clone() shares a file store, so that the copy of a tool run in parallel writes where its agent reads. In the
+    block each store is copied once, with the files it holds, and every node cloned there holds that copy in its place,
+    so an agent and its file tools still share one store. A store that keeps its files elsewhere stays shared.
+    """
+    previous = getattr(_in_memory_file_store_copies, "copies", None)
+    _in_memory_file_store_copies.copies = {}
+    try:
+        yield
+    finally:
+        _in_memory_file_store_copies.copies = previous
 
 
 class ErrorHandling(BaseModel):
@@ -438,6 +504,7 @@ class Node(BaseModel, Runnable, DryRunMixin, CheckpointNodeMixin, ABC):
 
     _output_references: NodeOutputReferences = PrivateAttr()
     _pending_approval_response: ApprovalInputData | None = PrivateAttr(default=None)
+    _authored_id: str | None = PrivateAttr(default=None)
 
     # Set to True in subclasses that manage their own background event loop
     # (e.g. CuaDesktopTool, E2BDesktopTool) to force run_async to offload
@@ -448,6 +515,11 @@ class Node(BaseModel, Runnable, DryRunMixin, CheckpointNodeMixin, ABC):
     # tool): "mock all the tools" never means those, and mocking them corrupts the agent
     # rather than protecting the outside world. An explicit node-level mock still applies.
     is_mockable: ClassVar[bool] = True
+
+    @property
+    def authored_id(self) -> str:
+        """The id the node was written with, which copies made for a Map item or a call keep."""
+        return self._authored_id or self.id
 
     @property
     def has_native_async(self) -> bool:
@@ -636,8 +708,16 @@ class Node(BaseModel, Runnable, DryRunMixin, CheckpointNodeMixin, ABC):
             NodeConditionFailedException: If the dependency option is not met.
             NodeConditionSkippedException: If the dependency option is skipped.
         """
+        dep_output_data = depends_result.get(depend.node.id)
+        # A Choice that failed or was skipped took no option. Under behavior "return" its dependents still get here,
+        # and what it returned holds no option to check, so each of its branches would run.
+        if dep_output_data and dep_output_data.status != RunnableStatus.SUCCESS:
+            raise NodeConditionSkippedException(
+                failed_depend=depend,
+                message=f"Dependency {depend.node.id} option {depend.option}: not taken, the node did not succeed",
+            )
         if (
-            (dep_output_data := depends_result.get(depend.node.id))
+            dep_output_data
             and (isinstance(dep_output_data.output, dict))
             and (dep_condition_result := dep_output_data.output.get(depend.option))
         ):
@@ -688,11 +768,9 @@ class Node(BaseModel, Runnable, DryRunMixin, CheckpointNodeMixin, ABC):
         """
         params = inspect.signature(func).parameters
 
-        # Check if the function accepts the at least 'inputs' and 'outputs' parameters
         if len(params) >= 2:
             return
 
-        # Check if the function accepts **kwargs
         elif params and list(params.values())[0].kind == inspect.Parameter.VAR_KEYWORD:
             return
 
@@ -756,14 +834,12 @@ class Node(BaseModel, Runnable, DryRunMixin, CheckpointNodeMixin, ABC):
         Returns:
             dict: Transformed input data.
         """
-        # Apply input transformer
         if (self.input_transformer.path or self.input_transformer.selector) and use_input_transformer:
             depends_result_as_dict = {k: result.to_depend_dict() for k, result in depends_result.items()}
             inputs = self.transform(input_data | depends_result_as_dict, self.input_transformer)
         else:
             inputs = input_data | {k: result.to_tracing_depend_dict() for k, result in depends_result.items()}
 
-        # Apply input bindings
         for key, value in self.input_mapping.items():
             if isinstance(value, NodeOutputReference):
                 depend_result = depends_result.get(value.node.id)
@@ -843,11 +919,15 @@ class Node(BaseModel, Runnable, DryRunMixin, CheckpointNodeMixin, ABC):
     def clone(self) -> "Node":
         """Create a safe clone of the node."""
         cloned_node = self.model_copy(deep=False)
+        file_store_copies = getattr(_in_memory_file_store_copies, "copies", None)
 
         def _clone_nested(value: Any) -> Any:
-            # Do not attempt to copy modules/functions/classes or other callables
             if isinstance(value, (ModuleType, FunctionType)) or isinstance(value, type) or callable(value):
                 return value
+            if file_store_copies is not None and isinstance(value, InMemoryFileStore):
+                if id(value) not in file_store_copies:
+                    file_store_copies[id(value)] = value.model_copy(deep=True)
+                return file_store_copies[id(value)]
             if getattr(value, "_clone_shared", False):
                 return value
             if isinstance(value, Node):
@@ -1085,7 +1165,7 @@ class Node(BaseModel, Runnable, DryRunMixin, CheckpointNodeMixin, ABC):
             approval_result = self._pending_approval_response
         else:
             # The tracing form masks connection credentials, which a user-written template could otherwise render.
-            message = Template(approval_config.msg_template).render(
+            message = compile_template(approval_config.msg_template).render(
                 self.to_dict(for_tracing=True), input_data=input_data
             )
 
@@ -1386,7 +1466,6 @@ class Node(BaseModel, Runnable, DryRunMixin, CheckpointNodeMixin, ABC):
         transformed_output = self.transform_output(output, config=config, **kwargs)
         self.run_on_node_end(config.callbacks, transformed_output, **callback_kwargs)
 
-        # Clear stored approval response after successful completion
         self._pending_approval_response = None
 
         logger.info(
@@ -1409,6 +1488,9 @@ class Node(BaseModel, Runnable, DryRunMixin, CheckpointNodeMixin, ABC):
         self.run_on_node_error(callbacks=config.callbacks, error=e, input_data=transformed_input, **merged_kwargs)
         if isinstance(e, RunPausedException):
             logger.info(self._node_run_log(f"{log_prefix}execution paused the run. {e}"))
+        elif isinstance(e, InputStreamingTimeoutError):
+            # No reply from a human in time: with checkpoints this is how a run pauses, and it is never a fault.
+            logger.warning(self._node_run_log(f"{log_prefix}execution stopped waiting for input. {e}"))
         else:
             logger.error(
                 self._node_run_log(
@@ -1732,7 +1814,7 @@ class Node(BaseModel, Runnable, DryRunMixin, CheckpointNodeMixin, ABC):
                 try:
                     self.ensure_client()
                 except Exception as conn_error:
-                    logger.error(self._node_run_log(f"Failed to ensure client connection: {conn_error}"))
+                    logger.warning(self._node_run_log(f"Failed to ensure client connection: {conn_error}"))
                     error = conn_error
                     if attempt < n_attempt - 1:
                         time_to_sleep = self._retry_backoff_seconds(attempt)
@@ -1770,7 +1852,7 @@ class Node(BaseModel, Runnable, DryRunMixin, CheckpointNodeMixin, ABC):
                 except Exception as e:
                     error = e
                     self.run_on_node_execute_error(config.callbacks, error, **merged_kwargs)
-                    logger.error(self._node_run_log(f"execution error: {e}"))
+                    logger.warning(self._node_run_log(f"execution error: {e}"))
 
                 # a permanent failure fails the same way on every attempt
                 if not is_retryable_error(error):
@@ -1783,7 +1865,8 @@ class Node(BaseModel, Runnable, DryRunMixin, CheckpointNodeMixin, ABC):
                     logger.info(self._node_run_log(f"retrying in {time_to_sleep:.2f} seconds."))
                     time.sleep(time_to_sleep)
 
-            logger.error(self._node_run_log(f"execution failed after {attempt + 1} attempts."))
+            # The run logs the failure at error level, once.
+            logger.warning(self._node_run_log(f"execution failed after {attempt + 1} attempts."))
             raise error
         finally:
             if executor is not None:
@@ -1822,9 +1905,7 @@ class Node(BaseModel, Runnable, DryRunMixin, CheckpointNodeMixin, ABC):
         try:
             return future.result(timeout=timeout)
         except TimeoutError:
-            # Cancel the future to prevent further execution if possible.
-            # Note: cancel() only works if the task hasn't started yet.
-            # For running tasks, we rely on executor.shutdown(cancel_futures=True).
+            # cancel() stops only a task that has not started; a running task is left to finish in its thread.
             future.cancel()
             raise
 
@@ -1857,7 +1938,7 @@ class Node(BaseModel, Runnable, DryRunMixin, CheckpointNodeMixin, ABC):
                 # Offload blocking client initialization to a thread to avoid blocking the event loop
                 await self._offload_to_executor(executor, self.ensure_client)
             except Exception as conn_error:
-                logger.error(self._node_run_log(f"Failed to ensure client connection: {conn_error}"))
+                logger.warning(self._node_run_log(f"Failed to ensure client connection: {conn_error}"))
                 error = conn_error
                 if attempt < n_attempt - 1:
                     time_to_sleep = self._retry_backoff_seconds(attempt)
@@ -1892,7 +1973,7 @@ class Node(BaseModel, Runnable, DryRunMixin, CheckpointNodeMixin, ABC):
             except Exception as e:
                 error = e
                 self.run_on_node_execute_error(config.callbacks, error, **merged_kwargs)
-                logger.error(self._node_run_log(f"execution error: {e}"))
+                logger.warning(self._node_run_log(f"execution error: {e}"))
 
             # a permanent failure fails the same way on every attempt
             if not is_retryable_error(error):
@@ -1904,7 +1985,8 @@ class Node(BaseModel, Runnable, DryRunMixin, CheckpointNodeMixin, ABC):
                 logger.info(self._node_run_log(f"retrying in {time_to_sleep:.2f} seconds."))
                 await asyncio.sleep(time_to_sleep)
 
-        logger.error(self._node_run_log(f"execution failed after {attempt + 1} attempts."))
+        # The run logs the failure at error level, once.
+        logger.warning(self._node_run_log(f"execution failed after {attempt + 1} attempts."))
         raise error
 
     def get_context_for_input_schema(self) -> dict:
@@ -1966,7 +2048,6 @@ class Node(BaseModel, Runnable, DryRunMixin, CheckpointNodeMixin, ABC):
             ValueError: If input streaming is not enabled, timeout is exceeded, or the done event is set
                 before receiving valid data.
         """
-        # Use runnable streaming configuration. If not found use node streaming configuration
         streaming = getattr(config.nodes_override.get(self.id), "streaming", None) or self.streaming
         if not streaming.input_streaming_enabled:
             raise ValueError("Input streaming is not enabled.")
@@ -2249,20 +2330,45 @@ class Node(BaseModel, Runnable, DryRunMixin, CheckpointNodeMixin, ABC):
         """
         Run callbacks on node execute stream.
 
+        Callbacks that keep the no-op `on_node_execute_stream` of `BaseCallbackHandler` (tracing, for one) are
+        skipped, so the node is not serialized for them. Inside `stream_serialization_scope` the node is serialized
+        once for the whole scope rather than once per event, and only callbacks not marked with
+        `reads_stream_serialization_only` receive a copy of it.
+
         Args:
             callbacks (list[BaseCallbackHandler]): List of callback handlers.
             chunk (dict[str, Any]): Chunk of streaming data.
             **kwargs: Additional keyword arguments.
         """
+        serializations = _stream_serializations.get()
         for callback in callbacks + self.callbacks:
+            on_stream = getattr(type(callback), "on_node_execute_stream", None)
+            if on_stream is BaseCallbackHandler.on_node_execute_stream:
+                continue
             try:
-                dict_kwargs = {}
-                if isinstance(callback, TracingCallbackHandler):
-                    dict_kwargs["for_tracing"] = True
+                for_tracing = isinstance(callback, TracingCallbackHandler)
+                if for_tracing:
                     chunk = chunk.to_dict(for_tracing=True) if hasattr(chunk, "to_dict") else chunk
-                callback.on_node_execute_stream(self.to_dict(**dict_kwargs), chunk, **kwargs)
+                read_only = getattr(on_stream, READS_STREAM_SERIALIZATION_ONLY, False)
+                serialized = self._stream_serialization(serializations, for_tracing, read_only)
+                callback.on_node_execute_stream(serialized, chunk, **kwargs)
             except Exception as e:
                 logger.error(f"Error running callback {callback.__class__.__name__}: {e}")
+
+    def _stream_serialization(self, serializations: dict | None, for_tracing: bool, read_only: bool) -> dict:
+        """The node's `to_dict()` for a stream event, reused from `serializations` when a scope provides it."""
+        dict_kwargs = {"for_tracing": True} if for_tracing else {}
+        if serializations is None:
+            return self.to_dict(**dict_kwargs)
+        key = (id(self), for_tracing)
+        if (entry := serializations.get(key)) is None:
+            # The entry holds the node too, so its id cannot be reused by another node while the scope lives.
+            entry = serializations[key] = (self, self.to_dict(**dict_kwargs))
+        if read_only:
+            return entry[1]
+        # A copy per event, as fresh as a new `to_dict()`: a callback editing its dict at any depth cannot change what
+        # the next callback or event receives.
+        return _copy_serialized(entry[1])
 
     @abstractmethod
     def execute(self, input_data: dict[str, Any] | BaseModel, config: RunnableConfig = None, **kwargs) -> Any:
@@ -2447,11 +2553,15 @@ class ConnectionNode(Node, ABC):
     Attributes:
         connection (BaseConnection | None): The connection to use.
         client (Any | None): The client instance.
+        CLIENT_INIT_TYPE (ClassVar[ConnectionClientInitType]): Which of the connection's clients the node gets from
+            the connection manager.
     """
 
     connection: BaseConnection | None = None
     client: Any | None = None
     _connection_manager: ConnectionManager | None = PrivateAttr(default=None)
+
+    CLIENT_INIT_TYPE: ClassVar[ConnectionClientInitType] = ConnectionClientInitType.DEFAULT
 
     @model_validator(mode="after")
     def validate_connection_client(self):
@@ -2472,7 +2582,7 @@ class ConnectionNode(Node, ABC):
         super().init_components(connection_manager)
         if self.client is None:
             self.client = connection_manager.get_connection_client(
-                connection=self.connection
+                connection=self.connection, init_type=self.CLIENT_INIT_TYPE
             )
 
     def is_client_closed(self) -> bool:
@@ -2527,7 +2637,9 @@ class ConnectionNode(Node, ABC):
             connection_manager = self._connection_manager or ConnectionManager()
 
             try:
-                self.client = connection_manager.get_connection_client(connection=self.connection)
+                self.client = connection_manager.get_connection_client(
+                    connection=self.connection, init_type=self.CLIENT_INIT_TYPE
+                )
                 logger.info(self._node_run_log("Client reinitialized successfully."))
             except Exception as e:
                 logger.error(self._node_run_log(f"Failed to reinitialize client: {e}"))
@@ -2575,7 +2687,6 @@ class VectorStoreNode(ConnectionNode, BaseVectorStoreParams, ABC):
         connection_manager = connection_manager or ConnectionManager()
         self._connection_manager = connection_manager
 
-        # Use vector_store client if it is already initialized
         if self.vector_store:
             self.client = self.vector_store.client
 

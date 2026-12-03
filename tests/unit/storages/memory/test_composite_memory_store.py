@@ -3,7 +3,15 @@ import json
 import pytest
 
 from dynamiq.connections import Dynamiq
-from dynamiq.storages.memory import CompositeMemoryStore, DynamiqMemoryStore, MemoryStoreError
+from dynamiq.storages.memory import (
+    CompositeMemoryStore,
+    DynamiqMemoryStore,
+    MemoryChangedError,
+    MemoryHit,
+    MemoryLink,
+    MemoryNote,
+    MemoryStoreError,
+)
 from dynamiq.storages.memory.composite import normalize_path
 from tests.unit.storages.memory.conftest import FakeMemoryStore
 
@@ -145,6 +153,38 @@ def test_list_inside_a_route_still_sees_nested_routes(team, prefix):
     assert "team/private/pay.md" in listed
 
 
+def test_list_only_exposes_entries_owned_by_their_mount():
+    parent, child = FakeMemoryStore(), FakeMemoryStore()
+    store = CompositeMemoryStore(routes={"notes/": parent, "notes/nested/": child})
+    parent.write("nested/summary.md", "stale")
+    parent.write("nested/old.md", "hidden by the child mount")
+    parent.write("nested-other/keep.md", "visible")
+    path = "notes/nested/summary.md"
+    written = store.write(path, "current summary")
+
+    entries = store.list("notes/")
+
+    assert [(entry.path, entry.size) for entry in entries if entry.path == path] == [(path, written.size)]
+    assert {entry.path for entry in entries} == {path, "notes/nested-other/keep.md"}
+
+
+def test_search_only_exposes_hits_owned_by_their_mount():
+    parent, child = FakeMemoryStore(), FakeMemoryStore()
+    store = CompositeMemoryStore(routes={"notes/": parent, "notes/nested/": child})
+    parent.write("nested/summary.md", "billing weekend stale")
+    parent.write("nested/old.md", "billing weekend hidden")
+    parent.write("nested-other/keep.md", "billing visible")
+    path = "notes/nested/summary.md"
+    written = store.write(path, "billing current")
+
+    hits = store.search("billing weekend", prefix="notes/")
+
+    sibling = "notes/nested-other/keep.md"
+    assert [(hit.path, hit.score) for hit in hits] == [(sibling, 0.5), (path, 0.5)]
+    assert hits[1].size == written.size
+    assert [hit.path for hit in store.search("billing weekend", prefix="notes/", limit=1)] == [sibling]
+
+
 def test_describe_namespaces_composes_the_routes(store):
     assert store.describe_namespaces() == {
         "user/": "What you learn about this user.",
@@ -243,3 +283,87 @@ def test_same_id_on_a_different_deployment_is_allowed():
     )
 
     assert list(composite.routes) == ["user/", "team/"]
+
+
+def test_search_merges_routes_and_mounts_paths():
+    user, team = FakeMemoryStore(), FakeMemoryStore()
+    user.write("oncall.md", "billing billing weekend")
+    team.write("oncall.md", "billing rota")
+    store = CompositeMemoryStore(routes={"user/": user, "team/": team})
+
+    assert [hit.path for hit in store.search("billing weekend")] == ["user/oncall.md", "team/oncall.md"]
+    assert [hit.path for hit in store.search("billing", prefix="team/")] == ["team/oncall.md"]
+
+
+def test_search_keeps_each_route_order_among_equal_scores():
+    class NewestFirst(FakeMemoryStore):
+        def search(self, query, prefix="", limit=10, user_id=None):
+            return [MemoryHit(path="zeta.md", score=1.0), MemoryHit(path="alpha.md", score=1.0)]
+
+    store = CompositeMemoryStore(routes={"user/": NewestFirst(), "team/": FakeMemoryStore()})
+
+    assert [hit.path for hit in store.search("billing")] == ["user/zeta.md", "user/alpha.md"]
+
+
+def test_scope_of_names_the_route_holding_a_path(store):
+    assert store.scope_of("team/playbook/refunds.md") == "team/"
+
+
+def test_read_note_mounts_links_on_the_note_route():
+    class Linked(FakeMemoryStore):
+        def read_note(self, path, user_id=None):
+            return MemoryNote(
+                path=path,
+                content=self.read(path),
+                links=[MemoryLink(target="b", path="b.md"), MemoryLink(target="gone")],
+                backlinks=["c.md"],
+            )
+
+    team = Linked()
+    team.write("a.md", "see [[b]]")
+    note = CompositeMemoryStore(routes={"user/": FakeMemoryStore(), "team/": team}).read_note("team/a.md")
+
+    assert note.path == "team/a.md"
+    assert [link.path for link in note.links] == ["team/b.md", None]
+    assert note.backlinks == ["team/c.md"]
+
+
+def test_write_if_unchanged_follows_the_route(store, team):
+    store.write("team/oncall.md", "Marco covers weekends.")
+    note = store.read_note("team/oncall.md")
+    team.write("oncall.md", "Priya covers weekends.")
+
+    with pytest.raises(MemoryChangedError):
+        store.write_if_unchanged("team/oncall.md", "Ana covers weekends.", note.content_hash)
+
+    fresh = store.read_note("team/oncall.md")
+    entry = store.write_if_unchanged("team/oncall.md", "Ana covers weekends.", fresh.content_hash)
+    assert entry.path == "team/oncall.md"
+    assert team.read("oncall.md") == "Ana covers weekends."
+
+    with pytest.raises(MemoryChangedError):
+        store.write_if_unchanged("team/oncall.md", "Created over it.", None)
+    assert (
+        store.write_if_unchanged("team/escalation.md", "Escalate after 15 minutes.", None).path == "team/escalation.md"
+    )
+
+
+def test_search_widens_a_crowded_page_only_up_to_the_store_maximum():
+    class CappedStore(FakeMemoryStore):
+        def search(self, query, prefix="", limit=10, user_id=None):
+            calls.append(limit)
+            if limit > 50:
+                raise MemoryStoreError("limit must be at most 50")
+            return super().search(query, prefix, limit, user_id)
+
+    calls = []
+    parent, child = CappedStore(), FakeMemoryStore()
+    store = CompositeMemoryStore(routes={"notes/": parent, "notes/nested/": child})
+    for i in range(40):
+        parent.write(f"nested/hidden-{i}.md", "billing weekend")
+    parent.write("visible.md", "billing")
+
+    hits = store.search("billing weekend", prefix="notes/", limit=8)
+
+    assert calls == [8, 16, 32, 50]
+    assert [hit.path for hit in hits] == ["notes/visible.md"]

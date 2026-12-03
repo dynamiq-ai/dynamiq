@@ -18,7 +18,7 @@ nodes:
   openai-primary:
     type: dynamiq.nodes.llms.OpenAI
     name: OpenAI-Primary
-    model: gpt-4o
+    model: gpt-6.1-sol
     connection: openai-conn
     prompt: user-prompt
     error_handling:
@@ -33,7 +33,7 @@ nodes:
         id: anthropic-fallback
         type: dynamiq.nodes.llms.Anthropic
         name: Anthropic-Fallback
-        model: claude-sonnet-4-20250514
+        model: claude-sonnet-5-5
         connection: anthropic-conn
         prompt: user-prompt
         error_handling:

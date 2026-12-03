@@ -213,7 +213,6 @@ class TestHuggingFaceAsyncOverrides:
         result = await embedder.embed_text_async("hello")
 
         call_kwargs = embedder._aembedding.await_args.kwargs
-        # HF sends a single string, not a list.
         assert call_kwargs["input"] == "hello"
         assert "api_base" in call_kwargs
         assert result["embedding"] == [0.1, 0.2]
@@ -247,7 +246,6 @@ class TestHuggingFaceAsyncOverrides:
 
         # Non-batched API → one call per text.
         assert embedder._aembedding.await_count == 3
-        # Each call received a single string, not a list.
         for call in embedder._aembedding.await_args_list:
             assert isinstance(call.kwargs["input"], str)
         assert len(embeddings) == 3
@@ -262,3 +260,30 @@ class TestMockAembeddingExecutorFixture:
 
         mock_aembedding_executor.assert_awaited_once()
         assert "embedding" in result
+
+
+class TestClientOnlyEmbedParams:
+    def test_embed_params_returns_client_without_connection(self):
+        client = MagicMock()
+        embedder = OpenAIEmbedder(client=client)
+
+        assert embedder.embed_params == {"client": client}
+
+    def test_embed_params_async_works_without_connection(self):
+        embedder = OpenAIEmbedder(client=MagicMock())
+
+        assert embedder.embed_params_async == {}
+
+    def test_embed_params_keeps_dimensions_with_client(self):
+        client = MagicMock()
+        embedder = OpenAIEmbedder(client=client, dimensions=256)
+
+        assert embedder.embed_params == {"client": client, "dimensions": 256}
+
+    def test_embed_params_async_merges_connection_with_client(self):
+        embedder = OpenAIEmbedder(client=MagicMock(), connection=OpenAIConnection(api_key="x"), dimensions=8)
+
+        params = embedder.embed_params_async
+        assert "client" not in params
+        assert params["api_key"] == "x"
+        assert params["dimensions"] == 8

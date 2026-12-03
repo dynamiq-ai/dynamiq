@@ -3,7 +3,7 @@ from unittest.mock import Mock
 import pytest
 
 from dynamiq.connections import PostgreSQL
-from dynamiq.connections.managers import ConnectionManager, ConnectionManagerException
+from dynamiq.connections.managers import ConnectionClientInitType, ConnectionManager, ConnectionManagerException
 from dynamiq.nodes import ErrorHandling
 from dynamiq.nodes.node import ConnectionNode, VectorStoreNode
 from dynamiq.runnables import RunnableConfig
@@ -199,7 +199,7 @@ def test_ensure_client_uses_cached_connection_manager(connection_node_instance, 
     connection_node_instance.ensure_client()
 
     mock_connection_manager.get_connection_client.assert_called_once_with(
-        connection=connection_node_instance.connection
+        connection=connection_node_instance.connection, init_type=ConnectionClientInitType.DEFAULT
     )
 
 
@@ -290,7 +290,6 @@ def test_execute_with_retry_reinitializes_on_connection_error(
         nonlocal call_count
         call_count += 1
         if call_count == 1:
-            # First call: close client and raise connection error
             connection_node_instance.client.close()
             raise ConnectionError("Connection closed unexpectedly")
         else:
@@ -336,7 +335,6 @@ def test_execute_with_retry_succeeds_after_reconnection(
         attempt_count += 1
 
         if attempt_count == 1:
-            # First attempt: simulate connection failure
             connection_node_instance.client.close()
             raise ConnectionError("Connection closed")
         elif attempt_count == 2:

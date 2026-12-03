@@ -1,4 +1,5 @@
 import uuid
+from decimal import Decimal
 from unittest.mock import ANY
 
 import pytest
@@ -380,7 +381,6 @@ def test_workflow_with_choice_operator_with_errors_and_retries(
     ).to_dict()
     expected_output = {choice_node.id: expected_result_choice_node}
 
-    # Handle errors and retries
     max_retries = choice_node.error_handling.max_retries
     error = ValueError("Error")
     error_executions = [error for _ in range(max_retries - 1)]
@@ -675,7 +675,6 @@ def test_workflow_with_string_operator_negative(
         config=RunnableConfig(callbacks=[tracing]),
     )
 
-    # Build expected results
     expected_result.input = input_data
     expected_output_choice_node = {
         choice_option_email_starts_with_negated.id: expected_result.to_dict(),
@@ -797,6 +796,8 @@ def test_workflow_with_string_operator_edge_cases(
         (operators.ConditionOperator.NUMERIC_LESS_THAN_PATH, {"a": 4, "b": 4}, False),
         (operators.ConditionOperator.NUMERIC_LESS_THAN_OR_EQUALS_PATH, {"a": 4, "b": 4}, True),
         (operators.ConditionOperator.NUMERIC_LESS_THAN_OR_EQUALS_PATH, {"a": 5, "b": 4}, False),
+        (operators.ConditionOperator.NUMERIC_LESS_THAN_OR_EQUALS_PATH, {"a": Decimal("0.36"), "b": 0.36}, True),
+        (operators.ConditionOperator.NUMERIC_EQUALS_PATH, {"a": 0.36, "b": Decimal("0.3600")}, True),
         (operators.ConditionOperator.STRING_EQUALS_PATH, {"a": "x", "b": "x"}, True),
         (operators.ConditionOperator.STRING_EQUALS_PATH, {"a": "x", "b": "y"}, False),
         (operators.ConditionOperator.STRING_GREATER_THAN_PATH, {"a": "b", "b": "a"}, True),
@@ -816,6 +817,27 @@ def test_evaluate_path_operators(operator, input_data, expected):
 
     negated = operators.ChoiceCondition(operator=operator, variable="$.a", value="$.b", is_not=True)
     assert operators.Choice.evaluate(negated, input_data) is (not expected)
+
+
+@pytest.mark.parametrize(
+    ("operator", "value", "data", "expected"),
+    [
+        (operators.ConditionOperator.NUMERIC_LESS_THAN_OR_EQUALS, 0.36, Decimal("0.3600"), True),
+        (operators.ConditionOperator.NUMERIC_GREATER_THAN, 1e18, Decimal("1000000000000000001"), True),
+        (operators.ConditionOperator.STRING_EQUALS, 0.36, Decimal("0.36"), False),
+    ],
+)
+def test_evaluate_compares_a_sql_decimal_with_a_float_threshold_as_written(operator, value, data, expected):
+    condition = operators.ChoiceCondition(operator=operator, variable="$.a", value=value)
+    assert operators.Choice.evaluate(condition, {"a": data}) is expected
+
+
+def test_evaluate_refuses_to_order_a_decimal_against_nan():
+    condition = operators.ChoiceCondition(
+        operator=operators.ConditionOperator.NUMERIC_GREATER_THAN_PATH, variable="$.a", value="$.b", is_not=True
+    )
+    with pytest.raises(ArithmeticError):
+        operators.Choice.evaluate(condition, {"a": Decimal("100"), "b": float("nan")})
 
 
 def test_every_path_operator_is_evaluable():

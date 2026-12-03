@@ -1,7 +1,7 @@
 # Tool policy, per-user rules, a call budget and a sub-agent, all with the same hooks list.
 #
-#   admin-only-delete   tool_policy on delete-customer: allowed only when the run's metadata has role=admin
-#                       (the run context carries user_id / session_id / metadata, so the rule is per user).
+#   admin-only-delete   tool_policy on delete-customer: allowed only when the trusted context has
+#                       metadata.role=admin, which the example's runner (_common.py) fills as a server would.
 #   researcher-access   a sub-agent call is an ordinary tool call for the parent's hooks: the same policy applies,
 #                       and a blocked delegation never starts the child.
 #   refund-approval     tool_policy with `approval: true`: a human approves each refund before it runs (the call is
@@ -33,7 +33,7 @@ nodes:
       id: ops-llm
       type: dynamiq.nodes.llms.OpenAI
       connection: openai-conn
-      model: gpt-4o-mini
+      model: gpt-6-luna
     max_loops: 8
     tools:
       - id: web-search-tool
@@ -69,29 +69,29 @@ nodes:
             connection:
               type: dynamiq.connections.OpenAI
               api_key: ${oc.env:OPENAI_API_KEY}
-            model: gpt-4o-mini
+            model: gpt-6-luna
           max_loops: 6
     hooks:
-      - type: tool_policy
+      - type: dynamiq.nodes.agents.hooks.ToolPolicyHook
         name: admin-only-delete
         tools: [delete-customer]
         allow_if:
           metadata.role: admin
         message: "Deleting customers is restricted to admins. Tell the user to ask an administrator."
-      - type: tool_policy
+      - type: dynamiq.nodes.agents.hooks.ToolPolicyHook
         name: researcher-access
         tools: [Researcher]
         allow_if:
           metadata.role: [admin, analyst]
         message: "Your role may not use the Researcher. Answer from what you already know."
-      - type: tool_policy
+      - type: dynamiq.nodes.agents.hooks.ToolPolicyHook
         name: refund-approval
         tools: [refund-customer]
         approval: true
         approval_unless:
           metadata.role: admin
         approval_message: "Approve this refund?"
-      - type: call_limit
+      - type: dynamiq.nodes.agents.hooks.CallLimitHook
         name: search-budget
         tools: [web-search]
         max_per_run: 2
