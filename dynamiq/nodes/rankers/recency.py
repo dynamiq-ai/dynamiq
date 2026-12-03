@@ -223,8 +223,14 @@ class TimeWeightedDocumentRanker(Node):
 
             # adjusted_candidates will be sorted by adjusted scores
         """
+        # An unscored document, as every converter produces, has no similarity to weigh. When no
+        # document has a score, recency decides alone, so the base is neutral (1.0). When some do,
+        # an unscored document cannot be compared with them: it ranks after every scored one, and
+        # unscored ones are ordered among themselves by recency.
+        any_scored = any(candidate.score is not None for candidate in candidates)
+        recency: dict[int, float] = {}
         for candidate in candidates:
-            if date := candidate.metadata.get(date_field):
+            if candidate.metadata and (date := candidate.metadata.get(date_field)):
                 days = TimeWeightedDocumentRanker.date_to_days(
                     date,
                     date_format=date_format,
@@ -232,13 +238,20 @@ class TimeWeightedDocumentRanker(Node):
                 coefficient = TimeWeightedDocumentRanker.days_to_coefficient(
                     days, max_days=max_days, min_coefficient=min_coefficient
                 )
-                candidate.score = candidate.score * coefficient
+                if candidate.score is not None:
+                    candidate.score = candidate.score * coefficient
+                elif not any_scored:
+                    candidate.score = coefficient
+                else:
+                    recency[id(candidate)] = coefficient
 
-        documents = [
-            {"score": candidate.score, "document": candidate}
-            for candidate in candidates
-        ]
+        def _rank_key(candidate: Document) -> tuple[int, float]:
+            if candidate.score is not None:
+                return 0, -candidate.score
+            if id(candidate) in recency:
+                return 1, -recency[id(candidate)]
+            # Neither a score nor a date: nothing to rank on, so last, in input order.
+            return 2, 0.0
 
-        sorted_documents = sorted(documents, key=lambda x: x["score"], reverse=True)
-
-        return [document["document"] for document in sorted_documents]
+        # sorted is stable, so equal keys keep their input order.
+        return sorted(candidates, key=_rank_key)

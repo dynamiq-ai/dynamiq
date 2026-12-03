@@ -10,6 +10,7 @@ from dynamiq.callbacks import BaseCallbackHandler
 from dynamiq.checkpoints.config import CheckpointConfig
 from dynamiq.types.cancellation import CancellationConfig
 from dynamiq.types.dry_run import DryRunConfig
+from dynamiq.types.egress import EgressPolicy
 from dynamiq.types.mocking import RunMockConfig
 from dynamiq.types.streaming import StreamingConfig
 from dynamiq.utils import format_value, generate_uuid, is_called_from_async_context
@@ -57,7 +58,19 @@ class RunnableConfig(BaseModel):
         description=(
             "Facts about the caller that the server vouches for, e.g. {'user_id': ..., 'metadata': {'role': 'admin'}}. "
             "Unlike the run input, which the client sends, agent hooks read access rules (`tool_policy` `allow_if`, "
-            "`approval_unless`) from here. Never saved in a checkpoint: pass it again when resuming."
+            "`approval_unless`) from here. Never saved in a checkpoint: pass it again when resuming. A server with "
+            "several tenants puts what tells them apart under 'dynamiq', e.g. {'dynamiq': {'org_id': ...}}: state "
+            "hooks keep across runs, such as the `pii` hook's placeholders, then follows that scope and `user_id`. "
+            "Beyond those it follows only the run's own user and session ids, so a backend that reuses them across "
+            "its own tenants must make them unique or put its tenant in the scope."
+        ),
+    )
+
+    egress: EgressPolicy | None = Field(
+        default=None,
+        description=(
+            "Where the run's HTTP requests may connect, set by the server that runs it. None applies the process "
+            "default from `set_default_egress_policy()`. Never saved in a checkpoint: pass it again when resuming."
         ),
     )
 
@@ -66,7 +79,8 @@ class RunnableConfig(BaseModel):
     def to_checkpoint_dict(self) -> dict:
         """Serialize config for checkpoint storage, excluding non-serializable runtime fields."""
         return self.model_dump(
-            mode="json", exclude={"callbacks", "checkpoint", "cancellation", "trusted_context", "nodes_override"}
+            mode="json",
+            exclude={"callbacks", "checkpoint", "cancellation", "trusted_context", "nodes_override", "egress"},
         )
 
 
