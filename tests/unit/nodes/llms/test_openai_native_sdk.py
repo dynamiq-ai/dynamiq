@@ -356,6 +356,26 @@ class TestNativeStreaming:
         ]
 
     @pytest.mark.asyncio
+    async def test_parallel_tool_calls_sharing_one_id_on_different_indexes_stay_separate(self, async_sdk_client):
+        # Some servers number ids per response position, or give every call the same id.
+        chunks = [
+            _chunk({"tool_calls": [{"index": 0, "id": "call_0", "function": {"name": "search", "arguments": "{}"}}]}),
+            _chunk({"tool_calls": [{"index": 1, "id": "call_0", "function": {"name": "calc", "arguments": "{}"}}]}),
+            _chunk({}, finish_reason="tool_calls"),
+        ]
+        fake = FakeOpenAI(chunks=chunks)
+        node = make_node(fake, streaming=StreamingConfig(enabled=True))
+
+        with async_sdk_client(fake):
+            result = await node.run_async(input_data={}, config=RunnableConfig(callbacks=[Collector()]))
+
+        assert result.status == RunnableStatus.SUCCESS, result.error
+        assert [(c["id"], c["function"]["name"], c["function"]["arguments"]) for c in result.output["tool_calls"]] == [
+            ("call_0", "search", {}),
+            ("call_0", "calc", {}),
+        ]
+
+    @pytest.mark.asyncio
     async def test_parallel_tool_calls_without_an_index_stay_separate(self, async_sdk_client):
         # OpenAI-compatible servers such as Gemini's omit the index on streamed tool calls.
         chunks = [
