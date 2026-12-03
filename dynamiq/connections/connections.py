@@ -912,6 +912,28 @@ class Cohere(BaseApiKeyConnection):
         pass
 
 
+class AssetFeed(BaseApiKeyConnection):
+    """Connection to the AssetFeed model API. Get a key at https://assetfeed.com/api-keys.
+
+    Requests paid for with free-plan credits may be stored for up to 24 months and used to train AssetFeed models
+    (https://assetfeed.com/inference-data-policy).
+    """
+
+    api_key: str = Field(default_factory=partial(get_env_var, "ASSETFEED_API_KEY"))
+    url: str = Field(
+        default_factory=partial(get_env_var, "ASSETFEED_API_URL", "https://api.assetfeed.com/api/v1/models")
+    )
+
+    @property
+    def headers(self) -> dict:
+        return {"Authorization": f"Bearer {self.api_key}"}
+
+    def connect(self):
+        import requests
+
+        return requests
+
+
 class Mistral(BaseApiKeyConnection):
     api_key: str = Field(default_factory=partial(get_env_var, "MISTRAL_API_KEY"))
 
