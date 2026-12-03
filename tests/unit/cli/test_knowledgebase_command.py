@@ -9,7 +9,6 @@ CURRENT = {
     "id": "kb-1",
     "name": "docs",
     "description": "product docs",
-    "runtime_id": "rt-1",
     "workflow_id": "wf-1",
     "workflow_version_id": "wfv-1",
 }
@@ -25,7 +24,7 @@ def test_update_keeps_current_values_for_omitted_fields(cli_ctx, recording_api):
     assert result.exit_code == 0, result.output
     method, path, kwargs = recording_api.calls[-1]
     assert (method, path) == ("PUT", KB_PATH)
-    assert kwargs["json"] == {"description": "product docs", "runtime_id": "rt-1", "workflow_version_id": "wfv-2"}
+    assert kwargs["json"] == {"description": "product docs", "workflow_version_id": "wfv-2"}
 
 
 def test_update_rejects_fields_the_api_does_not_accept(cli_ctx, recording_api):
