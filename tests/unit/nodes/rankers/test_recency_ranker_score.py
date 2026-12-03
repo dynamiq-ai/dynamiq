@@ -66,3 +66,17 @@ def test_top_k_still_limits_unscored_documents():
     ranked = _rank(documents, top_k=2)
 
     assert [doc.id for doc in ranked] == ["2999", "2020"]
+
+
+def test_unscored_dated_documents_rank_after_scored_ones_by_recency():
+    documents = [
+        Document(id="unscored-old", content="Old", metadata={"date": "01 January, 2000"}),
+        Document(id="scored", content="Scored", score=0.2, metadata={"date": "01 January, 2000"}),
+        Document(id="unscored-recent", content="Recent", metadata={"date": "01 January, 2999"}),
+    ]
+
+    ranked = _rank(documents, top_k=3, max_days=1, min_coefficient=0.1)
+
+    assert [doc.id for doc in ranked] == ["scored", "unscored-recent", "unscored-old"]
+    assert ranked[1].score is None
+    assert ranked[2].score is None
