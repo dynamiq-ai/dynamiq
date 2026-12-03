@@ -321,6 +321,10 @@ class Weaviate(MemoryBackend):
         if query and self.embedder is None:
             raise WeaviateMemoryError("Embedder is required for search with query.")
 
+        # An empty list value matches nothing, as in InMemory and PostgreSQL.
+        if filters and "operator" not in filters and any(isinstance(v, list) and not v for v in filters.values()):
+            return []
+
         prepared_filters = self._prepare_filters(filters)
 
         try:

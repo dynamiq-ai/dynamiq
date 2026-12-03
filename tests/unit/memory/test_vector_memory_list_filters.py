@@ -49,3 +49,27 @@ def test_weaviate_list_filter_uses_membership():
 )
 def test_structured_filters_pass_through(prepare, filters):
     assert prepare(filters) == filters
+
+
+def test_pinecone_single_structured_comparison_passes_through():
+    prepared = _pinecone({"field": "user_id", "operator": "==", "value": "u1"})
+
+    assert _normalize_filters(prepared) == {"user_id": {"$eq": "u1"}}
+
+
+def test_pinecone_empty_list_filter_matches_nothing(mocker):
+    store = mocker.Mock()
+    backend = Pinecone.model_construct(vector_store=store, embedder=mocker.Mock(), connection=mocker.Mock())
+
+    assert backend.search(filters={"tags": []}) == []
+    store._embedding_retrieval.assert_not_called()
+
+
+def test_weaviate_empty_list_filter_matches_nothing(mocker):
+    mocker.patch.object(Weaviate, "model_post_init", lambda self, __context: None)
+    backend = Weaviate.model_construct(collection_name="c", content_property_name="message_content")
+    store = mocker.Mock()
+    backend._vector_store = store
+
+    assert backend.search(filters={"tags": []}) == []
+    store.filter_documents.assert_not_called()

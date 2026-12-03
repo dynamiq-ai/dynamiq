@@ -164,6 +164,9 @@ class Pinecone(MemoryBackend):
 
     def search(self, query: str | None = None, filters: dict | None = None, limit: int = 1000) -> list[Message]:
         """Searches for messages in Pinecone based on the query and/or filters."""
+        # An empty list value matches nothing, as in InMemory and PostgreSQL.
+        if filters and "operator" not in filters and any(isinstance(v, list) and not v for v in filters.values()):
+            return []
         try:
             normalized_filters = self._prepare_filters(filters)
 
