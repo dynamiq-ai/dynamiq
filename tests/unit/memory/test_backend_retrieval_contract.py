@@ -364,3 +364,54 @@ def test_pinecone_filter_only_search_orders_a_match_without_timestamp_first(mock
     result = backend.search(query=None, filters={"user_id": "u"}, limit=TOTAL)
 
     assert [m.content for m in result] == ["msg-a", "msg-b"]
+
+
+def test_pinecone_filter_only_search_does_not_retry_an_error_a_smaller_page_cannot_fix(mocker):
+    from dynamiq.memory.backends.pinecone import Pinecone
+    from dynamiq.storages.vector.exceptions import VectorStoreFilterException
+
+    store = mocker.Mock()
+    store.dimension = 4
+    store._embedding_retrieval.side_effect = VectorStoreFilterException("bad filter")
+    backend = Pinecone.model_construct(
+        vector_store=store, embedder=mocker.Mock(), connection=mocker.Mock(), namespace="ns"
+    )
+
+    with pytest.raises(Exception, match="bad filter"):
+        backend.search(query=None, filters={"user_id": "u"}, limit=LIMIT)
+
+    assert store._embedding_retrieval.call_count == 1
+
+
+def test_pinecone_filter_only_search_does_not_retry_an_auth_error(mocker):
+    from dynamiq.memory.backends.pinecone import Pinecone
+
+    class _ApiError(Exception):
+        status = 401
+
+    store = mocker.Mock()
+    store.dimension = 4
+    store._embedding_retrieval.side_effect = _ApiError("unauthorized")
+    backend = Pinecone.model_construct(
+        vector_store=store, embedder=mocker.Mock(), connection=mocker.Mock(), namespace="ns"
+    )
+
+    with pytest.raises(Exception, match="unauthorized"):
+        backend.search(query=None, filters={"user_id": "u"}, limit=LIMIT)
+
+    assert store._embedding_retrieval.call_count == 1
+
+
+def test_pinecone_filter_only_search_caps_top_k_above_the_api_limit(mocker):
+    from dynamiq.memory.backends.pinecone import Pinecone
+
+    store = mocker.Mock()
+    store.dimension = 4
+    store._embedding_retrieval.return_value = []
+    backend = Pinecone.model_construct(
+        vector_store=store, embedder=mocker.Mock(), connection=mocker.Mock(), namespace="ns"
+    )
+
+    backend.search(query=None, filters={"user_id": "u"}, limit=3000)
+
+    assert store._embedding_retrieval.call_args.kwargs["top_k"] == 1000
