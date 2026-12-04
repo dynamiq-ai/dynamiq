@@ -94,6 +94,10 @@ def register_model_prompts(model_name: str, prompts: dict[str, str]) -> None:
     """
     Register prompts for a specific model.
 
+    Each value replaces the default constant of that name, such as ``REACT_BLOCK_INSTRUCTIONS_SINGLE``. A tool-using
+    agent's instructions still end with ``REACT_BLOCK_AUTONOMY`` unless it is registered too, as an empty string to
+    leave it out.
+
     Args:
         model_name: The model identifier
         prompts: Dictionary of prompt constant names and their values
