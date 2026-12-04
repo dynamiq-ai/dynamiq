@@ -22,10 +22,12 @@ from typing import TYPE_CHECKING, Any, Callable, ClassVar, Union
 from uuid import uuid4
 
 from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, computed_field, create_model, model_validator
+from pydantic_core import PydanticUndefined
 
 from dynamiq.cache.utils import cache_wf_entity, cache_wf_entity_async
 from dynamiq.callbacks import BaseCallbackHandler, NodeCallbackHandler, TracingCallbackHandler
 from dynamiq.callbacks.base import READS_STREAM_SERIALIZATION_ONLY
+from dynamiq.callbacks.tracing import compact_node_for_tracing
 from dynamiq.checkpoints.checkpoint import CheckpointNodeMixin
 from dynamiq.checkpoints.types import RunPausedException
 from dynamiq.connections import BaseConnection
@@ -439,6 +441,29 @@ class NodeOutputReferences:
 
     def __getattr__(self, key: Any):
         return NodeOutputReference(node=self.node, output_key=key)
+
+
+@functools.cache
+def _tracing_field_defaults(node_class: type["Node"]) -> dict[str, Any]:
+    """The defaults of a node class's fields as ``to_dict`` dumps them, so a trace can tell a False that turns off
+    what is on by default from one that is just unset.
+
+    A default factory is called once per class; a field whose factory needs other fields is skipped.
+    """
+    defaults = {}
+    for name, field_info in node_class.model_fields.items():
+        if field_info.default_factory is None:
+            default = field_info.default
+            if default is PydanticUndefined:
+                continue
+        else:
+            try:
+                default = field_info.get_default(call_default_factory=True, validated_data={})
+            except Exception as e:
+                logger.warning(f"Skipping default factory for field {name} of node class '{node_class.__name__}': {e}")
+                continue
+        defaults[name] = default.model_dump() if isinstance(default, BaseModel) else default
+    return defaults
 
 
 class Node(BaseModel, Runnable, DryRunMixin, CheckpointNodeMixin, ABC):
@@ -1012,6 +1037,16 @@ class Node(BaseModel, Runnable, DryRunMixin, CheckpointNodeMixin, ABC):
     def to_dict_exclude_secure_params(self):
         return self.to_dict_exclude_params | {"connection": True}
 
+    @property
+    def to_dict_exclude_tracing_params(self) -> dict[str, bool]:
+        """Fields a trace leaves out of this node's configuration, besides those ``to_dict`` leaves out."""
+        return {
+            "is_postponed_component_init": True,
+            "callbacks": True,
+            "input_param_modes": True,
+            "action_type": True,
+        }
+
     def to_dict(self, include_secure_params: bool = False, **kwargs) -> dict:
         """Converts the instance to a dictionary.
 
@@ -1048,6 +1083,28 @@ class Node(BaseModel, Runnable, DryRunMixin, CheckpointNodeMixin, ABC):
         if for_tracing:
             data = {k: v for k, v in data.items() if v is not None or k in ("input", "output")}
         return data
+
+    def to_tracing_dict(self) -> dict:
+        """Converts the instance to the dictionary a trace stores for each of its runs."""
+        serialized = self.to_dict(for_tracing=True)
+        try:
+            excluded = self.to_dict_exclude_tracing_params
+            kept = {key: value for key, value in serialized.items() if key not in excluded}
+            return compact_node_for_tracing(kept, _tracing_field_defaults(type(self)))
+        except Exception as e:
+            logger.warning(self._node_run_log(f"traces its full configuration, compacting it failed: {e}"))
+            return serialized
+
+    def _callback_dict(
+        self,
+        for_tracing: bool = False,
+        callback: NodeCallbackHandler | BaseCallbackHandler | TracingCallbackHandler | None = None,
+    ) -> dict:
+        if not for_tracing:
+            return self.to_dict()
+        if getattr(callback, "compact_run_data_enabled", False):
+            return self.to_tracing_dict()
+        return self.to_dict(for_tracing=True)
 
     def send_streaming_approval_message(
         self,
@@ -2121,7 +2178,7 @@ class Node(BaseModel, Runnable, DryRunMixin, CheckpointNodeMixin, ABC):
                 if isinstance(callback, TracingCallbackHandler):
                     dict_kwargs["for_tracing"] = True
                     input_data = input_data.to_dict(for_tracing=True) if hasattr(input_data, "to_dict") else input_data
-                callback.on_node_start(self.to_dict(**dict_kwargs), input_data, **kwargs)
+                callback.on_node_start(self._callback_dict(callback=callback, **dict_kwargs), input_data, **kwargs)
             except Exception as e:
                 logger.error(f"Error running callback {callback.__class__.__name__}: {e}")
 
@@ -2147,7 +2204,7 @@ class Node(BaseModel, Runnable, DryRunMixin, CheckpointNodeMixin, ABC):
                     output_data = (
                         output_data.to_dict(for_tracing=True) if hasattr(output_data, "to_dict") else output_data
                     )
-                callback.on_node_end(self.to_dict(**dict_kwargs), output_data, **kwargs)
+                callback.on_node_end(self._callback_dict(callback=callback, **dict_kwargs), output_data, **kwargs)
             except Exception as e:
                 logger.error(f"Error running callback {callback.__class__.__name__}: {e}")
 
@@ -2170,7 +2227,7 @@ class Node(BaseModel, Runnable, DryRunMixin, CheckpointNodeMixin, ABC):
                 dict_kwargs = {}
                 if isinstance(callback, TracingCallbackHandler):
                     dict_kwargs["for_tracing"] = True
-                callback.on_node_error(self.to_dict(**dict_kwargs), error, **kwargs)
+                callback.on_node_error(self._callback_dict(callback=callback, **dict_kwargs), error, **kwargs)
             except Exception as e:
                 logger.error(f"Error running callback {callback.__class__.__name__}: {e}")
 
@@ -2198,7 +2255,11 @@ class Node(BaseModel, Runnable, DryRunMixin, CheckpointNodeMixin, ABC):
                     dict_kwargs["for_tracing"] = True
                     input_data = input_data.to_dict(for_tracing=True) if hasattr(input_data, "to_dict") else input_data
                 callback.on_node_skip(
-                    self.to_dict(**dict_kwargs), skip_data, input_data, human_feedback=human_feedback, **kwargs
+                    self._callback_dict(callback=callback, **dict_kwargs),
+                    skip_data,
+                    input_data,
+                    human_feedback=human_feedback,
+                    **kwargs,
                 )
             except Exception as e:
                 logger.error(f"Error running callback {callback.__class__.__name__}: {e}")
@@ -2220,7 +2281,7 @@ class Node(BaseModel, Runnable, DryRunMixin, CheckpointNodeMixin, ABC):
                 dict_kwargs = {}
                 if isinstance(callback, TracingCallbackHandler):
                     dict_kwargs["for_tracing"] = True
-                callback.on_node_canceled(self.to_dict(**dict_kwargs), **kwargs)
+                callback.on_node_canceled(self._callback_dict(callback=callback, **dict_kwargs), **kwargs)
             except Exception as e:
                 logger.error(f"Error running callback {callback.__class__.__name__}: {e}")
 
@@ -2247,7 +2308,9 @@ class Node(BaseModel, Runnable, DryRunMixin, CheckpointNodeMixin, ABC):
                 if isinstance(callback, TracingCallbackHandler):
                     dict_kwargs["for_tracing"] = True
                     input_data = input_data.to_dict(for_tracing=True) if hasattr(input_data, "to_dict") else input_data
-                callback.on_node_execute_start(self.to_dict(**dict_kwargs), input_data, **kwargs)
+                callback.on_node_execute_start(
+                    self._callback_dict(callback=callback, **dict_kwargs), input_data, **kwargs
+                )
             except Exception as e:
                 logger.error(f"Error running callback {callback.__class__.__name__}: {e}")
 
@@ -2273,7 +2336,9 @@ class Node(BaseModel, Runnable, DryRunMixin, CheckpointNodeMixin, ABC):
                     output_data = (
                         output_data.to_dict(for_tracing=True) if hasattr(output_data, "to_dict") else output_data
                     )
-                callback.on_node_execute_end(self.to_dict(**dict_kwargs), output_data, **kwargs)
+                callback.on_node_execute_end(
+                    self._callback_dict(callback=callback, **dict_kwargs), output_data, **kwargs
+                )
             except Exception as e:
                 logger.error(f"Error running callback {callback.__class__.__name__}: {e}")
 
@@ -2296,7 +2361,7 @@ class Node(BaseModel, Runnable, DryRunMixin, CheckpointNodeMixin, ABC):
                 dict_kwargs = {}
                 if isinstance(callback, TracingCallbackHandler):
                     dict_kwargs["for_tracing"] = True
-                callback.on_node_execute_error(self.to_dict(**dict_kwargs), error, **kwargs)
+                callback.on_node_execute_error(self._callback_dict(callback=callback, **dict_kwargs), error, **kwargs)
             except Exception as e:
                 logger.error(f"Error running callback {callback.__class__.__name__}: {e}")
 
@@ -2317,7 +2382,7 @@ class Node(BaseModel, Runnable, DryRunMixin, CheckpointNodeMixin, ABC):
                 dict_kwargs = {}
                 if isinstance(callback, TracingCallbackHandler):
                     dict_kwargs["for_tracing"] = True
-                callback.on_node_execute_run(self.to_dict(**dict_kwargs), **kwargs)
+                callback.on_node_execute_run(self._callback_dict(callback=callback, **dict_kwargs), **kwargs)
             except Exception as e:
                 logger.error(f"Error running callback {callback.__class__.__name__}: {e}")
 
@@ -2359,11 +2424,11 @@ class Node(BaseModel, Runnable, DryRunMixin, CheckpointNodeMixin, ABC):
         """The node's `to_dict()` for a stream event, reused from `serializations` when a scope provides it."""
         dict_kwargs = {"for_tracing": True} if for_tracing else {}
         if serializations is None:
-            return self.to_dict(**dict_kwargs)
+            return self._callback_dict(**dict_kwargs)
         key = (id(self), for_tracing)
         if (entry := serializations.get(key)) is None:
             # The entry holds the node too, so its id cannot be reused by another node while the scope lives.
-            entry = serializations[key] = (self, self.to_dict(**dict_kwargs))
+            entry = serializations[key] = (self, self._callback_dict(**dict_kwargs))
         if read_only:
             return entry[1]
         # A copy per event, as fresh as a new `to_dict()`: a callback editing its dict at any depth cannot change what

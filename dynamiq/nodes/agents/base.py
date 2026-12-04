@@ -678,6 +678,10 @@ class Agent(AgentIterativeCheckpointMixin, Node):
             "system_prompt_manager": True,  # Runtime state container, not serializable
         }
 
+    @property
+    def to_dict_exclude_tracing_params(self) -> dict[str, bool]:
+        return super().to_dict_exclude_tracing_params | {"verbose": True}
+
     def to_dict(self, **kwargs) -> dict:
         """Converts the instance to a dictionary."""
         data = super().to_dict(**kwargs)
