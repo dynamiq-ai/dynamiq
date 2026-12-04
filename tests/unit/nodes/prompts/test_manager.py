@@ -1,25 +1,41 @@
+import json
+
 import pytest
 
 from dynamiq.connections import OpenAI as OpenAIConnection
 from dynamiq.nodes.agents import Agent
 from dynamiq.nodes.agents.orchestrators.graph_manager import GraphAgentManager
-from dynamiq.nodes.agents.prompts import get_prompt_constant
+from dynamiq.nodes.agents.prompts import get_registry, register_model_prompts
 from dynamiq.nodes.agents.prompts.manager import AgentPromptManager
 from dynamiq.nodes.agents.prompts.orchestrators.graph import (
     PROMPT_TEMPLATE_GRAPH_ASSIGN,
     PROMPT_TEMPLATE_GRAPH_HANDLE_INPUT,
     PROMPT_TEMPLATE_GRAPH_PLAN,
 )
-from dynamiq.nodes.agents.prompts.overrides.gpt import (
-    REACT_BLOCK_INSTRUCTIONS_SINGLE as GPT_REACT_BLOCK_INSTRUCTIONS_SINGLE,
-)
-from dynamiq.nodes.agents.prompts.overrides.gpt import (
-    REACT_BLOCK_XML_INSTRUCTIONS_SINGLE as GPT_REACT_BLOCK_XML_INSTRUCTIONS_SINGLE,
-)
+from dynamiq.nodes.agents.prompts.react import REACT_BLOCK_AUTONOMY
+from dynamiq.nodes.agents.prompts.react.instructions import HISTORY_SUMMARIZATION_PROMPT_REPLACE
 from dynamiq.nodes.agents.prompts.secondary_instructions import DELEGATION_INSTRUCTIONS, DELEGATION_INSTRUCTIONS_XML
+from dynamiq.nodes.agents.utils import SummarizationConfig
 from dynamiq.nodes.llms import OpenAI
+from dynamiq.nodes.tools.context_manager import MERGE_SUMMARIES_PROMPT
 from dynamiq.nodes.tools.python import Python
 from dynamiq.nodes.types import InferenceMode
+from dynamiq.runnables import RunnableStatus
+from tests.helpers.agent_hooks import SearchTool, build_agent, final_step, run_scripted, tool_step
+
+# Claude 5-family models refuse to reply (stop reason "refusal") to requests that ask for their reasoning, such as a
+# "reasoning" field or a scratchpad: see Anthropic's "Refusals and fallback" guide. Two earlier wordings of the
+# thought, "your first-person reasoning" and "a first-person note on what you are doing", each set it off.
+REASONING_CUES = (
+    "reasoning",
+    "thinking",
+    "chain of thought",
+    "step by step",
+    "scratchpad",
+    "first-person",
+    "first person",
+    '"the user..."',
+)
 
 
 @pytest.fixture
@@ -35,6 +51,11 @@ def test_llm():
     )
 
 
+@pytest.fixture
+def agent_tool(test_llm):
+    return Agent(name="Researcher", llm=test_llm, role="You research a topic and report what you find.", tools=[])
+
+
 def test_variables_refreshed_on_reset():
     """Test that prompt variables are refreshed on reset."""
     manager = AgentPromptManager()
@@ -46,54 +67,124 @@ def test_variables_refreshed_on_reset():
 
 
 @pytest.mark.parametrize(
-    "inference_mode,expected_delegation_text",
+    "inference_mode,delegation_text",
     [
-        (InferenceMode.DEFAULT, DELEGATION_INSTRUCTIONS),
-        (InferenceMode.XML, DELEGATION_INSTRUCTIONS_XML),
-        (InferenceMode.FUNCTION_CALLING, DELEGATION_INSTRUCTIONS),
-        (InferenceMode.STRUCTURED_OUTPUT, DELEGATION_INSTRUCTIONS),
+        pytest.param(InferenceMode.DEFAULT, DELEGATION_INSTRUCTIONS, id="DEFAULT"),
+        pytest.param(InferenceMode.XML, DELEGATION_INSTRUCTIONS_XML, id="XML"),
+        pytest.param(InferenceMode.FUNCTION_CALLING, DELEGATION_INSTRUCTIONS, id="FUNCTION_CALLING"),
+        pytest.param(InferenceMode.STRUCTURED_OUTPUT, DELEGATION_INSTRUCTIONS, id="STRUCTURED_OUTPUT"),
     ],
 )
-def test_agent_initialization_with_model_specific_prompts(test_llm, inference_mode, expected_delegation_text):
-    """Test that Agent properly initializes with GPT model-specific prompts for all inference modes."""
+def test_the_prompt_explains_delegate_final_only_when_an_agent_tool_can_take_it(
+    test_llm, agent_tool, inference_mode, delegation_text
+):
     python_tool = Python(code="def run(input_data): return input_data")
-    agent = Agent(
-        name="TestAgent",
-        id="test_agent",
-        llm=test_llm,
-        role="You are a helpful assistant with special capabilities.",
-        tools=[python_tool],
-        inference_mode=inference_mode,
-        verbose=False,
-        delegation_allowed=True,
+
+    def build(tools, delegation_allowed=True):
+        return Agent(
+            name="TestAgent",
+            llm=test_llm,
+            tools=tools,
+            inference_mode=inference_mode,
+            delegation_allowed=delegation_allowed,
+        )
+
+    assert delegation_text in build([python_tool, agent_tool]).system_prompt_manager.generate_prompt()
+    # Only an agent tool's input takes the field, so naming it otherwise asks for input the tool schemas reject.
+    assert "delegate_final" not in build([python_tool]).system_prompt_manager.generate_prompt()
+    prompt_without_delegation = build([python_tool, agent_tool], delegation_allowed=False)
+    assert "delegate_final" not in prompt_without_delegation.system_prompt_manager.generate_prompt()
+
+
+@pytest.mark.parametrize("inference_mode", list(InferenceMode))
+def test_the_prompt_asks_to_work_past_failed_tool_calls_only_when_the_agent_has_tools(test_llm, inference_mode):
+    def prompt(tools):
+        agent = Agent(name="TestAgent", llm=test_llm, tools=tools, inference_mode=inference_mode)
+        return agent.system_prompt_manager.generate_prompt()
+
+    assert REACT_BLOCK_AUTONOMY.strip() in prompt([Python(code="def run(input_data): return input_data")])
+    assert "Working Autonomously" not in prompt([])
+
+
+@pytest.mark.parametrize("setup", ["tools", "no-tools", "compaction", "parallel"])
+@pytest.mark.parametrize("inference_mode", list(InferenceMode))
+def test_nothing_sent_to_the_model_asks_for_its_reasoning(inference_mode, setup):
+    tools = [] if setup == "no-tools" else [SearchTool()]
+    steps = [final_step("done")] if setup == "no-tools" else [tool_step("search", query="q"), final_step("done")]
+    agent = build_agent(
+        tools=tools,
+        summarization_config=SummarizationConfig(enabled=setup == "compaction"),
+        parallel_tool_calls_enabled=setup == "parallel",
     )
 
-    assert agent.system_prompt_manager is not None
-    assert isinstance(agent.system_prompt_manager, AgentPromptManager)
+    result, recorder = run_scripted(agent, inference_mode, steps)
 
-    # gpt-5.1 from test_llm fixture
-    assert agent.system_prompt_manager.model_name == "openai/gpt-5.1"
+    assert result.status == RunnableStatus.SUCCESS
+    sent = f"{recorder.sent_text()} {json.dumps(recorder.schemas, default=str)}"
+    if setup == "compaction":
+        sent += f" {HISTORY_SUMMARIZATION_PROMPT_REPLACE} {MERGE_SUMMARIES_PROMPT}"
+    assert [cue for cue in REASONING_CUES if cue in sent.lower()] == []
 
-    assert "role" in agent.system_prompt_manager._prompt_blocks
-    assert "helpful assistant" in agent.system_prompt_manager._prompt_blocks["role"].lower()
 
-    prompt = agent.system_prompt_manager.generate_prompt()
-    assert prompt is not None
+def test_function_calls_carry_a_label_of_what_they_do_not_why_they_are_made():
+    """Fable 5.2 refused most follow-up requests of a tool loop with long tool results while each earlier call
+    explained why it was made; with labels of what each call does it answered them."""
+    agent = build_agent(tools=[SearchTool()])
 
-    if expected_delegation_text:
-        assert expected_delegation_text in prompt, (
-            f"Expected delegation instructions not found in {inference_mode} mode for GPT model. "
-            f"Looking for: {expected_delegation_text[:100]}..."
-        )
+    result, recorder = run_scripted(
+        agent, InferenceMode.FUNCTION_CALLING, [tool_step("search", query="q"), final_step("done")]
+    )
 
-    if inference_mode == InferenceMode.XML:
-        assert GPT_REACT_BLOCK_XML_INSTRUCTIONS_SINGLE == get_prompt_constant(
-            "gpt-5.1", "REACT_BLOCK_XML_INSTRUCTIONS_SINGLE", None
-        )
-    if inference_mode == InferenceMode.DEFAULT:
-        assert GPT_REACT_BLOCK_INSTRUCTIONS_SINGLE == get_prompt_constant(
-            "gpt-5.1", "REACT_BLOCK_INSTRUCTIONS_SINGLE", None
-        )
+    assert result.status == RunnableStatus.SUCCESS
+    thoughts = {
+        tool["function"]["parameters"]["properties"]["thought"]["description"]
+        for schemas in recorder.schemas
+        for tool in schemas["tools"]
+    }
+    assert len(thoughts) == 2  # one for tool calls, one for the final answer
+    assert [thought for thought in thoughts if "why" in thought.lower() or "explain" in thought.lower()] == []
+
+
+@pytest.mark.parametrize("inference_mode", list(InferenceMode))
+def test_the_prompt_refers_to_a_persona_only_when_the_agent_has_one(test_llm, inference_mode):
+    python_tool = Python(code="def run(input_data): return input_data")
+
+    def prompt(**kwargs):
+        agent = Agent(name="TestAgent", llm=test_llm, tools=[python_tool], inference_mode=inference_mode, **kwargs)
+        return agent.system_prompt_manager.generate_prompt()
+
+    assert "PERSONA" not in prompt()
+    assert "Answer in French." in prompt(role="Answer in French.").split("# AGENT PERSONA", 1)[1]
+
+
+@pytest.mark.parametrize("inference_mode", list(InferenceMode))
+def test_a_prompt_registered_for_a_model_replaces_the_default_for_that_model_only(
+    test_llm, monkeypatch, inference_mode
+):
+    monkeypatch.setattr(get_registry(), "_registry", {})
+    custom = "Custom instructions for {{ tools_name }}."
+    register_model_prompts(
+        model_name="gpt-5.1",
+        prompts={
+            "REACT_BLOCK_INSTRUCTIONS_SINGLE": custom,
+            "REACT_BLOCK_XML_INSTRUCTIONS_SINGLE": custom,
+            "REACT_BLOCK_INSTRUCTIONS_FUNCTION_CALLING": custom,
+            "REACT_BLOCK_INSTRUCTIONS_STRUCTURED_OUTPUT": custom,
+            # An empty block drops the section for this model.
+            "REACT_BLOCK_AUTONOMY": "",
+        },
+    )
+    python_tool = Python(code="def run(input_data): return input_data")
+    other_llm = OpenAI(connection=OpenAIConnection(api_key="api-key"), model="gpt-4.1", max_tokens=100)
+
+    def prompt(llm):
+        agent = Agent(name="TestAgent", llm=llm, tools=[python_tool], inference_mode=inference_mode)
+        return agent.system_prompt_manager.generate_prompt()
+
+    assert "Custom instructions for" in prompt(test_llm)
+    assert "Working Autonomously" not in prompt(test_llm)
+    assert "Custom instructions for" not in prompt(other_llm)
+    assert "Working Autonomously" in prompt(other_llm)
 
 
 def test_graph_manager_prompt_blocks_setup(test_llm):
@@ -210,14 +301,13 @@ def test_agent_serialization_excludes_system_prompt_manager(test_llm):
     assert "system_prompt_manager" in agent.to_dict_exclude_params
 
 
-def test_instructions_field(test_llm):
+def test_instructions_field(test_llm, agent_tool):
     """Test that instructions render in prompt, coexist with other operational instructions, and handle Jinja syntax."""
-    python_tool = Python(code="def run(input_data): return input_data")
     agent = Agent(
         name="TestAgent",
         llm=test_llm,
         instructions="Custom user instruction.",
-        tools=[python_tool],
+        tools=[agent_tool],
         delegation_allowed=True,
     )
 

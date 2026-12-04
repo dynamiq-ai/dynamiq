@@ -40,6 +40,25 @@ def test_an_action_whose_input_contains_answer_is_run_as_an_action():
 
 
 @pytest.mark.parametrize(
+    "action",
+    [
+        'Thought: I will look it up.<tool_call>Action: search</arg_value>Action Input: {"query": "refunds"}'
+        "</arg_value>}",
+        'Thought: I will look it up.\nAction: search<tool_call>Action Input: {"query": "refunds"}'
+        "</arg_value></tool_call>",
+        'Thought: I will look it up.\nAction: <search>\nAction Input: {"query": "refunds"}',
+    ],
+    ids=["arg_value_token", "tool_call_token", "name_in_angle_brackets"],
+)
+def test_a_chat_template_token_written_after_the_tool_name_does_not_hide_the_tool(action):
+    """GLM 5.4 writes tokens of its native tool-call format into DEFAULT-mode replies, right after the tool's name."""
+    result, _ = run_default([action, "Thought: Done.\nAnswer: Refunds take 30 days."])
+
+    assert result.status == RunnableStatus.SUCCESS
+    assert TOOL_CALLS == [("search", {"query": "refunds", "mode": "slow"})]
+
+
+@pytest.mark.parametrize(
     "reply",
     [
         "Thought: I know this.\nAction: None\nAnswer: 42",

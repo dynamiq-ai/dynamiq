@@ -142,7 +142,7 @@ class FunctionCall(BaseModel):
         except Exception:
             raise ActionParsingException(
                 "Your tool call is missing required fields. "
-                "Every tool call must include 'thought' (your reasoning) "
+                "Every tool call must include 'thought' (a few words on what the call does) "
                 "and the tool's parameters as top-level fields.",
                 recoverable=True,
             )
@@ -153,8 +153,8 @@ class FunctionCall(BaseModel):
         except Exception:
             raise ActionParsingException(
                 "Your final answer call is missing required fields. "
-                "The 'provide_final_answer' function must include 'thought' (your reasoning) "
-                "and 'answer' (your final response to the user).",
+                "The 'provide_final_answer' function must include 'thought' (a few words on what the answer "
+                "covers) and 'answer' (your final response to the user).",
                 recoverable=True,
             )
 
@@ -1415,12 +1415,7 @@ class Agent(HistoryManagerMixin, BaseAgent):
         tool = self.tool_by_names.get(self.sanitize_tool_name(action))
 
         if not tool:
-            error_message = (
-                f"Unknown tool: {action}. Use only available tools and provide only the tool's name in the "
-                "action field. Do not include any additional reasoning. "
-                "Please correct the action field or state that you cannot answer the question."
-            )
-            return error_message, [], False, False, None
+            return self._unknown_tool_message(action), [], False, False, None
 
         if isinstance(action_input, dict):
             action_input, stripped_fields = strip_inaccessible_fields(tool.resolved_input_schema, action_input)

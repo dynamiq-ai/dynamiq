@@ -9,6 +9,7 @@ from typing import Any
 from pydantic import BaseModel
 
 from dynamiq.nodes.agents.prompts.react import (
+    REACT_BLOCK_AUTONOMY,
     REACT_BLOCK_INSTRUCTIONS_FUNCTION_CALLING,
     REACT_BLOCK_INSTRUCTIONS_NO_TOOLS,
     REACT_BLOCK_INSTRUCTIONS_SINGLE,
@@ -340,11 +341,17 @@ class AgentPromptManager:
                 )
                 prompt_blocks["instructions"] = xml_no_tools if not config.has_tools else xml_with_tools
 
+        # Recovering from a failed tool call needs tools, so an agent without any gets no such rules.
+        autonomy = get_prompt_constant(model, "REACT_BLOCK_AUTONOMY", REACT_BLOCK_AUTONOMY)
+        if config.has_tools and autonomy:
+            prompt_blocks["instructions"] = f"{prompt_blocks['instructions'].rstrip()}\n\n{autonomy}"
+
         # Operational instructions from feature flags
         ops_parts: list[str] = []
         if config.parallel_tool_calls_enabled:
             ops_parts.append(REACT_BLOCK_MULTI_TOOL_PLANNING)
-        if config.delegation_allowed:
+        # Only an agent tool can return its answer as the final output, so without one the rules are noise.
+        if config.delegation_allowed and config.has_sub_agent_tools:
             if config.inference_mode == InferenceMode.XML:
                 ops_parts.append(DELEGATION_INSTRUCTIONS_XML)
             else:
