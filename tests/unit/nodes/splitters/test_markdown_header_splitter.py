@@ -72,6 +72,20 @@ def test_markdown_header_splitter_allows_up_to_three_spaces_before_a_header():
     assert chunks[0].content == "body"
 
 
+def test_markdown_header_splitter_drops_closing_hashes_from_header_text():
+    splitter = MarkdownHeaderSplitter()
+    splitter.init_components()
+    text = "# Guide #\nintro\n## Usage ##   \nRun it.\n### C# ###\nnotes\n#### Tips#\nmore"
+
+    chunks = splitter.execute(splitter.input_schema(documents=[Document(content=text)]))["documents"]
+
+    assert [chunk.content for chunk in chunks] == ["intro", "Run it.", "notes", "more"]
+    assert chunks[1].metadata["h2"] == "Usage"
+    assert chunks[2].metadata["h3"] == "C#"
+    assert chunks[3].metadata["h1"] == "Guide"
+    assert chunks[3].metadata["h4"] == "Tips#"
+
+
 def test_markdown_header_splitter_uses_component_default_headers():
     splitter = MarkdownHeaderSplitter()
 
