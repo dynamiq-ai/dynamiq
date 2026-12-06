@@ -171,7 +171,7 @@ def build_filters_for_repeated_operators(
                 )
             )
     if any(isinstance(i, list) for i in must_not_clauses):
-        for i in must_clauses:
+        for i in must_not_clauses:
             qdrant_filter.append(
                 models.Filter(
                     must=must_clauses or None,
