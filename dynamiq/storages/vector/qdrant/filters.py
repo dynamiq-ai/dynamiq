@@ -32,27 +32,15 @@ def convert_filters_to_qdrant(
     if not filter_term:
         return None
 
-    must_clauses: list[models.Filter] = []
-    should_clauses: list[models.Filter] = []
-    must_not_clauses: list[models.Filter] = []
-    # Indicates if there are multiple same LOGICAL OPERATORS on each level
-    # and prevents them from being combined
-    same_operator_flag = False
-    conditions, qdrant_filter, current_level_operators = (
-        [],
-        [],
-        [],
-    )
+    # Clause groups of each logical operator on this level, one group per occurrence of the operator
+    clause_groups: dict[str, list[list[models.Filter]]] = {"AND": [], "OR": [], "NOT": []}
+    conditions, qdrant_filter = [], []
 
     if isinstance(filter_term, dict):
         filter_term = [filter_term]
 
     for item in filter_term:
         operator = item.get("operator")
-
-        same_operator_flag = operator in current_level_operators and operator in LOGICAL_OPERATORS
-        if not same_operator_flag:
-            current_level_operators.append(operator)
 
         if operator is None:
             msg = "Operator not found in filters"
@@ -64,19 +52,7 @@ def convert_filters_to_qdrant(
 
         if operator in LOGICAL_OPERATORS:
             current_filter = convert_filters_to_qdrant(item.get("conditions", []), is_parent_call=False) or []
-
-            # When same_operator_flag is set to True,
-            # ensure each clause is appended as an independent list to avoid merging distinct clauses.
-            if operator == "AND":
-                must_clauses = [must_clauses, current_filter] if same_operator_flag else must_clauses + current_filter
-            elif operator == "OR":
-                should_clauses = (
-                    [should_clauses, current_filter] if same_operator_flag else should_clauses + current_filter
-                )
-            elif operator == "NOT":
-                must_not_clauses = (
-                    [must_not_clauses, current_filter] if same_operator_flag else must_not_clauses + current_filter
-                )
+            clause_groups[operator].append(current_filter)
 
         elif operator in COMPARISON_OPERATORS:
             field = item.get("field")
@@ -99,31 +75,25 @@ def convert_filters_to_qdrant(
             msg = f"Unknown operator {operator} used in filters"
             raise FilterError(msg)
 
-    # If same logical operators have separate clauses, create separate filters
-    if same_operator_flag:
+    # If a logical operator is repeated on this level, keep its clause groups in separate filters
+    if any(len(groups) > 1 for groups in clause_groups.values()):
         qdrant_filter = build_filters_for_repeated_operators(
-            must_clauses, should_clauses, must_not_clauses, qdrant_filter
+            clause_groups["AND"], clause_groups["OR"], clause_groups["NOT"], qdrant_filter
         )
 
-    elif must_clauses or should_clauses or must_not_clauses:
+    elif any(clause_groups.values()):
         qdrant_filter.append(
             models.Filter(
-                must=must_clauses or None,
-                should=should_clauses or None,
-                must_not=must_not_clauses or None,
+                must=sum(clause_groups["AND"], []) or None,
+                should=sum(clause_groups["OR"], []) or None,
+                must_not=sum(clause_groups["NOT"], []) or None,
             )
         )
 
     if is_parent_call:
-        if len(qdrant_filter) == 1 and isinstance(qdrant_filter[0], models.Filter):
+        if len(qdrant_filter) == 1 and not conditions:
             return qdrant_filter[0]
-        else:
-            must_clauses.extend(conditions)
-            return models.Filter(
-                must=must_clauses or None,
-                should=should_clauses or None,
-                must_not=must_not_clauses or None,
-            )
+        return models.Filter(must=qdrant_filter + conditions or None)
 
     elif conditions:
         qdrant_filter.extend(conditions)
@@ -132,53 +102,31 @@ def convert_filters_to_qdrant(
 
 
 def build_filters_for_repeated_operators(
-    must_clauses: list[models.Filter],
-    should_clauses: list[models.Filter],
-    must_not_clauses: list[models.Filter],
+    must_clauses: list[list[models.Filter]],
+    should_clauses: list[list[models.Filter]],
+    must_not_clauses: list[list[models.Filter]],
     qdrant_filter: list[models.Filter],
 ) -> list[models.Filter]:
     """
-    Flattens the nested lists of clauses by creating separate Filters for each clause of a logical
-    operator.
+    Creates a separate Filter for each clause group of a logical operator, so that the groups of a
+    repeated operator are not merged. The caller combines the Filters with AND.
 
     Args:
-        must_clauses: A nested list of must clauses or an empty list.
-        should_clauses: A nested list of should clauses or an empty list.
-        must_not_clauses: A nested list of must_not clauses or an empty list.
+        must_clauses: The must clause groups, one per AND operator.
+        should_clauses: The should clause groups, one per OR operator.
+        must_not_clauses: The must_not clause groups, one per NOT operator.
         qdrant_filter: A list where the generated Filter objects will be appended. This list will be
             modified in-place.
 
     Returns:
         The modified `qdrant_filter` list with appended generated Filter objects.
     """
-
-    if any(isinstance(i, list) for i in must_clauses):
-        for i in must_clauses:
-            qdrant_filter.append(
-                models.Filter(
-                    must=i or None,
-                    should=should_clauses or None,
-                    must_not=must_not_clauses or None,
-                )
-            )
-    if any(isinstance(i, list) for i in should_clauses):
-        for i in should_clauses:
-            qdrant_filter.append(
-                models.Filter(
-                    must=must_clauses or None,
-                    should=i or None,
-                    must_not=must_not_clauses or None,
-                )
-            )
-    if any(isinstance(i, list) for i in must_not_clauses):
-        for i in must_not_clauses:
-            qdrant_filter.append(
-                models.Filter(
-                    must=must_clauses or None,
-                    should=should_clauses or None,
-                    must_not=i or None,
-                )
-            )
+    for group in must_clauses:
+        qdrant_filter.append(models.Filter(must=group or None))
+    for group in should_clauses:
+        qdrant_filter.append(models.Filter(should=group or None))
+    for group in must_not_clauses:
+        qdrant_filter.append(models.Filter(must_not=group or None))
 
     return qdrant_filter
 
