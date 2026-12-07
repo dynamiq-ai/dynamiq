@@ -92,7 +92,7 @@ class MarkdownHeaderSplitterComponent(BaseModel):
             if not in_code_block and self._indent_width(line) < 4:
                 for prefix, key in self.headers_to_split_on:
                     if stripped.startswith(prefix) and (len(stripped) == len(prefix) or stripped[len(prefix)] in " \t"):
-                        header_match = (prefix, key, stripped[len(prefix) :].strip())
+                        header_match = (prefix, key, self._header_text(stripped[len(prefix) :]))
                         break
 
             if header_match is not None:
@@ -117,6 +117,11 @@ class MarkdownHeaderSplitterComponent(BaseModel):
         if current_lines:
             flush(active_headers)
         return chunks
+
+    @staticmethod
+    def _header_text(text: str) -> str:
+        # CommonMark: a closing run of "#" after a space or tab is not part of the header text.
+        return re.sub(r"(?:^|[ \t])#+$", "", text.strip()).strip()
 
     @staticmethod
     def _indent_width(line: str) -> int:
