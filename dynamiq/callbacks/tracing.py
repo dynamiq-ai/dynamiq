@@ -54,12 +54,18 @@ _NODE_REFERENCE_KEYS = ("id", "name", "type", "model")
 _UNKNOWN = object()
 
 
-def compact_node_for_tracing(serialized: dict[str, Any], defaults: dict[str, Any] | None = None) -> dict[str, Any]:
+def compact_node_for_tracing(
+    serialized: dict[str, Any],
+    defaults: dict[str, Any] | None = None,
+    data_keys: frozenset[str] = frozenset(),
+) -> dict[str, Any]:
     """Return the configuration a trace stores for a node.
 
     Args:
         serialized (dict[str, Any]): The node's ``to_dict(for_tracing=True)``.
         defaults (dict[str, Any] | None): The defaults of the node's fields, as ``to_dict`` would show them.
+        data_keys (frozenset[str]): Fields that hold data rather than settings, such as a request body or kwargs.
+            Their value is kept exactly as it is, since a False or an ``"enabled": False`` in it means something.
 
     Returns:
         dict[str, Any]: A new dict; ``serialized`` is not changed.
@@ -71,7 +77,7 @@ def compact_node_for_tracing(serialized: dict[str, Any], defaults: dict[str, Any
             compact[key] = value
             continue
         default = defaults.get(key, _UNKNOWN)
-        if key in TRACING_NODE_VERBATIM_KEYS:
+        if key in TRACING_NODE_VERBATIM_KEYS or key in data_keys:
             kept = _UNKNOWN if _is_unset_by_default(value, default) else value
         else:
             kept = _set_values(_with_node_references(value), default)

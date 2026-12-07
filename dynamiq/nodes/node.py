@@ -18,7 +18,7 @@ from datetime import datetime
 from functools import cached_property
 from queue import Empty
 from types import FunctionType, ModuleType
-from typing import TYPE_CHECKING, Any, Callable, ClassVar, Union
+from typing import TYPE_CHECKING, Any, Callable, ClassVar, Union, get_args, get_origin
 from uuid import uuid4
 
 from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, computed_field, create_model, model_validator
@@ -464,6 +464,33 @@ def _tracing_field_defaults(node_class: type["Node"]) -> dict[str, Any]:
                 continue
         defaults[name] = default.model_dump() if isinstance(default, BaseModel) else default
     return defaults
+
+
+def _annotation_has(annotation: Any, predicate: Callable[[Any], bool]) -> bool:
+    return predicate(annotation) or any(_annotation_has(arg, predicate) for arg in get_args(annotation))
+
+
+def _is_model(annotation: Any) -> bool:
+    return isinstance(annotation, type) and issubclass(annotation, BaseModel)
+
+
+def _is_free_form(annotation: Any) -> bool:
+    origin = get_origin(annotation)
+    return annotation is dict or origin is dict or (origin is list and Any in get_args(annotation))
+
+
+@functools.cache
+def _tracing_data_fields(node_class: type["Node"]) -> frozenset[str]:
+    """The fields of a node class that hold free-form data, typed as a dict or a list of anything with no pydantic
+    model in it: a request body, params, filters, kwargs. A trace keeps their values as they are, since a False or an
+    ``"enabled": False`` there is data, not a setting turned off.
+    """
+    return frozenset(
+        name
+        for name, field_info in node_class.model_fields.items()
+        if _annotation_has(field_info.annotation, _is_free_form)
+        and not _annotation_has(field_info.annotation, _is_model)
+    )
 
 
 class Node(BaseModel, Runnable, DryRunMixin, CheckpointNodeMixin, ABC):
@@ -1090,7 +1117,8 @@ class Node(BaseModel, Runnable, DryRunMixin, CheckpointNodeMixin, ABC):
         try:
             excluded = self.to_dict_exclude_tracing_params
             kept = {key: value for key, value in serialized.items() if key not in excluded}
-            return compact_node_for_tracing(kept, _tracing_field_defaults(type(self)))
+            node_class = type(self)
+            return compact_node_for_tracing(kept, _tracing_field_defaults(node_class), _tracing_data_fields(node_class))
         except Exception as e:
             logger.warning(self._node_run_log(f"traces its full configuration, compacting it failed: {e}"))
             return serialized
