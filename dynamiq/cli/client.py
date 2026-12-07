@@ -167,7 +167,7 @@ class ApiClient:
         files: dict[str, Any] | None = None,
         timeout: float = 30.0,
     ) -> Any:
-        url = urljoin(self._settings.api_host, path.lstrip("/"))
+        url = urljoin(self._settings.api_host.rstrip("/") + "/", path.lstrip("/"))
         if headers is None:
             headers = {}
         headers["Authorization"] = f"Bearer {self._settings.api_key}"
