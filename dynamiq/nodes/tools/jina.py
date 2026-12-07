@@ -481,6 +481,10 @@ class JinaSearchTool(ConnectionNode):
     cookies: str | None = Field(None, description="Custom cookie settings")
     proxy_url: str | None = Field(None, description="Proxy URL for requests")
 
+    @property
+    def to_dict_exclude_tracing_params(self) -> dict[str, bool]:
+        return super().to_dict_exclude_tracing_params | {"cookies": True, "proxy_url": True}
+
     model_config = ConfigDict(arbitrary_types_allowed=True)
 
     input_schema: ClassVar[type[JinaSearchInputSchema]] = JinaSearchInputSchema
