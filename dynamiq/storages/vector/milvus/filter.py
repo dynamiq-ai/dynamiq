@@ -10,7 +10,7 @@ FIELD_PATTERN = re.compile(r'(?:\$meta|[A-Za-z_][A-Za-z0-9_]*)(?:\[(?:\d+|"(?:[^
 
 
 class Filter:
-    LOGICAL_OPERATORS = {"AND": " and ", "OR": " or ", "NOT": "not "}
+    LOGICAL_OPERATORS = {"AND": " and ", "OR": " or ", "NOT": " and "}
     COMPARISON_OPERATORS = {
         "==": "==",
         "!=": "!=",
@@ -57,7 +57,9 @@ class Filter:
                 raise ValueError(f"Unsupported logical operator: {operator}")
 
             sub_expressions = [self._parse_filter(cond) for cond in filter_term["conditions"]]
-            return f"({self.LOGICAL_OPERATORS[operator].join(sub_expressions)})"
+            expression = f"({self.LOGICAL_OPERATORS[operator].join(sub_expressions)})"
+            # NOT negates the whole group: not (c1 and c2), consistent with the Weaviate and Turbopuffer filters.
+            return f"not {expression}" if operator == "NOT" else expression
 
         elif "field" in filter_term and "operator" in filter_term and "value" in filter_term:
             field = filter_term["field"]
