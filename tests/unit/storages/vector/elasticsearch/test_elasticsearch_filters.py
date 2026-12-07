@@ -52,3 +52,24 @@ def test_not_equal_inside_logical_condition():
             {"terms": {"year": [2020]}},
         ]
     }
+
+
+def test_and_of_logical_groups_keeps_every_group():
+    def group(operator, *colors):
+        return {"operator": operator, "conditions": [{"field": "color", "operator": "==", "value": c} for c in colors]}
+
+    def match(color):
+        return {"match": {"color": color}}
+
+    filters = {
+        "operator": "AND",
+        "conditions": [group("OR", "a", "b"), group("OR", "c", "d"), group("AND", "e"), group("NOT", "f")],
+    }
+    assert _normalize_filters(filters) == {
+        "must": [
+            {"bool": {"should": [match("a"), match("b")]}},
+            {"bool": {"should": [match("c"), match("d")]}},
+            {"bool": {"must": [match("e")]}},
+            {"bool": {"must_not": [match("f")]}},
+        ]
+    }
