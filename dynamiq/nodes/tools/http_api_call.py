@@ -198,6 +198,10 @@ class HttpApiCall(ConnectionNode):
     input_schema: ClassVar[type[HttpApiCallInputSchema]] = HttpApiCallInputSchema
 
     @property
+    def to_dict_exclude_tracing_params(self) -> dict[str, bool]:
+        return super().to_dict_exclude_tracing_params | {"headers": True}
+
+    @property
     def to_dict_exclude_params(self):
         """Leave out a ``response_type`` of None, with which dynamiq 0.73.0 and earlier fail every request.
 

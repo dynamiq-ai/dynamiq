@@ -166,7 +166,13 @@ def test_workflow_with_depend_nodes_with_tracing(
 
     tags = ["test1", "test2"]
     metadata = {"app_id": "0.0.1", "runtime_id": "0.0.1"}
-    tracing = TracingCallbackHandler(client=mock_tracing_client_with_flush, tags=tags, metadata=metadata)
+    tracing = TracingCallbackHandler(
+        client=mock_tracing_client_with_flush,
+        compact_llm_prompts_enabled=False,
+        compact_run_data_enabled=False,
+        tags=tags,
+        metadata=metadata,
+    )
 
     response = wf.run(
         input_data=input_data,
@@ -329,7 +335,13 @@ async def test_workflow_with_depend_nodes_with_tracing_async(
 
     tags = ["test1", "test2"]
     metadata = {"app_id": "0.0.1", "runtime_id": "0.0.1"}
-    tracing = TracingCallbackHandler(client=mock_tracing_client_with_flush, tags=tags, metadata=metadata)
+    tracing = TracingCallbackHandler(
+        client=mock_tracing_client_with_flush,
+        compact_llm_prompts_enabled=False,
+        compact_run_data_enabled=False,
+        tags=tags,
+        metadata=metadata,
+    )
 
     response = await wf.run(
         input_data=input_data,
@@ -483,7 +495,11 @@ def test_workflow_with_depend_nodes_and_depend_fail(
 ):
     input_data = {"a": 1}
 
-    tracing = TracingCallbackHandler(client=mock_tracing_client_with_flush)
+    tracing = TracingCallbackHandler(
+        client=mock_tracing_client_with_flush,
+        compact_llm_prompts_enabled=False,
+        compact_run_data_enabled=False,
+    )
 
     error = ValueError("Error")
     mock_llm_executor.side_effect = error
@@ -639,7 +655,11 @@ async def test_workflow_with_depend_nodes_and_depend_fail_async(
 ):
     input_data = {"a": 1}
 
-    tracing = TracingCallbackHandler(client=mock_tracing_client_with_flush)
+    tracing = TracingCallbackHandler(
+        client=mock_tracing_client_with_flush,
+        compact_llm_prompts_enabled=False,
+        compact_run_data_enabled=False,
+    )
 
     error = ValueError("Error")
     mock_llm_executor.side_effect = error
@@ -793,7 +813,11 @@ def test_workflow_with_failed_flow(
     wf = Workflow(flow=flows.Flow(nodes=[openai_node]))
     input_data = {"a": 1, "b": 2}
 
-    tracing = TracingCallbackHandler(client=mock_tracing_client_with_flush)
+    tracing = TracingCallbackHandler(
+        client=mock_tracing_client_with_flush,
+        compact_llm_prompts_enabled=False,
+        compact_run_data_enabled=False,
+    )
 
     error = ValueError("Error")
     mocker.patch("dynamiq.flows.flow.Flow._get_nodes_ready_to_run", side_effect=error)
@@ -849,7 +873,11 @@ def test_workflow_with_input_mappings(
     )
     wf = Workflow(flow=flows.Flow(nodes=[openai_node, output_node]))
     input_data = {"a": 1, "b": 2}
-    tracing = TracingCallbackHandler(client=mock_tracing_client_with_flush)
+    tracing = TracingCallbackHandler(
+        client=mock_tracing_client_with_flush,
+        compact_llm_prompts_enabled=False,
+        compact_run_data_enabled=False,
+    )
 
     response = wf.run(
         input_data=input_data,
@@ -910,7 +938,13 @@ async def test_workflow_with_conditional_depend_nodes_with_tracing_async(
 
     tags = ["test1", "test2"]
     metadata = {"app_id": "0.0.1", "runtime_id": "0.0.1"}
-    tracing = TracingCallbackHandler(client=mock_tracing_client_with_flush, tags=tags, metadata=metadata)
+    tracing = TracingCallbackHandler(
+        client=mock_tracing_client_with_flush,
+        compact_llm_prompts_enabled=False,
+        compact_run_data_enabled=False,
+        tags=tags,
+        metadata=metadata,
+    )
 
     response = await wf_with_conditional_depend.run(
         input_data=input_data,
@@ -1217,7 +1251,11 @@ def test_workflow_with_llm_fallback_tracing(
     )
 
     input_data = {"a": 1}
-    tracing = TracingCallbackHandler(client=mock_tracing_client_with_flush)
+    tracing = TracingCallbackHandler(
+        client=mock_tracing_client_with_flush,
+        compact_llm_prompts_enabled=False,
+        compact_run_data_enabled=False,
+    )
     call_count = 0
 
     def mock_completion(*args, **kwargs):
