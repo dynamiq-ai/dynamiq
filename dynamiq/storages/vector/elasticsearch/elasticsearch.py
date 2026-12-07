@@ -483,7 +483,7 @@ class ElasticsearchVectorStore(BaseVectorStore, DryRunMixin):
         """Delete documents whose metadata holds one of the file IDs.
 
         File IDs are matched exactly on ``metadata.file_id``. The shared file ID filter cannot be used: it names a
-        top-level ``file_id`` field and uses the "in" operator, which these filters do not support.
+        top-level ``file_id`` field, not ``metadata.file_id``.
 
         Args:
             file_ids (list[str]): The file IDs to filter by.
