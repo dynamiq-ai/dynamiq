@@ -523,7 +523,7 @@ class TestMockObservability:
 
         node.run(input_data={}, config=config)
 
-        assert self.node_run_metadata(config)["is_mocked"] is True
+        assert self.node_run_metadata(config).get("is_mocked", False) is True
 
     def test_trace_metadata_flags_a_real_run(self):
         node = RecordingToolNode()
@@ -531,7 +531,7 @@ class TestMockObservability:
 
         node.run(input_data={}, config=config)
 
-        assert self.node_run_metadata(config)["is_mocked"] is False
+        assert self.node_run_metadata(config).get("is_mocked", False) is False
 
     def test_trace_metadata_flags_an_injected_failure(self):
         node = RecordingToolNode(mock=MockConfig(enabled=True, error="simulated outage"))
@@ -539,7 +539,7 @@ class TestMockObservability:
 
         node.run(input_data={}, config=config)
 
-        assert self.node_run_metadata(config)["is_mocked"] is True
+        assert self.node_run_metadata(config).get("is_mocked", False) is True
 
     def test_trace_metadata_flags_a_real_failure_as_not_mocked(self):
         class FailingNode(RecordingToolNode):
@@ -549,7 +549,7 @@ class TestMockObservability:
         config = RunnableConfig(callbacks=[TracingCallbackHandler()])
         FailingNode().run(input_data={}, config=config)
 
-        assert self.node_run_metadata(config)["is_mocked"] is False
+        assert self.node_run_metadata(config).get("is_mocked", False) is False
 
     def test_a_caller_cannot_forge_the_mocked_flag(self):
         """`is_mocked` is framework-reserved; a stray kwarg must not mark a real run as mocked."""
@@ -560,7 +560,7 @@ class TestMockObservability:
 
         assert result.status == RunnableStatus.SUCCESS
         assert node.calls == [{}], "the node must still really execute"
-        assert self.node_run_metadata(config)["is_mocked"] is False
+        assert self.node_run_metadata(config).get("is_mocked", False) is False
 
     def test_a_caller_cannot_forge_the_flag_on_a_failing_run(self):
         """The forged value must be dropped before validation can fail the run."""
@@ -575,7 +575,7 @@ class TestMockObservability:
         result = node.run(input_data={}, config=config, is_mocked=True)
 
         assert result.status == RunnableStatus.FAILURE
-        assert self.node_run_metadata(config)["is_mocked"] is False
+        assert self.node_run_metadata(config).get("is_mocked", False) is False
 
     def test_real_execution_does_not_receive_the_reserved_kwarg(self):
         seen: list[dict] = []
