@@ -230,7 +230,7 @@ class Run:
     error: Any = None
     executions: list[ExecutionRun] = field(default_factory=list)
     tags: list[str] = field(default_factory=list)
-    compact_run_data_enabled: bool = field(default=False, repr=False)
+    compact_run_data_enabled: bool = field(default=False)
 
     def to_dict(self) -> dict:
         """Convert Run to dictionary.
