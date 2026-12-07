@@ -77,6 +77,10 @@ class Pipedream(ConnectionNode):
         self.description = self._generate_description()
 
     @property
+    def to_dict_exclude_tracing_params(self) -> dict[str, bool]:
+        return super().to_dict_exclude_tracing_params | {"configurable_props": True}
+
+    @property
     def to_dict_exclude_params(self):
         parent_dict = super().to_dict_exclude_params.copy()
         parent_dict.update(
