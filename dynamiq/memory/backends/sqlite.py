@@ -232,9 +232,16 @@ class SQLite(MemoryBackend):
             if filters:
                 for key, value in filters.items():
                     if isinstance(value, list):
-                        placeholders = ",".join("?" for _ in value)
-                        where_clauses.append(f"json_extract(metadata, '$.{key}') IN ({placeholders})")
-                        params.extend(value)
+                        # json_extract is NULL for a JSON null or a missing key, which IN never matches.
+                        values = [item for item in value if item is not None]
+                        placeholders = ",".join("?" for _ in values)
+                        condition = f"json_extract(metadata, '$.{key}') IN ({placeholders})"
+                        if len(values) < len(value):
+                            condition = f"({condition} OR json_extract(metadata, '$.{key}') IS NULL)"
+                        where_clauses.append(condition)
+                        params.extend(values)
+                    elif value is None:
+                        where_clauses.append(f"json_extract(metadata, '$.{key}') IS NULL")
                     else:
                         if isinstance(value, str) and "%" in value:
                             where_clauses.append(f"json_extract(metadata, '$.{key}') LIKE ?")

@@ -86,6 +86,18 @@ def test_markdown_header_splitter_drops_closing_hashes_from_header_text():
     assert chunks[3].metadata["h4"] == "Tips#"
 
 
+def test_markdown_header_splitter_accepts_tab_after_header_marker():
+    splitter = MarkdownHeaderSplitter()
+    splitter.init_components()
+    text = "# Guide\nintro\n##\tUsage\nRun it."
+
+    chunks = splitter.execute(splitter.input_schema(documents=[Document(content=text)]))["documents"]
+
+    assert [chunk.content for chunk in chunks] == ["intro", "Run it."]
+    assert chunks[1].metadata["h1"] == "Guide"
+    assert chunks[1].metadata["h2"] == "Usage"
+
+
 def test_markdown_header_splitter_uses_component_default_headers():
     splitter = MarkdownHeaderSplitter()
 

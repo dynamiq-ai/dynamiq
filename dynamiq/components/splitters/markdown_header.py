@@ -91,7 +91,7 @@ class MarkdownHeaderSplitterComponent(BaseModel):
             header_match = None
             if not in_code_block and self._indent_width(line) < 4:
                 for prefix, key in self.headers_to_split_on:
-                    if stripped.startswith(prefix) and (len(stripped) == len(prefix) or stripped[len(prefix)] == " "):
+                    if stripped.startswith(prefix) and (len(stripped) == len(prefix) or stripped[len(prefix)] in " \t"):
                         header_match = (prefix, key, self._header_text(stripped[len(prefix) :]))
                         break
 

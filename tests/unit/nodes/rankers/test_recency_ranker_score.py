@@ -80,3 +80,14 @@ def test_unscored_dated_documents_rank_after_scored_ones_by_recency():
     assert [doc.id for doc in ranked] == ["scored", "unscored-recent", "unscored-old"]
     assert ranked[1].score is None
     assert ranked[2].score is None
+
+
+def test_documents_with_timezone_offsets_are_ranked_by_recency():
+    documents = [
+        Document(id="old", content="Old", metadata={"date": "2000-01-01T00:00:00+02:00"}),
+        Document(id="recent", content="Recent", metadata={"date": "2999-01-01T00:00:00-05:00"}),
+    ]
+
+    ranked = _rank(documents, date_format="%Y-%m-%dT%H:%M:%S%z", max_days=1)
+
+    assert [doc.id for doc in ranked] == ["recent", "old"]
