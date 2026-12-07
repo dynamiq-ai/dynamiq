@@ -90,13 +90,13 @@ class DynamoDB(MemoryBackend):
             "Deprecated and ignored: the scan always reads the whole table, because a Scan has no ordering "
             "and stopping early would not return the most recent messages."
         ),
+        deprecated="Ignored: the scan always reads the whole table.",
     )
     default_scan_fetch_target: int = Field(
         default=_DEFAULT_SCAN_SIZE,
         gt=0,
-        description=(
-            "Deprecated and ignored: the scan always reads the whole table."
-        ),
+        description="Deprecated and ignored: the scan always reads the whole table.",
+        deprecated="Ignored: the scan always reads the whole table.",
     )
 
     _dynamodb_resource: Any = PrivateAttr(default=None)

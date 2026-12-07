@@ -44,3 +44,5 @@ def test_get_all_with_limit_returns_newest_across_all_pages():
 
     assert [m.content for m in result] == ["msg 7", "msg 8"]
     assert table.scan.call_count == 3
+    start_keys = [call.kwargs.get("ExclusiveStartKey") for call in table.scan.call_args_list]
+    assert start_keys == [None, {"message_id": "page0"}, {"message_id": "page1"}]
