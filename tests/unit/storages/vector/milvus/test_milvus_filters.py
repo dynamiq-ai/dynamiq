@@ -49,6 +49,19 @@ def test_build_filter_expression_with_logical_operator():
     assert expression == "(age > 20 and age < 30)"
 
 
+def test_build_filter_expression_with_not_operator():
+    condition = {"field": "a", "operator": "==", "value": 1}
+    assert Filter({"operator": "NOT", "conditions": [condition]}).build_filter_expression() == "not (a == 1)"
+
+
+def test_build_filter_expression_with_not_operator_multiple_conditions():
+    filter_term = {
+        "operator": "NOT",
+        "conditions": [{"field": "a", "operator": "==", "value": 1}, {"field": "b", "operator": "==", "value": 2}],
+    }
+    assert Filter(filter_term).build_filter_expression() == "not (a == 1 and b == 2)"
+
+
 def test_build_filter_expression_with_nested_logical_operators():
     filter_term = {
         "operator": "OR",

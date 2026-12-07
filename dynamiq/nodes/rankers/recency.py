@@ -145,7 +145,7 @@ class TimeWeightedDocumentRanker(Node):
             # days will be the number of days since 01 January, 2022
         """
         date_object = datetime.strptime(date_string, date_format)
-        current_date = datetime.now()
+        current_date = datetime.now(date_object.tzinfo)
         return (current_date - date_object).days
 
     @staticmethod
