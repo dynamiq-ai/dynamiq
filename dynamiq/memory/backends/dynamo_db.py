@@ -87,19 +87,16 @@ class DynamoDB(MemoryBackend):
         default=10,
         gt=0,
         description=(
-            "When a limit is provided, multiply the limit by this factor "
-            "to determine the initial target number of items to fetch via scan, "
-            "before client-side filtering/sorting/limiting."
+            "Deprecated and ignored: the scan always reads the whole table, because a Scan has no ordering "
+            "and stopping early would not return the most recent messages."
         ),
+        deprecated="Ignored: the scan always reads the whole table.",
     )
     default_scan_fetch_target: int = Field(
         default=_DEFAULT_SCAN_SIZE,
         gt=0,
-        description=(
-            "Default target number of items to fetch during a scan operation "
-            "when no specific limit is provided but client-side filtering might occur. "
-            "Helps balance fetching enough data vs. excessive scanning."
-        ),
+        description="Deprecated and ignored: the scan always reads the whole table.",
+        deprecated="Ignored: the scan always reads the whole table.",
     )
 
     _dynamodb_resource: Any = PrivateAttr(default=None)
@@ -277,32 +274,22 @@ class DynamoDB(MemoryBackend):
 
         all_items = []
         last_evaluated_key = None
-        items_processed = 0
-        scan_fetch_target = (limit * self.scan_fetch_target_multiplier) if limit else self.default_scan_fetch_target
+        # A Scan has no ordering, so every page is read: stopping early would sort and trim an arbitrary subset
+        # instead of returning the most recent messages.
         try:
             while True:
                 if last_evaluated_key:
                     scan_params["ExclusiveStartKey"] = last_evaluated_key
-
-                scan_params["Limit"] = (
-                    min(self._MAX_SCAN_PAGE_LIMIT, scan_fetch_target - items_processed)
-                    if limit
-                    else self._MAX_SCAN_PAGE_LIMIT
-                )
-                if scan_params["Limit"] <= 0 and limit:
-                    break
+                scan_params["Limit"] = self._MAX_SCAN_PAGE_LIMIT
 
                 logger.debug(f"Scanning page with params: {scan_params}")
                 response = self._dynamodb_table.scan(**scan_params)
                 page_items = response.get("Items", [])
                 all_items.extend(page_items)
-                items_processed += len(page_items)
-                logger.debug(f"Scan page returned {len(page_items)} items. Total fetched: {items_processed}.")
+                logger.debug(f"Scan page returned {len(page_items)} items. Total fetched: {len(all_items)}.")
 
                 last_evaluated_key = response.get("LastEvaluatedKey")
-                if not last_evaluated_key or (limit and items_processed >= scan_fetch_target):
-                    if limit and items_processed >= scan_fetch_target:
-                        logger.debug(f"Reached scan fetch target ({scan_fetch_target}), stopping pagination.")
+                if not last_evaluated_key:
                     break
 
             logger.info(f"Scan completed. Fetched {len(all_items)} total items.")

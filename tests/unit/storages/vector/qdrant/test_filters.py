@@ -180,3 +180,72 @@ def test_is_datetime_string_with_valid_datetime():
 
 def test_is_datetime_string_with_invalid_datetime():
     assert not is_iso_datetime_string("invalid-datetime")
+
+
+def test_convert_filters_to_qdrant_with_two_not_clauses_at_one_level():
+    filters = {
+        "operator": "AND",
+        "conditions": [
+            {"operator": "NOT", "conditions": [{"field": "a", "operator": "==", "value": 1}]},
+            {"operator": "NOT", "conditions": [{"field": "b", "operator": "==", "value": 2}]},
+        ],
+    }
+    result = convert_filters_to_qdrant(filters)
+
+    assert isinstance(result, models.Filter)
+    excluded = sorted(key for f in result.must for cond in f.must_not for key in [cond.key])
+    assert excluded == ["metadata.a", "metadata.b"]
+
+
+def test_build_filters_for_repeated_not_operators():
+    cond_a = models.FieldCondition(key="metadata.a", match=models.MatchValue(value=1))
+    cond_b = models.FieldCondition(key="metadata.b", match=models.MatchValue(value=2))
+
+    result = build_filters_for_repeated_operators([], [], [[cond_a], [cond_b]], [])
+
+    assert [f.must_not for f in result] == [[cond_a], [cond_b]]
+
+
+def _not(field):
+    return {"operator": "NOT", "conditions": [{"field": field, "operator": "==", "value": 1}]}
+
+
+def _cond(field):
+    return models.FieldCondition(key=f"metadata.{field}", match=models.MatchValue(value=1))
+
+
+def test_convert_filters_to_qdrant_with_three_not_clauses_at_one_level():
+    result = convert_filters_to_qdrant({"operator": "AND", "conditions": [_not("a"), _not("b"), _not("c")]})
+
+    assert result == models.Filter(
+        must=[
+            models.Filter(must_not=[_cond("a")]),
+            models.Filter(must_not=[_cond("b")]),
+            models.Filter(must_not=[_cond("c")]),
+        ]
+    )
+
+
+def test_convert_filters_to_qdrant_with_repeated_not_and_comparison():
+    filters = {"operator": "AND", "conditions": [_not("a"), _not("b"), {"field": "x", "operator": "==", "value": 1}]}
+
+    result = convert_filters_to_qdrant(filters)
+
+    assert result == models.Filter(
+        must=[models.Filter(must_not=[_cond("a")]), models.Filter(must_not=[_cond("b")]), _cond("x")]
+    )
+
+
+def test_convert_filters_to_qdrant_with_repeated_not_at_top_level():
+    result = convert_filters_to_qdrant([_not("a"), _not("b")])
+
+    assert result == models.Filter(must=[models.Filter(must_not=[_cond("a")]), models.Filter(must_not=[_cond("b")])])
+
+
+def test_convert_filters_to_qdrant_keeps_every_top_level_comparison():
+    filters = [{"field": "a", "operator": "!=", "value": 1}, {"field": "b", "operator": "==", "value": 1}]
+
+    result = convert_filters_to_qdrant(filters)
+
+    assert result.must[1] == _cond("b")
+    assert result.must[0].must_not[0].key == "metadata.a"

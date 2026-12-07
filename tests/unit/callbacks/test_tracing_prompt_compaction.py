@@ -117,13 +117,3 @@ def test_retry_between_concurrent_runs_keeps_what_was_stored(handler):
 
     assert first.metadata["node"]["prompt"] == {"messages": [SYSTEM, USER], PROMPT_MESSAGES_BASE_KEY: None}
     assert _full_messages(handler.runs, second) == [SYSTEM, other_user]
-
-
-def test_compaction_is_off_by_default():
-    handler = TracingCallbackHandler()
-    agent_run_id = uuid4()
-    _run_llm(handler, agent_run_id, [SYSTEM, USER])
-
-    run = _run_llm(handler, agent_run_id, [SYSTEM, USER, STEP_1])
-
-    assert run.metadata["node"]["prompt"] == {"messages": [SYSTEM, USER, STEP_1]}

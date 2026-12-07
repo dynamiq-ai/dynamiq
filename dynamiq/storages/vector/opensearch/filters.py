@@ -314,8 +314,72 @@ def _contains_any(field: str, value: Any) -> dict[str, Any]:
     return {"terms": {field: value}}
 
 
+def _not_equal(field: str, value: Any) -> dict[str, Any]:
+    """
+    Creates a not-equal comparison filter (the negation of ``_equal``).
+
+    Args:
+        field (str): The field to compare.
+        value (Any): The value to compare against.
+
+    Returns:
+        dict[str, Any]: A ``bool``/``must_not`` filter wrapping the equality match.
+
+    Raises:
+        VectorStoreFilterException: If the value type is not supported.
+    """
+    return {"bool": {"must_not": [_equal(field, value)]}}
+
+
+def _in(field: str, value: Any) -> dict[str, Any]:
+    """
+    Creates an 'in' comparison filter using OpenSearch's ``terms`` query.
+
+    When all values are strings the ``.keyword`` sub-field is used for exact matching,
+    mirroring ``_equal``.
+
+    Args:
+        field (str): The field to compare.
+        value (Any): The list of values to compare against.
+
+    Returns:
+        dict[str, Any]: An 'in' comparison filter.
+
+    Raises:
+        VectorStoreFilterException: If the value is not a list.
+    """
+    if not isinstance(value, list):
+        msg = f"{field}'s value must be a list when using 'in' or 'not in' comparators in OpenSearch"
+        raise VectorStoreFilterException(msg)
+
+    if value and all(isinstance(v, str) for v in value):
+        field = f"{field}.keyword"
+
+    return {"terms": {field: value}}
+
+
+def _not_in(field: str, value: Any) -> dict[str, Any]:
+    """
+    Creates a 'not in' comparison filter (the negation of ``_in``).
+
+    Args:
+        field (str): The field to compare.
+        value (Any): The list of values to compare against.
+
+    Returns:
+        dict[str, Any]: A ``bool``/``must_not`` filter wrapping the ``terms`` query.
+
+    Raises:
+        VectorStoreFilterException: If the value is not a list.
+    """
+    return {"bool": {"must_not": [_in(field, value)]}}
+
+
 COMPARISON_OPERATORS = {
     "==": _equal,
+    "!=": _not_equal,
+    "in": _in,
+    "not in": _not_in,
     ">": _greater_than,
     ">=": _greater_than_equal,
     "<": _less_than,
