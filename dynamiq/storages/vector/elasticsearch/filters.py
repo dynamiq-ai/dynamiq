@@ -293,8 +293,76 @@ def _contains_any(field: str, value: Any) -> dict[str, Any]:
     return {"terms": {field: value}}
 
 
+def _not_equal(field: str, value: Any) -> dict[str, Any]:
+    """
+    Creates a not-equal comparison filter.
+
+    String values are compared exactly on the ``.keyword`` sub-field (like ``in`` / ``not in``), so ``!= 'red'``
+    does not also exclude analyzed matches such as 'dark red' or 'Red'. Other types negate the ``_equal`` match.
+
+    Args:
+        field (str): The field to compare.
+        value (Any): The value to compare against.
+
+    Returns:
+        dict[str, Any]: A ``bool``/``must_not`` filter wrapping the equality match.
+
+    Raises:
+        VectorStoreFilterException: If the value type is not supported.
+    """
+    clause = _equal(field, value)
+    if isinstance(value, str):
+        clause = {"term": {f"{field}.keyword": value}}
+    return {"bool": {"must_not": [clause]}}
+
+
+def _in(field: str, value: Any) -> dict[str, Any]:
+    """
+    Creates an 'in' comparison filter using Elasticsearch's ``terms`` query.
+
+    Args:
+        field (str): The field to compare.
+        value (Any): The list of values to compare against.
+
+    Returns:
+        dict[str, Any]: An 'in' comparison filter.
+
+    Raises:
+        VectorStoreFilterException: If the value is not a list.
+    """
+    if not isinstance(value, list):
+        msg = f"{field}'s value must be a list when using 'in' or 'not in' comparators in Elasticsearch"
+        raise VectorStoreFilterException(msg)
+
+    # Same exact-match handling of string values as `_contains_any`.
+    if value and all(isinstance(v, str) for v in value):
+        field = f"{field}.keyword"
+
+    return {"terms": {field: value}}
+
+
+def _not_in(field: str, value: Any) -> dict[str, Any]:
+    """
+    Creates a 'not in' comparison filter (the negation of ``_in``).
+
+    Args:
+        field (str): The field to compare.
+        value (Any): The list of values to compare against.
+
+    Returns:
+        dict[str, Any]: A ``bool``/``must_not`` filter wrapping the ``terms`` query.
+
+    Raises:
+        VectorStoreFilterException: If the value is not a list.
+    """
+    return {"bool": {"must_not": [_in(field, value)]}}
+
+
 COMPARISON_OPERATORS = {
     "==": _equal,
+    "!=": _not_equal,
+    "in": _in,
+    "not in": _not_in,
     ">": _greater_than,
     ">=": _greater_than_equal,
     "<": _less_than,
