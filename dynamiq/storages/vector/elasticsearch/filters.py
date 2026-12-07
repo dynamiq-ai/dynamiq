@@ -295,10 +295,9 @@ def _contains_any(field: str, value: Any) -> dict[str, Any]:
 
 def _not_equal(field: str, value: Any) -> dict[str, Any]:
     """
-    Creates a not-equal comparison filter.
+    Creates a not-equal comparison filter (the negation of ``_equal``).
 
-    String values are compared exactly on the ``.keyword`` sub-field (like ``in`` / ``not in``), so ``!= 'red'``
-    does not also exclude analyzed matches such as 'dark red' or 'Red'. Other types negate the ``_equal`` match.
+    ``!=`` matches exactly the documents that ``==`` does not, so no document matches both.
 
     Args:
         field (str): The field to compare.
@@ -310,10 +309,7 @@ def _not_equal(field: str, value: Any) -> dict[str, Any]:
     Raises:
         VectorStoreFilterException: If the value type is not supported.
     """
-    clause = _equal(field, value)
-    if isinstance(value, str):
-        clause = {"term": {f"{field}.keyword": value}}
-    return {"bool": {"must_not": [clause]}}
+    return {"bool": {"must_not": [_equal(field, value)]}}
 
 
 def _in(field: str, value: Any) -> dict[str, Any]:

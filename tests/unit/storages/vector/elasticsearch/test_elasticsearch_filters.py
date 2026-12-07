@@ -4,9 +4,10 @@ from dynamiq.storages.vector.elasticsearch.filters import _normalize_filters
 from dynamiq.storages.vector.exceptions import VectorStoreFilterException
 
 
-def test_not_equal_string_uses_must_not():
-    filters = {"field": "color", "operator": "!=", "value": "red"}
-    assert _normalize_filters(filters) == {"must": [{"bool": {"must_not": [{"term": {"color.keyword": "red"}}]}}]}
+def test_not_equal_string_negates_equal():
+    equal = _normalize_filters({"field": "color", "operator": "==", "value": "red"})
+    not_equal = _normalize_filters({"field": "color", "operator": "!=", "value": "red"})
+    assert not_equal == {"must": [{"bool": {"must_not": equal["must"]}}]}
 
 
 def test_not_equal_number():
@@ -47,7 +48,7 @@ def test_not_equal_inside_logical_condition():
     }
     assert _normalize_filters(filters) == {
         "must": [
-            {"bool": {"must_not": [{"term": {"color.keyword": "red"}}]}},
+            {"bool": {"must_not": [{"match": {"color": "red"}}]}},
             {"terms": {"year": [2020]}},
         ]
     }
