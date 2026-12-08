@@ -12,6 +12,7 @@ from dynamiq.connections.connections import HttpApiKey as HttpApiKeyConnection
 from dynamiq.connections.connections import HTTPMethod
 from dynamiq.connections.connections import Milvus as MilvusConnection
 from dynamiq.connections.connections import MilvusDeploymentType
+from dynamiq.connections.connections import Ollama as OllamaConnection
 from dynamiq.connections.connections import OpenAI as OpenAIConnection
 from dynamiq.connections.connections import Qdrant as QdrantConnection
 from dynamiq.connections.connections import _shared_ssl_context
@@ -340,3 +341,60 @@ async def test_openai_clients_load_the_ca_bundle_once(ca_bundle_loads):
     assert isinstance(async_client, openai.AsyncOpenAI)
     assert (async_client.api_key, str(async_client.base_url)) == ("k", "https://api.openai.test/v1/")
     await async_client.close()
+
+
+def test_ollama_default_url(monkeypatch):
+    monkeypatch.delenv("OLLAMA_API_BASE", raising=False)
+    monkeypatch.delenv("OLLAMA_HOST", raising=False)
+
+    conn = OllamaConnection()
+    assert conn.url == "http://localhost:11434"
+    assert conn.conn_params == {"api_base": "http://localhost:11434"}
+
+
+def test_ollama_url_from_ollama_api_base(monkeypatch):
+    monkeypatch.setenv("OLLAMA_API_BASE", "http://ollama-api:11434")
+    monkeypatch.setenv("OLLAMA_HOST", "http://ollama-host:11434")
+
+    conn = OllamaConnection()
+    assert conn.url == "http://ollama-api:11434"
+    assert conn.conn_params == {"api_base": "http://ollama-api:11434"}
+
+
+@pytest.mark.parametrize(
+    ("host_value", "expected"),
+    [
+        ("0.0.0.0", "http://0.0.0.0:11434"),
+        (":11434", "http://localhost:11434"),
+        (":8080", "http://localhost:8080"),
+        ("127.0.0.1:11434", "http://127.0.0.1:11434"),
+        ("ollama.internal:11434", "http://ollama.internal:11434"),
+        ("http://192.168.1.10:11434", "http://192.168.1.10:11434"),
+        ("http://ollama.example.com", "http://ollama.example.com"),
+        ("https://ollama.example.com", "https://ollama.example.com"),
+    ],
+)
+def test_ollama_url_from_ollama_host(monkeypatch, host_value, expected):
+    monkeypatch.delenv("OLLAMA_API_BASE", raising=False)
+    monkeypatch.setenv("OLLAMA_HOST", host_value)
+
+    conn = OllamaConnection()
+    assert conn.url == expected
+    assert conn.conn_params == {"api_base": expected}
+
+
+def test_ollama_explicit_url_overrides_env(monkeypatch):
+    monkeypatch.setenv("OLLAMA_API_BASE", "http://ollama-api:11434")
+    monkeypatch.setenv("OLLAMA_HOST", "127.0.0.1:11434")
+
+    conn = OllamaConnection(url="http://explicit:11434")
+    assert conn.url == "http://explicit:11434"
+
+
+def test_ollama_empty_env_falls_back_to_default(monkeypatch):
+    monkeypatch.setenv("OLLAMA_API_BASE", "")
+    monkeypatch.setenv("OLLAMA_HOST", "   ")
+
+    conn = OllamaConnection()
+    assert conn.url == "http://localhost:11434"
+

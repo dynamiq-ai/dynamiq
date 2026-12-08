@@ -8,6 +8,7 @@ from enum import Enum
 from functools import cache, cached_property, partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, ClassVar, Literal
+from urllib.parse import urlsplit
 
 from pydantic import (
     BaseModel,
@@ -1821,14 +1822,33 @@ class Linkup(Http):
         return self
 
 
+DEFAULT_OLLAMA_URL = "http://localhost:11434"
+
+
+def _default_ollama_url() -> str:
+    raw = get_env_var("OLLAMA_API_BASE", "").strip() or get_env_var("OLLAMA_HOST", "").strip()
+    if not raw:
+        return DEFAULT_OLLAMA_URL
+    if "://" in raw:
+        return raw
+    parsed = urlsplit(f"http://{raw}")
+    host = parsed.hostname or "localhost"
+    if ":" in host and not host.startswith("["):
+        host = f"[{host}]"
+    port = parsed.port if parsed.port is not None else 11434
+    return f"http://{host}:{port}{parsed.path}"
+
+
 class Ollama(BaseConnection):
     """Represents a connection to Ollama API.
 
     Attributes:
-        url (str): The URL of the Ollama API, defaults to "http://localhost:11434".
+        url (str): The URL of the Ollama API, resolved from ``OLLAMA_API_BASE`` or
+            ``OLLAMA_HOST`` environment variables when not provided explicitly,
+            defaulting to "http://localhost:11434".
     """
 
-    url: str = Field(default="http://localhost:11434")
+    url: str = Field(default_factory=_default_ollama_url)
 
     def connect(self):
         """Connects to the Ollama API.
