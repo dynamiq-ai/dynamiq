@@ -9,13 +9,14 @@ from unittest.mock import MagicMock
 
 import pytest
 import yaml
-from google.api_core.exceptions import BadRequest
+from google.api_core.exceptions import BadRequest, Unauthorized
+from google.auth.exceptions import RefreshError
 from google.cloud import bigquery
 from google.cloud.bigquery import ScalarQueryParameter, SchemaField
 from google.cloud.bigquery.table import Row
 
 from dynamiq import Workflow
-from dynamiq.connections import BigQuery, PostgreSQL
+from dynamiq.connections import BigQuery, BigQueryOAuth2, PostgreSQL
 from dynamiq.flows import Flow
 from dynamiq.nodes.tools.sql_executor import (
     BIGQUERY_DEFAULT_MAXIMUM_BYTES_BILLED,
@@ -381,6 +382,38 @@ def test_an_agent_gets_bigquery_s_own_error_message(client, connection):
     result = SQLExecutor(connection=connection).run({"query": "SELEC 1"})
 
     assert result.error.message == "BigQuery: Syntax error: Unexpected identifier at [1:1]"
+    assert result.error.recoverable
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        Unauthorized("Request had invalid authentication credentials."),
+        RefreshError("invalid_grant: Invalid JWT Signature."),
+    ],
+)
+def test_an_agent_hears_to_stop_when_google_refuses_the_key(client, connection, error):
+    client.query.side_effect = error
+
+    result = SQLExecutor(connection=connection).run({"query": QUERY})
+
+    assert result.error.message == (
+        "BigQuery: Google refused this connection's service account key, which may have been deleted or disabled, so "
+        "every query would fail. Tell the person to connect BigQuery again with a working key."
+    )
+    assert result.error.recoverable
+
+
+def test_an_agent_hears_to_stop_when_google_refuses_the_sign_in(client):
+    client.query.side_effect = Unauthorized("Request had invalid authentication credentials.")
+    connection = BigQueryOAuth2(project="analytics-prod", access_token="ya29.expired")
+
+    result = SQLExecutor(connection=connection).run({"query": QUERY})
+
+    assert result.error.message == (
+        "BigQuery: Google refused the sign-in this connection uses, which has expired or was revoked, so every query "
+        "would fail now. Tell the person; if their next request is refused too, they connect BigQuery again."
+    )
     assert result.error.recoverable
 
 
