@@ -1,0 +1,432 @@
+"""An MCP server that asks the person before it acts (form elicitation, MCP 2026-07-28), as Google Workspace's do.
+
+The server sits behind the MCP SDK's own streamable HTTP transport, so every test sees the requests as sent.
+"""
+
+import json
+from dataclasses import dataclass, field
+from queue import Queue
+
+import httpx
+import pytest
+from mcp.client.streamable_http import streamablehttp_client
+
+from dynamiq import Workflow
+from dynamiq.connections import MCPStreamableHTTP
+from dynamiq.connections.connections import merge_mcp_http_headers
+from dynamiq.flows import Flow
+from dynamiq.nodes.agents import Agent
+from dynamiq.nodes.agents.exceptions import ToolExecutionException
+from dynamiq.nodes.tools.human_feedback import Answer, HFStreamingInputEventMessage, HFStreamingInputEventMessageData
+from dynamiq.nodes.tools.mcp import MCPElicitationEventMessage, MCPServer, MCPTool, read_form_fields
+from dynamiq.nodes.types import InferenceMode
+from dynamiq.runnables import RunnableConfig, RunnableStatus
+from dynamiq.runnables.base import NodeRunnableConfig
+from dynamiq.types.streaming import InputStreamingTimeoutError, StreamingConfig, StreamingMode
+from tests.helpers.agent_hooks import build_agent, final_step, scripted, tool_step
+
+URL = "https://calendarmcp.example.com/mcp/v1"
+STATE = '{"elicitationId":"e-1","requestBinding":"b-1"}'
+MESSAGE = "**Architecture Review**  \nTue, Oct 20 · 10:00 - 10:30 AM PDT  \nYou, dana@example.com"
+TITLE = "Allow Company OS to use create_event for these recipients?"
+VALUES = ["ALLOW_ONCE", "ALLOW_AUDIENCE_ALWAYS", "ALLOW_TOOL_ALWAYS", "DENY_ONCE"]
+LABELS = ["Allow once", "Always allow for these recipients", "Always allow this tool", "Don't allow"]
+DECLINED = "Action canceled. The user declined the confirmation request."
+NO_CAPABILITY = (
+    "Action could not be completed. This action requires user confirmation, which this client does not support."
+)
+ARGUMENTS = {"summary": "Architecture Review", "attendees": ["dana@example.com"]}
+
+
+def approval_form(**field_schema) -> dict:
+    """An approval as Google's servers ask it, with the field's schema replaced by ``field_schema`` when given."""
+    schema = field_schema or {"type": "string", "title": TITLE, "enum": VALUES, "enumNames": LABELS}
+    return {
+        "method": "elicitation/create",
+        "params": {
+            "mode": "form",
+            "message": MESSAGE,
+            "requestedSchema": {
+                "type": "object",
+                "required": ["approval_choice"],
+                "properties": {"approval_choice": schema},
+            },
+        },
+    }
+
+
+@dataclass
+class Call:
+    method: str
+    headers: httpx.Headers
+    params: dict
+
+
+@dataclass
+class WorkspaceServer:
+    """Answers as Google Workspace's MCP servers do: stateless, a call that needs approval first asks for it (or is
+    refused when it does not declare form elicitation), and the result comes for the same call sent again."""
+
+    approval: dict = field(default_factory=approval_form)
+    keeps_asking: bool = False
+    calls: list[Call] = field(default_factory=list)
+
+    def __call__(self, request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        if "id" not in body:
+            return httpx.Response(202)
+        params = body.get("params") or {}
+        self.calls.append(Call(body["method"], request.headers, params))
+        if body["method"] == "initialize":
+            return self.reply(
+                body,
+                result={
+                    "protocolVersion": "2025-11-25",
+                    "capabilities": {"tools": {}},
+                    "serverInfo": {"name": "StatelessServer", "version": "1"},
+                },
+            )
+        if body["method"] == "tools/list":
+            schema = {"type": "object", "properties": {"summary": {"type": "string"}}}
+            return self.reply(body, result={"tools": [{"name": "create_event", "inputSchema": schema}]})
+        capabilities = (params.get("_meta") or {}).get("io.modelcontextprotocol/clientCapabilities") or {}
+        if "elicitation" not in capabilities:
+            return self.reply(body, error={"code": -32021, "message": NO_CAPABILITY})
+        if "inputResponses" not in params or self.keeps_asking:
+            return self.reply(
+                body,
+                result={
+                    "resultType": "input_required",
+                    "inputRequests": {"approval_choice": self.approval},
+                    "requestState": STATE,
+                },
+            )
+        answer = params["inputResponses"]["approval_choice"]
+        allowed = (
+            params.get("requestState") == STATE
+            and answer.get("action") == "accept"
+            and answer["content"]["approval_choice"].startswith("ALLOW_")
+        )
+        text = "Event created: Architecture Review" if allowed else DECLINED
+        return self.reply(
+            body, result={"resultType": "complete", "content": [{"type": "text", "text": text}], "isError": not allowed}
+        )
+
+    @staticmethod
+    def reply(body: dict, result: dict | None = None, error: dict | None = None) -> httpx.Response:
+        message = {"jsonrpc": "2.0", "id": body["id"], **({"error": error} if error else {"result": result})}
+        return httpx.Response(200, json=message)
+
+    def tool_calls(self) -> list[Call]:
+        return [call for call in self.calls if call.method == "tools/call"]
+
+
+@pytest.fixture
+def workspace(monkeypatch) -> WorkspaceServer:
+    server = WorkspaceServer()
+
+    def connect(connection, headers=None):
+        def client(headers=None, timeout=None, auth=None):
+            return httpx.AsyncClient(transport=httpx.MockTransport(server), headers=headers, timeout=timeout, auth=auth)
+
+        return streamablehttp_client(
+            url=connection.url,
+            headers=merge_mcp_http_headers(connection.headers, headers),
+            httpx_client_factory=client,
+        )
+
+    monkeypatch.setattr(MCPStreamableHTTP, "connect", connect)
+    return server
+
+
+@dataclass
+class Person:
+    """Answers what they are shown on the input queue of the node that shows it, with each of ``picks`` in turn: a
+    label, several labels (a list), or words of their own (``"words:..."``). Without picks they say nothing."""
+
+    queue: Queue
+    picks: list
+    shown: list[MCPElicitationEventMessage] = field(default_factory=list)
+
+    def see(self, event) -> None:
+        if not isinstance(event, MCPElicitationEventMessage):
+            return
+        self.shown.append(event)
+        (question,) = event.data.questions
+        for pick in self.picks:
+            answer = (
+                Answer(question_id=question.id, custom_text=pick[len("words:") :])
+                if isinstance(pick, str) and pick.startswith("words:")
+                else Answer(question_id=question.id, selected=pick if isinstance(pick, list) else [pick])
+            )
+            self.reply(answer)
+
+    def reply(self, *answers: Answer) -> None:
+        message = HFStreamingInputEventMessage(
+            event="streaming", data=HFStreamingInputEventMessageData(answers=list(answers))
+        )
+        self.queue.put(message.model_dump_json())
+
+
+def asking_tool() -> MCPTool:
+    schema = {
+        "type": "object",
+        "properties": {"summary": {"type": "string"}, "attendees": {"type": "array", "items": {"type": "string"}}},
+        "required": ["summary"],
+    }
+    return MCPTool(
+        name="create_event",
+        description="Creates a calendar event.",
+        json_input_schema=schema,
+        connection=MCPStreamableHTTP(url=URL),
+        elicitation_enabled=True,
+        client_name="Company OS",
+        is_optimized_for_agents=True,
+    )
+
+
+def listening(monkeypatch, node_type: type, person: Person) -> None:
+    """The person sees what ``node_type`` streams, as the run's client would show it."""
+    original = node_type.run_on_node_execute_stream
+
+    def stream(node, callbacks, chunk=None, **kwargs):
+        person.see(kwargs.get("event"))
+        return original(node, callbacks, chunk, **kwargs)
+
+    monkeypatch.setattr(node_type, "run_on_node_execute_stream", stream)
+
+
+def own_stream(tool: MCPTool, queue: Queue, timeout: float = 5) -> RunnableConfig:
+    """A run in which the tool takes input on its own stream, as outside an agent."""
+    streaming = StreamingConfig(enabled=True, input_queue=queue, timeout=timeout, input_queue_poll_interval=0.05)
+    return RunnableConfig(callbacks=[], nodes_override={tool.id: NodeRunnableConfig(streaming=streaming)})
+
+
+def test_the_person_approves_on_the_agents_stream_and_the_same_call_runs_with_their_choice(workspace, monkeypatch):
+    queue = Queue()
+    person = Person(queue, ["Always allow this tool"])
+    listening(monkeypatch, Agent, person)
+    agent = build_agent(
+        tools=[asking_tool()],
+        streaming=StreamingConfig(enabled=True, mode=StreamingMode.FINAL, input_queue=queue, timeout=5),
+    )
+
+    steps = [tool_step("create_event", **ARGUMENTS), final_step("Booked.")]
+    with scripted(agent, InferenceMode.STRUCTURED_OUTPUT, steps) as recorder:
+        result = agent.run(input_data={"input": "Book the architecture review with Dana."})
+
+    assert result.status == RunnableStatus.SUCCESS
+    (event,) = person.shown
+    assert event.entity_id == "agent"
+    assert (event.source.type, event.source.name) == ("dynamiq.nodes.tools.MCPTool", "create_event")
+    assert event.data.prompt == MESSAGE
+    (question,) = event.data.questions
+    assert question.question == TITLE
+    assert [option.label for option in question.options] == LABELS
+    assert question.allow_custom_answer is False
+    assert event.data.elicitation.server.host == "calendarmcp.example.com"
+    assert [choice.value for choice in event.data.elicitation.choices[question.id]] == VALUES
+
+    first, second = workspace.tool_calls()
+    assert first.params["name"] == second.params["name"] == "create_event"
+    assert first.params["arguments"] == second.params["arguments"] == ARGUMENTS
+    assert "requestState" not in first.params and "inputResponses" not in first.params
+    assert second.params["requestState"] == STATE
+    assert second.params["inputResponses"] == {
+        "approval_choice": {"action": "accept", "content": {"approval_choice": "ALLOW_TOOL_ALWAYS"}}
+    }
+    for call in (first, second):
+        assert call.headers["mcp-protocol-version"] == "2026-07-28"
+        assert call.headers["mcp-method"] == "tools/call" and call.headers["mcp-name"] == "create_event"
+        assert call.params["_meta"]["io.modelcontextprotocol/protocolVersion"] == "2026-07-28"
+        assert call.params["_meta"]["io.modelcontextprotocol/clientCapabilities"] == {"elicitation": {"form": {}}}
+        assert call.params["_meta"]["io.modelcontextprotocol/clientInfo"]["name"] == "Company OS"
+    assert [call.method for call in workspace.calls] == ["tools/call", "tools/call"]  # no handshake
+    assert "Event created: Architecture Review" in recorder.sent_text(1)
+
+
+@pytest.mark.parametrize(
+    "picks",
+    [["words:yes, go ahead"], ["Allow"], [["Allow once", "Always allow this tool"]], [[]]],
+    ids=["own words", "a label not offered", "two labels", "no label"],
+)
+@pytest.mark.asyncio
+async def test_anything_but_one_offered_label_cancels_and_the_model_reads_the_servers_refusal(
+    workspace, monkeypatch, picks
+):
+    tool = asking_tool()
+    queue = Queue()
+    person = Person(queue, picks)
+    listening(monkeypatch, MCPTool, person)
+
+    with pytest.raises(ToolExecutionException, match=DECLINED):
+        await tool.execute_async(tool.input_schema(summary="Architecture Review"), config=own_stream(tool, queue))
+
+    assert len(person.shown) == 1
+    assert workspace.tool_calls()[-1].params["inputResponses"] == {"approval_choice": {"action": "cancel"}}
+
+
+@pytest.mark.asyncio
+async def test_an_answer_to_another_request_is_ignored(workspace, monkeypatch):
+    tool = asking_tool()
+    queue = Queue()
+    person = Person(queue, [])
+    listening(monkeypatch, MCPTool, person)
+    original_see = person.see
+
+    def see_after_a_late_answer(event):
+        if isinstance(event, MCPElicitationEventMessage):
+            person.reply(Answer(question_id="an-earlier-request:approval_choice", selected=["Allow once"]))
+            (question,) = event.data.questions
+            person.reply(Answer(question_id=question.id, selected=["Don't allow"]))
+        original_see(event)
+
+    person.see = see_after_a_late_answer
+
+    with pytest.raises(ToolExecutionException, match=DECLINED):
+        await tool.execute_async(tool.input_schema(summary="Architecture Review"), config=own_stream(tool, queue))
+
+    assert workspace.tool_calls()[-1].params["inputResponses"] == {
+        "approval_choice": {"action": "accept", "content": {"approval_choice": "DENY_ONCE"}}
+    }
+
+
+@pytest.mark.asyncio
+async def test_a_wait_nobody_answers_escapes_as_the_timeout_that_pauses_the_run(workspace, monkeypatch):
+    tool = asking_tool()
+    queue = Queue()
+    person = Person(queue, [])
+    listening(monkeypatch, MCPTool, person)
+
+    with pytest.raises(InputStreamingTimeoutError):
+        await tool.execute_async(
+            tool.input_schema(summary="Architecture Review"), config=own_stream(tool, queue, timeout=0.2)
+        )
+
+    assert len(person.shown) == 1
+    assert len(workspace.tool_calls()) == 1  # nothing was approved, so nothing ran
+
+
+@pytest.mark.asyncio
+async def test_a_server_that_keeps_asking_is_given_up_after_three_answers(workspace, monkeypatch):
+    workspace.keeps_asking = True
+    tool = asking_tool()
+    queue = Queue()
+    person = Person(queue, ["Allow once"])
+    listening(monkeypatch, MCPTool, person)
+
+    with pytest.raises(ToolExecutionException, match="kept asking"):
+        await tool.execute_async(tool.input_schema(summary="Architecture Review"), config=own_stream(tool, queue))
+
+    assert len(person.shown) == 3
+    assert len(workspace.tool_calls()) == 4
+
+
+@pytest.mark.parametrize(
+    "turned_off",
+    [True, False],
+    ids=["turned off for the run", "no input stream to ask on"],
+)
+@pytest.mark.asyncio
+async def test_a_call_that_asks_nobody_goes_out_as_before_and_reads_the_servers_refusal(
+    workspace, monkeypatch, turned_off
+):
+    tool = asking_tool()
+    queue = Queue()
+    person = Person(queue, ["Allow once"])
+    listening(monkeypatch, MCPTool, person)
+    input_data = (
+        tool.input_schema(summary="Architecture Review", mcp_elicitation_enabled=False)
+        if turned_off
+        else tool.input_schema(summary="Architecture Review")
+    )
+    config = own_stream(tool, queue) if turned_off else RunnableConfig(callbacks=[])
+
+    with pytest.raises(ToolExecutionException, match="requires user confirmation"):
+        await tool.execute_async(input_data, config=config)
+
+    assert person.shown == []
+    assert [call.method for call in workspace.calls] == ["initialize", "tools/call"]
+    assert workspace.tool_calls()[0].params["arguments"] == {"summary": "Architecture Review"}
+
+
+@pytest.mark.parametrize(
+    "approval",
+    [
+        {"method": "elicitation/create", "params": {"mode": "url", "url": "https://x.example.com", "message": "Go"}},
+        approval_form(type="string", title="Why?"),
+        approval_form(type="string", title=TITLE, enum=["ALLOW_ONCE", "DENY_ONCE"], enumNames=["OK", "OK"]),
+    ],
+    ids=["url mode", "a text field", "two choices with one label"],
+)
+@pytest.mark.asyncio
+async def test_what_is_not_a_choice_among_labels_is_declined_without_asking(workspace, monkeypatch, approval):
+    workspace.approval = approval
+    tool = asking_tool()
+    queue = Queue()
+    person = Person(queue, ["Allow once"])
+    listening(monkeypatch, MCPTool, person)
+
+    with pytest.raises(ToolExecutionException, match=DECLINED):
+        await tool.execute_async(tool.input_schema(summary="Architecture Review"), config=own_stream(tool, queue))
+
+    assert person.shown == []
+    assert workspace.tool_calls()[-1].params["inputResponses"] == {"approval_choice": {"action": "decline"}}
+
+
+@pytest.mark.parametrize(
+    ("schema", "expected"),
+    [
+        (
+            {"type": "string", "enum": ["ALLOW_ONCE", "DENY_ONCE"], "enumNames": ["Allow once", "Don't allow"]},
+            [("ALLOW_ONCE", "Allow once"), ("DENY_ONCE", "Don't allow")],
+        ),
+        (
+            {"type": "string", "oneOf": [{"const": "#f00", "title": "Red"}, {"const": "#00f", "title": "Blue"}]},
+            [("#f00", "Red"), ("#00f", "Blue")],
+        ),
+        ({"type": "string", "enum": ["Red", "Blue"]}, [("Red", "Red"), ("Blue", "Blue")]),
+        ({"type": "string", "enum": ["a", "b"], "enumNames": ["Only one"]}, [("a", "a"), ("b", "b")]),
+        ({"type": "string", "title": "Name"}, None),
+        ({"type": "boolean"}, None),
+        ({"type": "array", "items": {"type": "string", "enum": ["a", "b"]}}, None),
+        ({"type": "integer", "enum": [1, 2]}, None),
+    ],
+    ids=["enum names", "one of", "enum alone", "enum names that do not match", "text", "boolean", "several", "number"],
+)
+def test_a_forms_field_is_a_choice_only_among_labelled_text_values(schema, expected):
+    fields = read_form_fields({"type": "object", "properties": {"choice": schema}})
+
+    choices = None if fields is None else [(choice.value, choice.label) for choice in fields[0].choices]
+    assert choices == expected
+
+
+def test_tools_a_server_lists_take_its_settings_and_tell_it_the_clients_name(workspace):
+    server = MCPServer(connection=MCPStreamableHTTP(url=URL), elicitation_enabled=True, client_name="Company OS")
+
+    tools = server.get_mcp_tools()
+
+    assert [(tool.name, tool.elicitation_enabled, tool.client_name) for tool in tools] == [
+        ("create_event", True, "Company OS")
+    ]
+    assert workspace.calls[0].method == "initialize"
+    assert workspace.calls[0].params["clientInfo"]["name"] == "Company OS"
+
+
+def test_the_settings_survive_a_yaml_round_trip(tmp_path):
+    server = MCPServer(
+        id="google-calendar",
+        name="google-calendar",
+        connection=MCPStreamableHTTP(id="calendar", url=URL),
+        discover_per_run=True,
+        elicitation_enabled=True,
+        client_name="Company OS",
+    )
+    agent = build_agent(tools=[server])
+    path = tmp_path / "workflow.yaml"
+    Workflow(id="workflow", flow=Flow(id="flow", nodes=[agent])).to_yaml_file(path)
+
+    loaded = Workflow.from_yaml_file(str(path), init_components=True)
+
+    (loaded_server,) = loaded.flow.nodes[0]._mcp_servers
+    assert (loaded_server.elicitation_enabled, loaded_server.client_name) == (True, "Company OS")
