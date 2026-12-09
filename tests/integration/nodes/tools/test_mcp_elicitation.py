@@ -3,7 +3,10 @@
 The server sits behind the MCP SDK's own streamable HTTP transport, so every test sees the requests as sent.
 """
 
+import asyncio
+import contextlib
 import json
+import threading
 import time
 from dataclasses import dataclass, field
 from queue import Queue
@@ -18,6 +21,7 @@ from dynamiq.connections.connections import merge_mcp_http_headers
 from dynamiq.flows import Flow
 from dynamiq.nodes.agents import Agent
 from dynamiq.nodes.agents.exceptions import ToolExecutionException
+from dynamiq.nodes.agents.hooks.core import HookContext, current_hook_ctx, current_tool_call_id
 from dynamiq.nodes.node import ErrorHandling
 from dynamiq.nodes.tools.human_feedback import Answer, HFStreamingInputEventMessage, HFStreamingInputEventMessageData
 from dynamiq.nodes.tools.mcp import MCPElicitationEventMessage, MCPServer, MCPTool, mcp_header_value, read_form_fields
@@ -285,6 +289,61 @@ def test_an_answer_given_twice_approves_one_call_only(workspace, monkeypatch):
         {"approval_choice": {"action": "accept", "content": {"approval_choice": "ALLOW_ONCE"}}},
         {"approval_choice": {"action": "accept", "content": {"approval_choice": "DENY_ONCE"}}},
     ]
+
+
+def test_an_answer_read_by_another_calls_wait_reaches_its_own_call(workspace, monkeypatch):
+    tool = asking_tool()
+    queue = Queue()
+    person = Person(queue, [])
+    listening(monkeypatch, MCPTool, person)
+    run = HookContext()  # one run, whose calls take turns asking on its input stream
+
+    def call(call_id: str, summary: str, timeout: float) -> threading.Thread:
+        def execute():
+            current_hook_ctx.set(run)
+            current_tool_call_id.set(call_id)
+            with contextlib.suppress(ToolExecutionException, InputStreamingTimeoutError):
+                asyncio.run(
+                    tool.execute_async(tool.input_schema(summary=summary), config=own_stream(tool, queue, timeout))
+                )
+
+        thread = threading.Thread(target=execute)
+        thread.start()
+        return thread
+
+    # Before a pause: call B asks, and nobody answers in time.
+    call("call-b", "Budget Review", timeout=0.2).join()
+    (asked_b,) = person.shown
+    (question_b,) = asked_b.data.questions
+
+    # After the resume the answer to B waits on the stream. Call A asks first, and B's answer reaches the stream
+    # before A's own does.
+    original_see = person.see
+
+    def answer_b_then_a(event):
+        original_see(event)
+        if isinstance(event, MCPElicitationEventMessage) and event.data.questions[0].id != question_b.id:
+            person.reply(Answer(question_id=question_b.id, selected=["Allow once"]))
+            person.reply(Answer(question_id=event.data.questions[0].id, selected=["Don't allow"]))
+
+    person.see = answer_b_then_a
+    call_a = call("call-a", "Architecture Review", timeout=5)
+    deadline = time.monotonic() + 5
+    while len(person.shown) < 2 and time.monotonic() < deadline:
+        time.sleep(0.01)
+    call_b = call("call-b", "Budget Review", timeout=5)
+    call_a.join(10)
+    call_b.join(10)
+
+    answered = {
+        call.params["arguments"]["summary"]: call.params["inputResponses"]["approval_choice"]
+        for call in workspace.tool_calls()
+        if "inputResponses" in call.params
+    }
+    assert answered == {
+        "Architecture Review": {"action": "accept", "content": {"approval_choice": "DENY_ONCE"}},
+        "Budget Review": {"action": "accept", "content": {"approval_choice": "ALLOW_ONCE"}},
+    }
 
 
 @pytest.mark.parametrize("picks", [["Don't allow"], []], ids=["the person refuses", "nobody answers"])

@@ -3,8 +3,10 @@ import base64
 import hashlib
 import json
 import keyword
+import threading
 import time
-from collections.abc import Iterator
+import weakref
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import field
 from enum import Enum
@@ -696,18 +698,58 @@ def input_stream_of(node: Node, config: RunnableConfig) -> StreamingConfig | Non
     return streaming if streaming.input_streaming_enabled else None
 
 
+class HeldAnswers:
+    """Answers read off a run's input stream by a call that waits for another answer, kept for the call they
+    answer. Calls of one run share the stream: across a pause, the answer to one call's question may come while
+    another call waits on it. Safe for concurrent use."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._answers: dict[str, list[Answer]] = {}
+
+    def hold(self, answers: list[Answer]) -> None:
+        with self._lock:
+            for answer in answers:
+                self._answers[answer.question_id] = answers
+
+    def take(self, question_ids: set[str]) -> list[Answer] | None:
+        """The answers held for any of these questions, which are then held no more; ``None`` when there are none."""
+        with self._lock:
+            answers = next((self._answers[key] for key in question_ids if key in self._answers), None)
+            for answer in answers or []:
+                self._answers.pop(answer.question_id, None)
+            return answers
+
+
+_held_answers: "weakref.WeakKeyDictionary[Any, HeldAnswers]" = weakref.WeakKeyDictionary()
+_held_answers_guard = threading.Lock()
+
+
+def held_answers_of(queue: Any) -> HeldAnswers:
+    """The answers held for the calls that wait on this input queue, which is one run's."""
+    with _held_answers_guard:
+        held = _held_answers.get(queue)
+        if held is None:
+            held = _held_answers[queue] = HeldAnswers()
+        return held
+
+
 @contextmanager
-def one_request_at_a_time(config: RunnableConfig) -> Iterator[None]:
+def one_request_at_a_time(config: RunnableConfig, until: Callable[[], bool] | None = None) -> Iterator[bool]:
     """Hold the run's approval lock, which the agent's hook approvals take too, so two calls never put their
-    questions to the person at once or take each other's answer. A waiting call still notices cancellation."""
+    questions to the person at once. Yields whether the turn came: waiting for it ends early, without it, once
+    ``until`` holds. A waiting call still notices cancellation."""
     ctx = current_hook_ctx.get()
     if ctx is None:
-        yield
+        yield True
         return
     while not ctx.approval_lock.acquire(timeout=0.5):
         check_cancellation(config)
+        if until is not None and until():
+            yield False
+            return
     try:
-        yield
+        yield True
     finally:
         ctx.approval_lock.release()
 
@@ -1125,9 +1167,10 @@ class MCPTool(ConnectionNode):
     ) -> list[Answer]:
         """Put the server's questions to the person on the asker's input stream and wait for the answers to them.
 
-        An answer to another request is ignored. A wait that runs out raises ``InputStreamingTimeoutError``, which
-        pauses the run; on resume the agent replays the call, the server asks the same again, and an answer given to
-        it meanwhile is taken. A stream that ends gives no answers, which cancels the form.
+        An answer to another call's question is kept for that call (``HeldAnswers``). A wait that runs out raises
+        ``InputStreamingTimeoutError``, which pauses the run; on resume the agent replays the call, the server asks
+        the same again, and an answer given to it meanwhile is taken. A stream that ends gives no answers, which
+        cancels the form.
         """
         streaming = input_stream_of(asker, config)
         event = MCPElicitationEventMessage(
@@ -1144,24 +1187,38 @@ class MCPTool(ConnectionNode):
             source=StreamingEntitySource(id=self.id, name=self.name, group=self.group, type=self.type),
         )
         asked = {question.id for question in questions}
-        with one_request_at_a_time(config), asker._input_queue_turn(config):
-            asker.run_on_node_execute_stream(config.callbacks, event=event, **kwargs)
-            while True:
-                try:
-                    reply = asker.get_input_streaming_event(
-                        event_msg_type=HFStreamingInputEventMessage, event=streaming.event, config=config
-                    )
-                except InputStreamingTimeoutError as e:
-                    # A retry of the call would ask again; the run's pause is what waits for the answer.
-                    e.retryable = False
-                    raise
-                except ValueError as e:
-                    logger.warning(f"Tool {self.name} - {self.id}: no answer to request {request_id}: {e}")
-                    return []
-                answers = reply.data.answers or []
-                if not answers or any(answer.question_id in asked for answer in answers):
-                    return answers
-                logger.warning(f"Tool {self.name} - {self.id}: ignoring an answer that is not to request {request_id}.")
+        held = held_answers_of(streaming.input_queue)
+        taken: list[list[Answer]] = []
+
+        def answered_meanwhile() -> bool:
+            answers = held.take(asked)
+            if answers is not None:
+                taken.append(answers)
+            return answers is not None
+
+        with one_request_at_a_time(config, until=answered_meanwhile) as turn:
+            # The answer to a question asked before a pause may already have been read off the stream by another
+            # call's wait; it is not asked again.
+            if not turn or answered_meanwhile():
+                return taken[0]
+            with asker._input_queue_turn(config):
+                asker.run_on_node_execute_stream(config.callbacks, event=event, **kwargs)
+                while True:
+                    try:
+                        reply = asker.get_input_streaming_event(
+                            event_msg_type=HFStreamingInputEventMessage, event=streaming.event, config=config
+                        )
+                    except InputStreamingTimeoutError as e:
+                        # A retry of the call would ask again; the run's pause is what waits for the answer.
+                        e.retryable = False
+                        raise
+                    except ValueError as e:
+                        logger.warning(f"Tool {self.name} - {self.id}: no answer to request {request_id}: {e}")
+                        return []
+                    answers = reply.data.answers or []
+                    if not answers or any(answer.question_id in asked for answer in answers):
+                        return answers
+                    held.hold(answers)
 
 
 class MCPServer(ConnectionNode):
