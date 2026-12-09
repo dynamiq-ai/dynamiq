@@ -108,3 +108,32 @@ def test_unknown_dotted_field_is_rejected(field):
 def test_non_string_field_is_rejected():
     with pytest.raises(VectorStoreFilterException, match="must be a string"):
         _convert_filters_to_query({"field": 1, "operator": "==", "value": "v"})
+
+
+def test_convert_filters_to_query_supports_not_group():
+    filters = {
+        "operator": "NOT",
+        "conditions": [
+            {"field": "status", "operator": "==", "value": "x"},
+            {"field": "lang", "operator": "==", "value": "en"},
+        ],
+    }
+    where_clause, params = _convert_filters_to_query(filters)
+    assert (
+        where_clause.as_string(None)
+        == " WHERE (NOT ((metadata->>'status')::text = %s AND (metadata->>'lang')::text = %s))"
+    )
+    assert params == ("x", "en")
+
+
+def test_convert_filters_to_query_not_nested_inside_and():
+    filters = {
+        "operator": "AND",
+        "conditions": [
+            {"field": "file_id", "operator": "==", "value": "a"},
+            {"operator": "NOT", "conditions": [{"field": "status", "operator": "==", "value": "x"}]},
+        ],
+    }
+    where_clause, params = _convert_filters_to_query(filters)
+    assert "AND (NOT ((metadata->>'status')::text = %s))" in where_clause.as_string(None)
+    assert params == ("a", "x")
