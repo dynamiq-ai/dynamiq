@@ -488,6 +488,19 @@ def test_sync_is_exception_safe_without_litellm(monkeypatch):
     ("model_id", "expected"),
     [
         (
+            "MiniMax-M4",
+            {
+                "max_input_tokens": 1_000_000,
+                "max_output_tokens": 262_144,
+                "supports_vision": True,
+                "supports_video_input": True,
+                "supports_adaptive_thinking": True,
+                "input_cost_per_token": 0.0000008,
+                "output_cost_per_token": 0.0000031,
+                "cache_read_input_token_cost": 0.00000005,
+            },
+        ),
+        (
             "MiniMax-M3",
             {
                 "max_input_tokens": 1_000_000,
