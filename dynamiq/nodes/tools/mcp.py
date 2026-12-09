@@ -1,10 +1,13 @@
 import asyncio
+import base64
 import hashlib
 import json
 import keyword
+import time
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import field
+from enum import Enum
 from types import GenericAlias
 from typing import Any, ForwardRef, Literal, Union
 from urllib.parse import urlparse
@@ -17,8 +20,8 @@ from dynamiq.connections.connections import merge_mcp_http_headers
 from dynamiq.executors.context import ContextAwareThreadPoolExecutor
 from dynamiq.nodes import NodeGroup
 from dynamiq.nodes.agents.exceptions import ToolExecutionException
-from dynamiq.nodes.agents.hooks.core import current_hook_ctx, sanitize_tool_name
-from dynamiq.nodes.node import ConnectionNode, Node, ensure_config
+from dynamiq.nodes.agents.hooks.core import current_hook_ctx, current_tool_call_id, sanitize_tool_name
+from dynamiq.nodes.node import ConnectionNode, Node, _execution_deadline, ensure_config
 from dynamiq.nodes.tools.human_feedback import (
     Answer,
     HFStreamingInputEventMessage,
@@ -502,6 +505,19 @@ CLIENT_NAME_DESCRIPTION = (
 STATELESS_PROTOCOL_VERSION = "2026-07-28"
 # Rounds of answers one call may take before it is given up, so a server that keeps asking never holds a run.
 MAX_ELICITATION_ROUNDS = 3
+INPUT_REQUIRED = "input_required"
+ELICITATION_CREATE = "elicitation/create"
+# A header value MCP carries Base64-encoded between these markers, when it is not plain visible ASCII.
+HEADER_BASE64_PREFIX = "=?base64?"
+HEADER_BASE64_SUFFIX = "?="
+
+
+class ElicitationAction(str, Enum):
+    """How the client answers an elicitation: with the form's content, or without any."""
+
+    ACCEPT = "accept"
+    DECLINE = "decline"
+    CANCEL = "cancel"
 
 
 class StatelessCallResult(BaseModel):
@@ -633,18 +649,36 @@ def form_answer(fields: list[tuple[str, FormField]], answers: list[Answer]) -> d
     for question_id, form_field in fields:
         answer = by_question.get(question_id)
         if answer is None or answer.custom_text or len(answer.selected) != 1:
-            return {"action": "cancel"}
+            return {"action": ElicitationAction.CANCEL.value}
         value = next((choice.value for choice in form_field.choices if choice.label == answer.selected[0]), None)
         if value is None:
-            return {"action": "cancel"}
+            return {"action": ElicitationAction.CANCEL.value}
         content[form_field.name] = value
-    return {"action": "accept", "content": content}
+    return {"action": ElicitationAction.ACCEPT.value, "content": content}
 
 
 def elicitation_request_id(*parts: Any) -> str:
     """An id that is the same for the same question of the same call, as when the call runs again after a resume,
     and differs once anything the person is shown or the call would do differs."""
     return hashlib.sha256(json.dumps(parts, sort_keys=True, default=str).encode()).hexdigest()[:16]
+
+
+def mcp_header_value(value: str) -> str:
+    """The value as an MCP header carries it: as it is when it is plain visible ASCII, else Base64-encoded between the
+    sentinel markers, as is a plain value that looks encoded."""
+    plain = value == value.strip() and all(" " <= char <= "~" for char in value)
+    if plain and not (value.startswith(HEADER_BASE64_PREFIX) and value.endswith(HEADER_BASE64_SUFFIX)):
+        return value
+    return f"{HEADER_BASE64_PREFIX}{base64.b64encode(value.encode()).decode()}{HEADER_BASE64_SUFFIX}"
+
+
+def stop_unless_still_wanted(config: RunnableConfig) -> None:
+    """Raise when the call should not act on the person's answer any more: the run was canceled, or the node running
+    the call timed out while the person decided and its run went on without it."""
+    check_cancellation(config)
+    deadline = _execution_deadline.get()
+    if deadline is not None and time.monotonic() >= deadline:
+        raise TimeoutError("The tool timed out while the person decided, so their answer was not acted on.")
 
 
 def mcp_client_info(client_name: str | None) -> Any:
@@ -819,30 +853,42 @@ class MCPTool(ConnectionNode):
         input_dict, http_headers, elicitation_enabled = split_mcp_call_settings(input_data)
         asker = self._elicitation_asker(config, elicitation_enabled)
 
+        asked = False
         try:
             if asker is None:
                 result = await self._call(input_dict, http_headers)
             else:
-                result = await self._call_asking(input_dict, http_headers, asker, config, **kwargs)
+                result, asked = await self._call_asking(input_dict, http_headers, asker, config, **kwargs)
         except (ToolExecutionException, InputStreamingTimeoutError, CanceledException, RunPausedException):
             # A wait for the person that runs out pauses the run, and the agent replays this call when it resumes.
             raise
         except Exception as e:
             error = format_exception(e)
             logger.error(f"Tool {self.name} - {self.id}: failed to get results. Error: {error}")
-            raise ToolExecutionException(
+            sent_as = (
+                " The call went out as an MCP 2026-07-28 request, as elicitation_enabled asks, which a server that "
+                "does not speak that revision refuses."
+                if asker is not None
+                else ""
+            )
+            failure = ToolExecutionException(
                 f"Tool '{self.name}' failed to call tool from the MCP server."
-                f"Error: {error}. Please analyze the error and take appropriate action.",
+                f"Error: {error}.{sent_as} Please analyze the error and take appropriate action.",
                 recoverable=True,
             )
+            failure.retryable = getattr(e, "retryable", True)
+            raise failure
 
         if result.isError:
             error_text = extract_text_from_mcp_content(result.content)
-            raise ToolExecutionException(
+            failure = ToolExecutionException(
                 f"Tool '{self.name}' returned an error from the MCP server: "
                 f"{error_text or 'unknown error'}. Please analyze the error and take appropriate action.",
                 recoverable=True,
             )
+            # Trying again would ask the person again what they just answered.
+            failure.retryable = not asked
+            raise failure
 
         raw_response = result.model_dump(exclude_none=True)
 
@@ -892,28 +938,43 @@ class MCPTool(ConnectionNode):
         asker: Node,
         config: RunnableConfig,
         **kwargs,
-    ) -> Any:
+    ) -> tuple[Any, bool]:
         """Call the tool as a 2026-07-28 request that declares form elicitation. While the server asks for input
         instead of answering, put its questions to the person and send the same call again with their answers and
-        the server's ``requestState`` (multi round-trip requests). Nothing is held open while the person decides."""
+        the server's ``requestState`` (multi round-trip requests). Nothing is held open while the person decides.
+
+        Returns the result, and whether the person was asked. Once they were, nothing this raises is retried, as a
+        retry would ask them again.
+        """
         request_state = None
         input_responses = None
-        for answered in range(MAX_ELICITATION_ROUNDS + 1):
-            result = await self._call_stateless(arguments, headers, request_state, input_responses)
-            if result.resultType != "input_required":
-                return result.call_tool_result()
-            if answered == MAX_ELICITATION_ROUNDS:
-                break
-            request_state = result.requestState
-            input_responses = (
-                await self._answer_input_requests(result.inputRequests or {}, arguments, asker, config, **kwargs)
-                or None
+        asked = False
+        try:
+            for round_number in range(MAX_ELICITATION_ROUNDS + 1):
+                result = await self._call_stateless(arguments, headers, request_state, input_responses, round_number)
+                if result.resultType != INPUT_REQUIRED:
+                    return result.call_tool_result(), asked
+                if round_number == MAX_ELICITATION_ROUNDS:
+                    break
+                requests = result.inputRequests or {}
+                self._refuse_input_not_given(requests)
+                input_responses, asked_now = await self._answer_input_requests(
+                    requests, arguments, round_number, asker, config, **kwargs
+                )
+                asked = asked or asked_now
+                if asked_now:
+                    stop_unless_still_wanted(config)
+                request_state = result.requestState
+                input_responses = input_responses or None
+            raise ToolExecutionException(
+                f"Tool '{self.name}': the MCP server kept asking for input after {MAX_ELICITATION_ROUNDS} answers, "
+                "so the call was given up.",
+                recoverable=True,
             )
-        raise ToolExecutionException(
-            f"Tool '{self.name}': the MCP server kept asking for input after {MAX_ELICITATION_ROUNDS} answers, "
-            "so the call was given up.",
-            recoverable=True,
-        )
+        except Exception as error:
+            if asked:
+                error.retryable = False
+            raise
 
     async def _call_stateless(
         self,
@@ -921,12 +982,13 @@ class MCPTool(ConnectionNode):
         headers: dict[str, Any] | None,
         request_state: str | None,
         input_responses: dict[str, Any] | None,
+        round_number: int,
     ) -> StatelessCallResult:
         """One 2026-07-28 ``tools/call``: no handshake, the protocol version and the capabilities in the request's
         ``_meta`` and headers. ``requestState`` goes back exactly as the server gave it, and only when it gave one."""
         from mcp import ClientSession  # deferred: the MCP SDK loads a web server stack, which takes 0.3 s
-        from mcp import types as mcp_types
-        from mcp.client.session import DEFAULT_CLIENT_INFO
+        from mcp import types as mcp_types  # deferred, as above
+        from mcp.client.session import DEFAULT_CLIENT_INFO  # deferred, as above
 
         client_info = mcp_client_info(self.client_name) or DEFAULT_CLIENT_INFO
         params: dict[str, Any] = {
@@ -948,54 +1010,72 @@ class MCPTool(ConnectionNode):
         protocol_headers = {
             "MCP-Protocol-Version": STATELESS_PROTOCOL_VERSION,
             "Mcp-Method": "tools/call",
-            "Mcp-Name": self.name,
+            "Mcp-Name": mcp_header_value(self.name),
         }
         async with self.connection.connect(headers=merge_mcp_http_headers(headers, protocol_headers)) as streams:
             read, write = streams[:2]
             async with ClientSession(read, write) as session:
+                # A retry is a request of its own and must not reuse the id of the one before it, which a new
+                # session would give it again: mcp 1.x numbers a session's requests from its counter.
+                session._request_id = round_number
                 return await session.send_request(request, StatelessCallResult)
+
+    def _refuse_input_not_given(self, requests: dict[str, Any]) -> None:
+        """Refuse, before anyone is asked, a call whose server asks for anything but form elicitation: the call
+        declares form elicitation alone, so a server may not ask it for more."""
+        for request in requests.values():
+            method = request.get("method") if isinstance(request, dict) else None
+            if method != ELICITATION_CREATE:
+                raise ToolExecutionException(
+                    f"Tool '{self.name}': the MCP server asked for {method!r}, which this client does not give, "
+                    "so the call was not made.",
+                    recoverable=True,
+                )
 
     async def _answer_input_requests(
         self,
         requests: dict[str, Any],
         arguments: dict[str, Any],
+        round_number: int,
         asker: Node,
         config: RunnableConfig,
         **kwargs,
-    ) -> dict[str, Any]:
-        """This client's answers to what the server asks, under the server's keys."""
+    ) -> tuple[dict[str, Any], bool]:
+        """This client's answers to what the server asks, under the server's keys, and whether the person was asked."""
         answers = {}
+        asked = False
         for key, request in requests.items():
-            answers[key] = await self._answer_input_request(request, arguments, asker, config, **kwargs)
-        return answers
+            answers[key], asked_now = await self._answer_input_request(
+                request, arguments, round_number, asker, config, **kwargs
+            )
+            asked = asked or asked_now
+        return answers, asked
 
     async def _answer_input_request(
         self,
-        request: Any,
+        request: dict[str, Any],
         arguments: dict[str, Any],
+        round_number: int,
         asker: Node,
         config: RunnableConfig,
         **kwargs,
-    ) -> dict[str, Any]:
-        """Put one form the server asks to the person, and return their answer as an elicitation result."""
-        method = request.get("method") if isinstance(request, dict) else None
-        if method != "elicitation/create":
-            # The call declares form elicitation alone, so a server may not ask it for anything else.
-            raise ToolExecutionException(
-                f"Tool '{self.name}': the MCP server asked for {method!r}, which this client does not give, "
-                "so the call was not made.",
-                recoverable=True,
-            )
+    ) -> tuple[dict[str, Any], bool]:
+        """Put one form the server asks to the person. Returns their answer as an elicitation result, and whether they
+        were asked: a form that is not a choice among labels is declined without asking anyone."""
         params = request.get("params") if isinstance(request.get("params"), dict) else {}
         schema = params.get("requestedSchema")
         fields = read_form_fields(schema) if params.get("mode", "form") == "form" else None
         if fields is None:
             logger.warning(f"Tool {self.name} - {self.id}: declined what the MCP server asks: it is not a choice.")
-            return {"action": "decline"}
+            return {"action": ElicitationAction.DECLINE.value}, False
         message = params.get("message") if isinstance(params.get("message"), str) else ""
         server = self._elicitation_server()
-        request_id = elicitation_request_id(server.model_dump(), self.name, arguments, message, schema)
-        asked = [(f"{request_id}:{form_field.name}", form_field) for form_field in fields]
+        # The agent's id for this call is kept when it replays the call after a resume, so the question asked again
+        # takes the answer given meanwhile, and an answer to one call or round never answers another.
+        request_id = elicitation_request_id(
+            current_tool_call_id.get(), round_number, server.model_dump(), self.name, arguments, message, schema
+        )
+        fields_by_question = [(f"{request_id}:{form_field.name}", form_field) for form_field in fields]
         questions = [
             MCPElicitationQuestion(
                 id=question_id,
@@ -1003,22 +1083,22 @@ class MCPTool(ConnectionNode):
                 options=[QuestionOption(label=choice.label) for choice in form_field.choices],
                 allow_custom_answer=False,
             )
-            for question_id, form_field in asked
+            for question_id, form_field in fields_by_question
         ]
         elicitation = MCPElicitation(
             server=server,
             tool=self.name,
-            choices={question_id: form_field.choices for question_id, form_field in asked},
+            choices={question_id: form_field.choices for question_id, form_field in fields_by_question},
         )
         answers = await asyncio.to_thread(
             self._ask_person, asker, config, message, questions, request_id, elicitation, **kwargs
         )
-        answer = form_answer(asked, answers)
+        answer = form_answer(fields_by_question, answers)
         logger.info(
             f"Tool {self.name} - {self.id}: request {request_id} of the MCP server answered: "
             f"{answer['action']} {answer.get('content', {})}"
         )
-        return answer
+        return answer, True
 
     def _elicitation_server(self) -> MCPElicitationServer:
         """The server that asks, as a client shows it: the node that listed this tool, and the host it answers on."""
@@ -1047,7 +1127,7 @@ class MCPTool(ConnectionNode):
 
         An answer to another request is ignored. A wait that runs out raises ``InputStreamingTimeoutError``, which
         pauses the run; on resume the agent replays the call, the server asks the same again, and an answer given to
-        it meanwhile is taken. A stream that ends gives no answers, which declines.
+        it meanwhile is taken. A stream that ends gives no answers, which cancels the form.
         """
         streaming = input_stream_of(asker, config)
         event = MCPElicitationEventMessage(
@@ -1071,7 +1151,9 @@ class MCPTool(ConnectionNode):
                     reply = asker.get_input_streaming_event(
                         event_msg_type=HFStreamingInputEventMessage, event=streaming.event, config=config
                     )
-                except InputStreamingTimeoutError:
+                except InputStreamingTimeoutError as e:
+                    # A retry of the call would ask again; the run's pause is what waits for the answer.
+                    e.retryable = False
                     raise
                 except ValueError as e:
                     logger.warning(f"Tool {self.name} - {self.id}: no answer to request {request_id}: {e}")

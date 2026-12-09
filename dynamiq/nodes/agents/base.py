@@ -61,7 +61,7 @@ from dynamiq.nodes.agents.hooks import (
     resolve_hook,
 )
 from dynamiq.nodes.agents.hooks.builtin import map_strings
-from dynamiq.nodes.agents.hooks.core import sanitize_tool_name
+from dynamiq.nodes.agents.hooks.core import current_tool_call_id, sanitize_tool_name
 from dynamiq.nodes.agents.prompts.manager import AgentPromptManager
 from dynamiq.nodes.agents.prompts.templates import AGENT_PROMPT_TEMPLATE
 from dynamiq.nodes.agents.shared_session import (
@@ -2556,6 +2556,7 @@ class Agent(AgentIterativeCheckpointMixin, Node):
                 if run_ctx is not None:
                     with run_ctx.lock:
                         run_ctx.pending_calls[reservation_id] = (run_ctx, hook_call(merged_input))
+                call_token = current_tool_call_id.set(tool_run_id)
                 try:
                     tool_result = tool_to_run.run(
                         input_data=merged_input,
@@ -2564,6 +2565,7 @@ class Agent(AgentIterativeCheckpointMixin, Node):
                         **child_kwargs,
                     )
                 finally:
+                    current_tool_call_id.reset(call_token)
                     if run_ctx is not None:
                         with run_ctx.lock:
                             run_ctx.pending_calls.pop(reservation_id, None)

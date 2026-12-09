@@ -4,6 +4,7 @@ The server sits behind the MCP SDK's own streamable HTTP transport, so every tes
 """
 
 import json
+import time
 from dataclasses import dataclass, field
 from queue import Queue
 
@@ -17,8 +18,9 @@ from dynamiq.connections.connections import merge_mcp_http_headers
 from dynamiq.flows import Flow
 from dynamiq.nodes.agents import Agent
 from dynamiq.nodes.agents.exceptions import ToolExecutionException
+from dynamiq.nodes.node import ErrorHandling
 from dynamiq.nodes.tools.human_feedback import Answer, HFStreamingInputEventMessage, HFStreamingInputEventMessageData
-from dynamiq.nodes.tools.mcp import MCPElicitationEventMessage, MCPServer, MCPTool, read_form_fields
+from dynamiq.nodes.tools.mcp import MCPElicitationEventMessage, MCPServer, MCPTool, mcp_header_value, read_form_fields
 from dynamiq.nodes.types import InferenceMode
 from dynamiq.runnables import RunnableConfig, RunnableStatus
 from dynamiq.runnables.base import NodeRunnableConfig
@@ -60,6 +62,7 @@ class Call:
     method: str
     headers: httpx.Headers
     params: dict
+    id: int | str
 
 
 @dataclass
@@ -69,6 +72,7 @@ class WorkspaceServer:
 
     approval: dict = field(default_factory=approval_form)
     keeps_asking: bool = False
+    script: list[dict] = field(default_factory=list)
     calls: list[Call] = field(default_factory=list)
 
     def __call__(self, request: httpx.Request) -> httpx.Response:
@@ -76,7 +80,7 @@ class WorkspaceServer:
         if "id" not in body:
             return httpx.Response(202)
         params = body.get("params") or {}
-        self.calls.append(Call(body["method"], request.headers, params))
+        self.calls.append(Call(body["method"], request.headers, params, body["id"]))
         if body["method"] == "initialize":
             return self.reply(
                 body,
@@ -92,6 +96,8 @@ class WorkspaceServer:
         capabilities = (params.get("_meta") or {}).get("io.modelcontextprotocol/clientCapabilities") or {}
         if "elicitation" not in capabilities:
             return self.reply(body, error={"code": -32021, "message": NO_CAPABILITY})
+        if self.script:
+            return self.reply(body, result=self.script.pop(0))
         if "inputResponses" not in params or self.keeps_asking:
             return self.reply(
                 body,
@@ -242,7 +248,179 @@ def test_the_person_approves_on_the_agents_stream_and_the_same_call_runs_with_th
         assert call.params["_meta"]["io.modelcontextprotocol/clientCapabilities"] == {"elicitation": {"form": {}}}
         assert call.params["_meta"]["io.modelcontextprotocol/clientInfo"]["name"] == "Company OS"
     assert [call.method for call in workspace.calls] == ["tools/call", "tools/call"]  # no handshake
+    assert first.id != second.id  # a retry is a request of its own
     assert "Event created: Architecture Review" in recorder.sent_text(1)
+
+
+def test_an_answer_given_twice_approves_one_call_only(workspace, monkeypatch):
+    queue = Queue()
+    person = Person(queue, [])
+
+    def answer_the_first_twice_and_refuse_the_second(event):
+        if not isinstance(event, MCPElicitationEventMessage):
+            return
+        person.shown.append(event)
+        (question,) = event.data.questions
+        if len(person.shown) == 1:
+            # A double click, or an answer delivered again: two copies of one "Allow once".
+            person.reply(Answer(question_id=question.id, selected=["Allow once"]))
+            person.reply(Answer(question_id=question.id, selected=["Allow once"]))
+        else:
+            person.reply(Answer(question_id=question.id, selected=["Don't allow"]))
+
+    person.see = answer_the_first_twice_and_refuse_the_second
+    listening(monkeypatch, Agent, person)
+    agent = build_agent(
+        tools=[asking_tool()],
+        streaming=StreamingConfig(enabled=True, mode=StreamingMode.FINAL, input_queue=queue, timeout=5),
+    )
+
+    steps = [tool_step("create_event", **ARGUMENTS), tool_step("create_event", **ARGUMENTS), final_step("Done.")]
+    with scripted(agent, InferenceMode.STRUCTURED_OUTPUT, steps):
+        agent.run(input_data={"input": "Book the architecture review with Dana, twice."})
+
+    assert len(person.shown) == 2
+    retries = [call.params["inputResponses"] for call in workspace.tool_calls() if "inputResponses" in call.params]
+    assert retries == [
+        {"approval_choice": {"action": "accept", "content": {"approval_choice": "ALLOW_ONCE"}}},
+        {"approval_choice": {"action": "accept", "content": {"approval_choice": "DENY_ONCE"}}},
+    ]
+
+
+@pytest.mark.parametrize("picks", [["Don't allow"], []], ids=["the person refuses", "nobody answers"])
+def test_a_node_retry_never_asks_the_person_again(workspace, monkeypatch, picks):
+    tool = asking_tool()
+    tool.error_handling = ErrorHandling(max_retries=2, retry_interval_seconds=0)
+    queue = Queue()
+    person = Person(queue, picks)
+    listening(monkeypatch, MCPTool, person)
+
+    result = tool.run(input_data={"summary": "Architecture Review"}, config=own_stream(tool, queue, timeout=0.2))
+
+    assert result.status == RunnableStatus.FAILURE
+    assert len(person.shown) == 1
+
+
+def test_a_call_whose_node_timed_out_does_not_act_on_a_late_answer(workspace, monkeypatch):
+    tool = asking_tool()
+    tool.error_handling = ErrorHandling(timeout_seconds=0.3)
+    queue = Queue()
+    person = Person(queue, [])
+    listening(monkeypatch, MCPTool, person)
+
+    result = tool.run(input_data={"summary": "Architecture Review"}, config=own_stream(tool, queue, timeout=5))
+    assert result.status == RunnableStatus.FAILURE
+    (event,) = person.shown
+    (question,) = event.data.questions
+    person.reply(Answer(question_id=question.id, selected=["Allow once"]))
+    deadline = time.monotonic() + 5
+    while not queue.empty() and time.monotonic() < deadline:
+        time.sleep(0.05)
+    time.sleep(0.5)
+
+    assert queue.empty()  # the lingering call took the answer
+    assert ["inputResponses" in call.params for call in workspace.tool_calls()] == [False]
+
+
+@pytest.mark.asyncio
+async def test_a_round_without_input_requests_is_sent_again_at_once_and_state_goes_back_only_when_given(
+    workspace, monkeypatch
+):
+    workspace.script = [
+        {"resultType": "input_required", "requestState": "S0"},
+        {"resultType": "input_required", "inputRequests": {"approval_choice": approval_form()}},
+        {"resultType": "complete", "content": [{"type": "text", "text": "Event created: Architecture Review"}]},
+    ]
+    tool = asking_tool()
+    queue = Queue()
+    person = Person(queue, ["Allow once"])
+    listening(monkeypatch, MCPTool, person)
+
+    output = await tool.execute_async(tool.input_schema(summary="Architecture Review"), config=own_stream(tool, queue))
+
+    assert output["content"] == "Event created: Architecture Review"
+    assert len(person.shown) == 1
+    first, second, third = (call.params for call in workspace.tool_calls())
+    assert "requestState" not in first and "inputResponses" not in first
+    assert second["requestState"] == "S0" and "inputResponses" not in second
+    assert "requestState" not in third
+    assert third["inputResponses"] == {
+        "approval_choice": {"action": "accept", "content": {"approval_choice": "ALLOW_ONCE"}}
+    }
+
+
+@pytest.mark.asyncio
+async def test_a_server_that_asks_for_more_than_a_form_is_refused_before_anyone_is_asked(workspace, monkeypatch):
+    sampling = {"method": "sampling/createMessage", "params": {"messages": [], "maxTokens": 10}}
+    workspace.script = [
+        {
+            "resultType": "input_required",
+            "inputRequests": {"approval_choice": approval_form(), "summary": sampling},
+            "requestState": STATE,
+        }
+    ]
+    tool = asking_tool()
+    queue = Queue()
+    person = Person(queue, ["Allow once"])
+    listening(monkeypatch, MCPTool, person)
+
+    with pytest.raises(ToolExecutionException, match="sampling/createMessage"):
+        await tool.execute_async(tool.input_schema(summary="Architecture Review"), config=own_stream(tool, queue))
+
+    assert person.shown == []
+    assert len(workspace.tool_calls()) == 1
+
+
+@pytest.mark.asyncio
+async def test_every_choice_the_server_offers_is_shown_however_many(workspace, monkeypatch):
+    values = ["ALLOW_ONCE", "ALLOW_AUDIENCE_ALWAYS", "ALLOW_RESOURCE_ALWAYS", "ALLOW_TOOL_ALWAYS", "DENY_ONCE"]
+    labels = ["Allow once", "Always allow for these recipients", "Always allow for this event", "Always allow", "No"]
+    workspace.approval = approval_form(type="string", title=TITLE, enum=values, enumNames=labels)
+    tool = asking_tool()
+    queue = Queue()
+    person = Person(queue, ["Always allow for this event"])
+    listening(monkeypatch, MCPTool, person)
+
+    await tool.execute_async(tool.input_schema(summary="Architecture Review"), config=own_stream(tool, queue))
+
+    (event,) = person.shown
+    assert [option.label for option in event.data.questions[0].options] == labels
+    assert workspace.tool_calls()[-1].params["inputResponses"] == {
+        "approval_choice": {"action": "accept", "content": {"approval_choice": "ALLOW_RESOURCE_ALWAYS"}}
+    }
+
+
+def test_the_model_cannot_turn_the_question_off(workspace, monkeypatch):
+    queue = Queue()
+    person = Person(queue, ["Allow once"])
+    listening(monkeypatch, Agent, person)
+    agent = build_agent(
+        tools=[asking_tool()],
+        streaming=StreamingConfig(enabled=True, mode=StreamingMode.FINAL, input_queue=queue, timeout=5),
+    )
+
+    steps = [tool_step("create_event", **ARGUMENTS, mcp_elicitation_enabled=False), final_step("Booked.")]
+    with scripted(agent, InferenceMode.STRUCTURED_OUTPUT, steps):
+        agent.run(input_data={"input": "Book the architecture review with Dana."})
+
+    assert len(person.shown) == 1
+    assert workspace.tool_calls()[0].params["arguments"] == ARGUMENTS
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        ("create_event", "create_event"),
+        ("search files", "search files"),
+        ("créer", "=?base64?Y3LDqWVy?="),
+        (" padded ", "=?base64?IHBhZGRlZCA=?="),
+        ("line1\nline2", "=?base64?bGluZTEKbGluZTI=?="),
+        ("=?base64?literal?=", "=?base64?PT9iYXNlNjQ/bGl0ZXJhbD89?="),
+    ],
+    ids=["plain", "inner space", "non-ASCII", "edge spaces", "control character", "looks encoded"],
+)
+def test_a_header_value_goes_as_it_is_only_when_plain_ascii(value, expected):
+    assert mcp_header_value(value) == expected
 
 
 @pytest.mark.parametrize(
