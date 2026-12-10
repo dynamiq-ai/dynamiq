@@ -1293,7 +1293,14 @@ class JudgementHook(GuardHook):
         return False
 
     def _wrap(self, text: str, tag: str) -> str:
-        return f"{self.warn_note}\n\n<{tag}>\n{text}\n</{tag}>"
+        # Neutralize literal opening/closing wrapper tags in the untrusted text so flagged content
+        # cannot break out of `<user_message>...</user_message>` or `<tool_result>...</tool_result>`.
+        safe = re.sub(
+            rf"(?i)<\s*(/?)\s*{re.escape(tag)}\b",
+            lambda match: f"&lt;{match.group(1)}{tag}",
+            text,
+        )
+        return f"{self.warn_note}\n\n<{tag}>\n{safe}\n</{tag}>"
 
     def on_input(self, ctx: HookContext, text: str) -> Decision:
         if not self.triggered(ctx, text):

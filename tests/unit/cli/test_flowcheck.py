@@ -672,6 +672,8 @@ def judgement_hook(**overrides) -> dict:
 def test_an_agent_with_a_judgement_hook_validates():
     assert errors_of(flow_with(agent(hooks=[judgement_hook()]))) == []
     assert errors_of(flow_with(agent(hooks=[judgement_hook(type="judgement")]))) == []
+    untyped_judge = {k: v for k, v in system_one_judge(id="jev", name="jev", model="jev-latest").items() if k != "type"}
+    assert errors_of(flow_with(agent(hooks=[judgement_hook(type="judgement", judge=untyped_judge)]))) == []
     blocking = judgement_hook(action="block", on=["input", "output"], on_violation="answer")
     assert errors_of(flow_with(agent(hooks=[blocking]))) == []
 
@@ -701,8 +703,11 @@ def test_a_judgement_hook_is_checked_as_the_sdk_loads_it():
 
 def test_the_judge_of_a_judgement_hook_needs_an_id_and_a_name_like_any_nested_node():
     for hook_type in ("dynamiq.nodes.agents.hooks.JudgementHook", "judgement"):
-        bad_judge = system_one_judge(id="", name="", streaming={"enabled": True, "event": "  "})
-        errors = errors_of(flow_with(agent(hooks=[judgement_hook(type=hook_type, judge=bad_judge)])))
-        assert [e for e in errors if "needs an `id`" in e], (hook_type, errors)
-        assert [e for e in errors if "needs a `name`" in e], (hook_type, errors)
-        assert [e for e in errors if "streaming.event is blank" in e], (hook_type, errors)
+        for include_type in (True, False):
+            bad_judge = system_one_judge(id="", name="", streaming={"enabled": True, "event": "  "})
+            if not include_type:
+                bad_judge.pop("type")
+            errors = errors_of(flow_with(agent(hooks=[judgement_hook(type=hook_type, judge=bad_judge)])))
+            assert [e for e in errors if "needs an `id`" in e], (hook_type, include_type, errors)
+            assert [e for e in errors if "needs a `name`" in e], (hook_type, include_type, errors)
+            assert [e for e in errors if "streaming.event is blank" in e], (hook_type, include_type, errors)

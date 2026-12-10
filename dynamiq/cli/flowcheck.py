@@ -624,9 +624,19 @@ def nested_nodes(node: dict, label):
     """
     for key, value in node.items():
         for index, item in enumerate(value if isinstance(value, list) else [value]):
-            if not isinstance(item, dict) or not isinstance(item.get("type"), str):
+            if not isinstance(item, dict):
                 continue
-            if "." in item["type"]:
+            item_type = item.get("type")
+            if key == "judge" and not item_type and node.get("type") in JUDGEMENT_HOOK_TYPES:
+                # A judgement hook's judge defaults to System One when `type` is omitted.
+                item_label = f"{label} > {item.get('id') or item.get('name') or key}"
+                typed = {**item, "type": SYSTEM_ONE_TYPE}
+                yield item_label, typed
+                yield from nested_nodes(typed, item_label)
+                continue
+            if not isinstance(item_type, str):
+                continue
+            if "." in item_type:
                 place = f"{key}[{index}]" if isinstance(value, list) else key
                 item_label = f"{label} > {item.get('id') or item.get('name') or place}"
                 yield item_label, item
@@ -1398,7 +1408,7 @@ def check_judgement_hook(hook, where) -> list:
     judge = hook.get("judge")
     if not isinstance(judge, dict):
         errors.append(f"{where}: `judge` must be a {SYSTEM_ONE_TYPE!r} node object.")
-    elif judge.get("type") != SYSTEM_ONE_TYPE:
+    elif (judge.get("type") or SYSTEM_ONE_TYPE) != SYSTEM_ONE_TYPE:
         errors.append(f"{where}: `judge` must be a {SYSTEM_ONE_TYPE!r} node, got {judge.get('type')!r}.")
     else:
         errors.extend(
