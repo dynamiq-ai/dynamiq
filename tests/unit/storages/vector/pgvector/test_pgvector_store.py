@@ -104,3 +104,22 @@ def test_embedding_retrieval_rejects_non_numeric_embedding(monkeypatch, element)
     with pytest.raises(ValueError, match="only numbers"):
         store._embedding_retrieval([0.1, element])
     cursor.execute.assert_not_called()
+
+
+def test_a_store_reconnects_through_its_connection_keeping_its_tls(monkeypatch):
+    from dynamiq.connections import PostgreSQL
+    from dynamiq.connections.connections import PostgreSQLSSL
+
+    monkeypatch.setattr("dynamiq.storages.vector.pgvector.pgvector.register_vector", lambda conn: None)
+    first, second = MagicMock(closed=False), MagicMock(closed=False)
+    connect = MagicMock(side_effect=[first, second])
+    monkeypatch.setattr(PostgreSQL, "connect", connect)
+    plain = MagicMock(side_effect=AssertionError("reconnected without the connection's TLS settings"))
+    monkeypatch.setattr("dynamiq.storages.vector.pgvector.pgvector.psycopg.connect", plain)
+    connection = PostgreSQL(host="db", ssl=PostgreSQLSSL(mode="verify-full", root_cert="ca"))
+    store = PGVectorStore(connection=connection, table_name="docs", create_extension=False)
+    first.closed = True
+
+    with store._get_connection() as conn:
+        assert conn is second
+    assert connect.call_count == 2
