@@ -45,7 +45,7 @@ OPERATOR_INVERSE = {
     "not in": "in",
     "AND": "OR",
     "OR": "AND",
-    "NOT": "OR",
+    "NOT": "AND",
 }
 
 
@@ -73,7 +73,8 @@ def _invert_condition(filters: dict[str, Any]) -> dict[str, Any]:
         )
         raise VectorStoreFilterException(msg)
     inverted_condition["operator"] = OPERATOR_INVERSE[operator]
-    if "conditions" in filters:
+    # NOT means "not all of", so negating it gives back the AND of its untouched conditions.
+    if "conditions" in filters and operator != "NOT":
         inverted_condition["conditions"] = []
         for condition in filters["conditions"]:
             inverted_condition["conditions"].append(_invert_condition(condition))
@@ -117,7 +118,7 @@ def _parse_logical_condition(condition: dict[str, Any]) -> FilterReturn:
                 operands.append(_parse_comparison_condition(c))
         return LOGICAL_OPERATORS[operator](operands)
     elif operator == "NOT":
-        inverted_conditions = _invert_condition(condition)
+        inverted_conditions = _invert_condition({**condition, "operator": "AND"})
         return _parse_logical_condition(inverted_conditions)
     else:
         msg = f"Unknown logical operator '{operator}'"

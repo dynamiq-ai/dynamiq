@@ -96,11 +96,11 @@ def test_execute_builds_request_and_parses_documents(retriever):
     assert result["documents"][0].score == 0.9
     assert result["content"] == (
         "--- Retrieved Source 1 ---\n"
-        "Metadata:\nScore: 0.9\ntitle: A\n\n"
+        "Metadata:\nScore: 0.9\nTitle: A\n\n"
         "Content:\nDoc one\n"
         "--- End Source 1 ---\n\n"
         "--- Retrieved Source 2 ---\n"
-        "Metadata:\nScore: 0.7\ntitle: B\n\n"
+        "Metadata:\nScore: 0.7\nTitle: B\n\n"
         "Content:\nDoc two\n"
         "--- End Source 2 ---"
     )
@@ -114,7 +114,68 @@ def test_metadata_fields_none_emits_all_metadata(retriever):
     result = retriever.execute(DynamiqKnowledgebaseVectorSearchInputSchema(query="q"), RunnableConfig(callbacks=[]))
 
     assert "embedding: [0.1]" in result["content"]
-    assert "title: A" in result["content"]
+    assert "Title: A" in result["content"]
+
+
+def test_default_fields_label_source_provider_metadata(retriever):
+    metadata = {
+        "dynamiq_item_source_provider_title": "Onboarding guide",
+        "dynamiq_item_source_provider_url": "https://acme.atlassian.net/wiki/spaces/HR/pages/1",
+        "dynamiq_item_source_provider_modified_at": "2026-11-02T10:00:00Z",
+        "h1": "Onboarding",
+        "h2": "First week",
+        "dynamiq_item_id": "item-1",
+        "dynamiq_acl": ["user:1"],
+    }
+    payload = {"data": [{"content": "Meet your buddy.", "metadata": metadata, "score": 0.8}]}
+    retriever.client.request.return_value = _mock_response(payload)
+
+    result = retriever.execute(DynamiqKnowledgebaseVectorSearchInputSchema(query="q"), RunnableConfig(callbacks=[]))
+
+    assert result["content"] == (
+        "--- Retrieved Source 1 ---\n"
+        "Metadata:\nScore: 0.8\n"
+        "Title: Onboarding guide\n"
+        "URL: https://acme.atlassian.net/wiki/spaces/HR/pages/1\n"
+        "Modified: 2026-11-02T10:00:00Z\n"
+        "Section: Onboarding > First week\n\n"
+        "Content:\nMeet your buddy.\n"
+        "--- End Source 1 ---"
+    )
+
+
+def test_equal_title_and_provider_title_are_shown_once(retriever):
+    metadata = {
+        "title": "Guide",
+        "dynamiq_item_source_provider_title": "Guide",
+        "dynamiq_item_source_provider_name": "Guide",
+        "url": "https://x/1",
+        "dynamiq_item_source_provider_url": "https://x/1",
+    }
+    payload = {"data": [{"content": "c", "metadata": metadata}]}
+    retriever.client.request.return_value = _mock_response(payload)
+
+    result = retriever.execute(DynamiqKnowledgebaseVectorSearchInputSchema(query="q"), RunnableConfig(callbacks=[]))
+
+    assert "Metadata:\nTitle: Guide\nURL: https://x/1\n\n" in result["content"]
+
+
+def test_explicit_metadata_fields_keep_custom_keys(retriever):
+    # A saved workflow with its own allowlist: custom keys are shown as is, and `title` picks up
+    # the provider title when the chunk has none.
+    retriever.metadata_fields = ["title", "department"]
+    metadata = {
+        "dynamiq_item_source_provider_title": "Guide",
+        "dynamiq_item_source_provider_url": "https://x/1",
+        "department": "HR",
+        "h1": "Intro",
+    }
+    payload = {"data": [{"content": "c", "metadata": metadata}]}
+    retriever.client.request.return_value = _mock_response(payload)
+
+    result = retriever.execute(DynamiqKnowledgebaseVectorSearchInputSchema(query="q"), RunnableConfig(callbacks=[]))
+
+    assert "Metadata:\nTitle: Guide\ndepartment: HR\n\n" in result["content"]
 
 
 def test_execute_uses_node_defaults_for_limit(retriever):
