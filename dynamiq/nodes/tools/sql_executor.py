@@ -326,6 +326,83 @@ def _describe_limited(dialect: _Dialect, limits: _Limits) -> str:
     )
 
 
+# The descriptions 0.74 and 0.75 gave the executor, which a node they saved still carries in its YAML.
+_RELEASED_DESCRIPTIONS = (
+    """Executes SQL queries on multiple database systems including PostgreSQL,
+MySQL, Snowflake, and AWS Redshift.
+
+Key Capabilities:
+- Full SQL operations: SELECT, INSERT, UPDATE, DELETE, DDL
+- Multi-database support with automatic connection handling
+- Complex query execution with joins, aggregations, subqueries
+- Automatic result formatting and error handling
+
+Usage Strategy:
+- Use parameterized queries with placeholders instead of string concatenation
+- Use specific columns instead of SELECT * for performance
+- Include LIMIT clauses for large datasets
+- Leverage database-specific features for optimization
+- Handle transactions appropriately for data modifications
+
+Parameter Guide:
+- query: SQL statement with placeholders to execute (required)
+- parameters: dict or list of values to bind to query placeholders (recommended for security)
+- Database connection configured at tool initialization
+
+Examples:
+- {"query": "SELECT name, email FROM users WHERE status = %s LIMIT 10", "parameters": ["active"]}
+- {"query": "SELECT department, COUNT(*) FROM employees GROUP BY department"}
+- {"query": "INSERT INTO products (name, price) VALUES (%s, %s)", "parameters": ["Widget", 29.99]}""",
+    """Runs a query on Google BigQuery and returns the result rows.
+
+Rules:
+- Write BigQuery Standard SQL (GoogleSQL), and name each table in full, in backticks: `project.dataset.table`.
+- A dry run first checks how many bytes the query would read, and a query over the limit is refused: select only
+  the columns needed, filter on partition columns, and avoid SELECT *.
+- Only the first rows of a large result come back: aggregate (COUNT, SUM, AVG with GROUP BY) and add LIMIT rather than
+  reading raw rows.
+- Only SELECT statements run. Anything else is refused: INSERT, UPDATE, DELETE, MERGE, DDL, and scripts of
+  several statements.
+
+Exploring the data:
+- Datasets: SELECT schema_name FROM `project`.`region-us`.INFORMATION_SCHEMA.SCHEMATA (with the datasets' region)
+- Tables: SELECT table_name, table_type FROM `project.dataset`.INFORMATION_SCHEMA.TABLES
+- Columns: SELECT column_name, data_type FROM `project.dataset`.INFORMATION_SCHEMA.COLUMNS WHERE table_name = 'orders'
+
+Parameter Guide:
+- query: the SQL to run (required)
+- parameters: values to bind, a dict for @name placeholders or a list for ? placeholders. Bind strings, numbers
+  and booleans; write lists and NULL (IS NULL to compare) into the query.
+
+Examples:
+- {"query": "SELECT status, COUNT(*) AS orders FROM `shop.sales.orders` GROUP BY status ORDER BY orders DESC"}
+- {"query": "SELECT name FROM `shop.crm.users` WHERE country = @country LIMIT 50", "parameters": {"country": "DE"}}""",
+    """Runs a query on Google BigQuery and returns the result rows.
+
+Rules:
+- Write BigQuery Standard SQL (GoogleSQL), and name each table in full, in backticks: `project.dataset.table`.
+- A dry run first checks how many bytes the query would read, and a query over the limit is refused: select only
+  the columns needed, filter on partition columns, and avoid SELECT *.
+- Only the first rows of a large result come back: aggregate (COUNT, SUM, AVG with GROUP BY) and add LIMIT rather than
+  reading raw rows.
+- Any statement runs, DML, DDL and scripts included.
+
+Exploring the data:
+- Datasets: SELECT schema_name FROM `project`.`region-us`.INFORMATION_SCHEMA.SCHEMATA (with the datasets' region)
+- Tables: SELECT table_name, table_type FROM `project.dataset`.INFORMATION_SCHEMA.TABLES
+- Columns: SELECT column_name, data_type FROM `project.dataset`.INFORMATION_SCHEMA.COLUMNS WHERE table_name = 'orders'
+
+Parameter Guide:
+- query: the SQL to run (required)
+- parameters: values to bind, a dict for @name placeholders or a list for ? placeholders. Bind strings, numbers
+  and booleans; write lists and NULL (IS NULL to compare) into the query.
+
+Examples:
+- {"query": "SELECT status, COUNT(*) AS orders FROM `shop.sales.orders` GROUP BY status ORDER BY orders DESC"}
+- {"query": "SELECT name FROM `shop.crm.users` WHERE country = @country LIMIT 50", "parameters": {"country": "DE"}}""",
+)
+
+
 @cache
 def _default_descriptions() -> frozenset[str]:
     """Every description the executor gives itself, which it may replace with another as its settings change."""
@@ -336,7 +413,8 @@ def _default_descriptions() -> frozenset[str]:
         for max_rows in (None, DEFAULT_MAX_ROWS)
         for timeout in (None, DEFAULT_QUERY_TIMEOUT_SECONDS)
     }
-    return frozenset({DESCRIPTION_SQL, DESCRIPTION_BIGQUERY, DESCRIPTION_BIGQUERY_WRITES_ALLOWED} | limited)
+    current = {DESCRIPTION_SQL, DESCRIPTION_BIGQUERY, DESCRIPTION_BIGQUERY_WRITES_ALLOWED}
+    return frozenset(current | limited | set(_RELEASED_DESCRIPTIONS))
 
 
 class OutputFileFormat(str, Enum):

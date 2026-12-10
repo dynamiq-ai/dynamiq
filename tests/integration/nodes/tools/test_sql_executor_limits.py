@@ -1,6 +1,7 @@
 """The SQL tool's limits on PostgreSQL, Redshift, MySQL and ClickHouse: what runs read-only, how many rows come back,
 when a query stops, and what an agent is told when one is refused."""
 
+import hashlib
 import re
 import threading
 import time
@@ -13,7 +14,7 @@ from dynamiq import Workflow
 from dynamiq.connections import AWSRedshift, ClickHouse, MySQL, PostgreSQL, Snowflake
 from dynamiq.connections.connections import SSHTunnel
 from dynamiq.nodes.agents.exceptions import ToolExecutionException
-from dynamiq.nodes.tools.sql_executor import SQLExecutor
+from dynamiq.nodes.tools.sql_executor import _RELEASED_DESCRIPTIONS, SQLExecutor
 
 PG = PostgreSQL(host="db.internal", database="shop", user="codex", password="pw")
 REDSHIFT = AWSRedshift(host="wh.internal", database="dev", user="codex", password="pw")
@@ -1926,6 +1927,27 @@ def test_a_description_dumped_by_an_earlier_release_is_replaced_but_ones_own_kep
     assert SQLExecutor(connection=CH, description="Query the events warehouse.").description == (
         "Query the events warehouse."
     )
+
+
+# The SHA-256 of DESCRIPTION_SQL, DESCRIPTION_BIGQUERY and DESCRIPTION_BIGQUERY_WRITES_ALLOWED as 0.74 and 0.75 have
+# them, so the copies kept of them can't drift from what those releases saved.
+RELEASED_DESCRIPTION_HASHES = (
+    "947103e3ff592a629d158b047aeb9f08d7bb3688e6bd1c750dee870a7bdc4174",
+    "9b68098e4b6790636451cda4e94c11737fb73854288e08e34325e61512cbd69f",
+    "bcbb32dbc1c61b50d304de512a300b971d25f5c39709b27c010b021b05f942e8",
+)
+
+
+def test_the_descriptions_kept_from_earlier_releases_are_the_ones_they_saved():
+    assert tuple(hashlib.sha256(d.encode()).hexdigest() for d in _RELEASED_DESCRIPTIONS) == RELEASED_DESCRIPTION_HASHES
+
+
+@pytest.mark.parametrize("released", _RELEASED_DESCRIPTIONS)
+@pytest.mark.parametrize("connection", [PG, CH])
+def test_a_description_saved_by_a_released_version_gives_way_to_this_ones(postgres, connection, released):
+    tool = SQLExecutor(connection=connection, writes_allowed=False, max_rows=1000, description=released)
+
+    assert tool.description == SQLExecutor(connection=connection, writes_allowed=False, max_rows=1000).description
 
 
 def test_agents_get_the_rows_as_text_with_what_was_left_out(postgres):

@@ -19,6 +19,7 @@ from dynamiq import Workflow
 from dynamiq.connections import BigQuery, BigQueryOAuth2, PostgreSQL
 from dynamiq.flows import Flow
 from dynamiq.nodes.tools.sql_executor import (
+    _RELEASED_DESCRIPTIONS,
     BIGQUERY_DEFAULT_MAXIMUM_BYTES_BILLED,
     DESCRIPTION_BIGQUERY,
     DESCRIPTION_BIGQUERY_WRITES_ALLOWED,
@@ -83,6 +84,14 @@ def connection():
             "token_uri": "https://oauth2.googleapis.com/token",
         },
     )
+
+
+@pytest.mark.parametrize("writes_allowed", [False, True])
+@pytest.mark.parametrize("released", _RELEASED_DESCRIPTIONS)
+def test_a_description_saved_by_a_released_version_gives_way_to_this_ones(client, connection, released, writes_allowed):
+    tool = SQLExecutor(connection=connection, writes_allowed=writes_allowed, description=released)
+
+    assert tool.description == (DESCRIPTION_BIGQUERY_WRITES_ALLOWED if writes_allowed else DESCRIPTION_BIGQUERY)
 
 
 def test_a_select_runs_with_the_default_limits(client, connection):
