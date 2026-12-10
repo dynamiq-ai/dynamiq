@@ -12,6 +12,7 @@ from pydantic import BaseModel, ConfigDict, Field, computed_field
 
 from dynamiq.connections.connections import BaseConnection
 from dynamiq.nodes.node import Node
+from dynamiq.sandboxes.exceptions import SandboxFileCollectionError
 from dynamiq.storages.file.base import FileInfo
 
 
@@ -203,8 +204,8 @@ class Sandbox(abc.ABC, BaseModel):
             List of BytesIO objects with name, description, and content_type attributes.
 
         Raises:
-            FileNotFoundError: If explicit ``file_paths`` were requested and any
-                of them could not be retrieved.
+            SandboxFileCollectionError: If explicit ``file_paths`` were requested and any
+                of them could not be retrieved. It carries the files that were.
         """
         file_paths_requested = bool(file_paths)
 
@@ -223,6 +224,7 @@ class Sandbox(abc.ABC, BaseModel):
             return []
 
         result_files: list[io.BytesIO] = []
+        failures: dict[str, Exception] = {}
         for file_path in file_paths:
             file_name = file_path.rsplit("/", 1)[-1] if "/" in file_path else file_path
             try:
@@ -237,10 +239,11 @@ class Sandbox(abc.ABC, BaseModel):
 
                 result_files.append(file_bytesio)
             except Exception as e:
-                if file_paths_requested:
-                    raise FileNotFoundError(f"Failed to download requested file '{file_path}': {e}") from e
+                failures[file_path] = e
                 logging.getLogger(__name__).warning(f"Failed to download file '{file_path}': {e}")
-                continue
+
+        if failures and file_paths_requested:
+            raise SandboxFileCollectionError(result_files, failures) from next(iter(failures.values()))
 
         return result_files
 

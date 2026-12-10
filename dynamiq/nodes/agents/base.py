@@ -117,6 +117,7 @@ from dynamiq.prompts import (
 )
 from dynamiq.runnables import RunnableConfig, RunnableResult, RunnableStatus
 from dynamiq.sandboxes.base import Sandbox, SandboxConfig
+from dynamiq.sandboxes.exceptions import SandboxFileCollectionError
 from dynamiq.skills.config import SkillsConfig
 from dynamiq.skills.registries.dynamiq import Dynamiq
 from dynamiq.skills.types import SkillMetadata
@@ -679,6 +680,10 @@ class Agent(AgentIterativeCheckpointMixin, Node):
             "system_prompt_manager": True,  # Runtime state container, not serializable
         }
 
+    @property
+    def to_dict_exclude_tracing_params(self) -> dict[str, bool]:
+        return super().to_dict_exclude_tracing_params | {"verbose": True}
+
     def to_dict(self, **kwargs) -> dict:
         """Converts the instance to a dictionary."""
         data = super().to_dict(**kwargs)
@@ -1171,6 +1176,13 @@ class Agent(AgentIterativeCheckpointMixin, Node):
             if self.sandbox_backend and requested_paths:
                 try:
                     sandbox_files = self.sandbox_backend.collect_files(file_paths=requested_paths)
+                except SandboxFileCollectionError as e:
+                    logger.error(f"Agent {self.name} - {self.id}: {e}")
+                    sandbox_files = e.files
+                    # The answer was written before the download and may say the files are attached.
+                    if isinstance(execution_result["content"], str) and self.response_format is None:
+                        names = ", ".join(path.rsplit("/", 1)[-1] for path in e.failed_paths)
+                        execution_result["content"] += f"\n\nThese files could not be retrieved: {names}"
                 except Exception as e:
                     logger.warning(f"Agent {self.name} - {self.id}: failed to collect files from sandbox: {e}")
                     sandbox_files = []

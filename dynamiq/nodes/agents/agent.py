@@ -299,6 +299,10 @@ class Agent(HistoryManagerMixin, BaseAgent):
     _last_llm_output: str = PrivateAttr(default="")
     _fixed_context_over_limit_warned: bool = PrivateAttr(default=False)
 
+    @property
+    def to_dict_exclude_tracing_params(self) -> dict[str, bool]:
+        return super().to_dict_exclude_tracing_params | {"format_schema": True}
+
     @field_validator("response_format", mode="before")
     @classmethod
     def _normalize_response_format(cls, v):
