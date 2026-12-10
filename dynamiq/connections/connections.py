@@ -1544,6 +1544,14 @@ class Daytona(BaseApiKeyConnection):
         return self._client
 
 
+class Floo(BaseApiKeyConnection):
+    api_key: str = Field(default_factory=partial(get_env_var, "FLOO_KEY"))
+    org_id: str | None = Field(default_factory=partial(get_env_var, "FLOO_ORG_ID", None))
+
+    def connect(self):
+        pass
+
+
 class HuggingFace(BaseApiKeyConnection):
     api_key: str = Field(default_factory=partial(get_env_var, "HUGGINGFACE_API_KEY"))
     url: str | None = Field(

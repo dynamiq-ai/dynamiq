@@ -52,6 +52,7 @@ OPTIONAL_DEPENDENCIES: dict[str, tuple[str, str]] = {
     "e2b": ("e2b", "sandboxes"),
     "e2b_code_interpreter": ("e2b-code-interpreter", "sandboxes"),
     "e2b_desktop": ("e2b-desktop", "sandboxes"),
+    "floo_sandbox": ("floo-sandbox", "sandboxes"),
     "google.api_core": ("google-cloud-aiplatform", "gcp"),
     "google.cloud.aiplatform": ("google-cloud-aiplatform", "gcp"),
     "google.cloud.aiplatform_v1": ("google-cloud-aiplatform", "gcp"),
