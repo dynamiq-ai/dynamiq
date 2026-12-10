@@ -531,6 +531,44 @@ def test_on_output_judgement_runs_after_pii_mask_and_before_pii_restore_regardle
         assert "4111 1111 1111 1111" not in sent
 
 
+def test_output_regex_hook_still_sees_pii_restored_values_with_and_without_judgement(system_one):
+    from dynamiq.nodes.agents.hooks import RegexHook
+
+    fake = system_one({"override_rules": 0.0})
+    regex_hook = RegexHook(patterns=[r"alice@example\.com"], on=["output"], action="mask", replacement="[BLOCKED]")
+    pii = PIIHook(on=["input", "output"], action="mask", restore_in_output=True)
+    judgement = make_hook(action="block", on=["output"])
+
+    for hooks in ([regex_hook, pii], [regex_hook, pii, judgement], [judgement, regex_hook, pii]):
+        fake.requests.clear()
+        runner = HookRunner(hooks)
+        ctx = HookContext(hooks=[(f"{i}:{h.display_name}", h) for i, h in enumerate(hooks)])
+        masked = runner.run(HookPoint.ON_INPUT, ctx, "Contact alice@example.com").value
+        final = runner.run(HookPoint.ON_OUTPUT, ctx, f"Sent to {masked}; cc bob@corp.com").value
+        assert final == "Sent to Contact [BLOCKED]; cc <EMAIL_2>"
+        if judgement in hooks:
+            assert len(fake.states) == 1
+            assert "alice@example.com" not in fake.states[0] and "bob@corp.com" not in fake.states[0]
+
+
+def test_a_pii_subclass_overriding_on_output_still_runs_alongside_judgement(system_one):
+    system_one({"override_rules": 0.0})
+    called = []
+
+    class CustomPII(PIIHook):
+        def on_output(self, ctx, answer):
+            called.append(answer)
+            return super().on_output(ctx, answer)
+
+    hooks = [CustomPII(on=["input", "output"], restore_in_output=True), make_hook(action="block", on=["output"])]
+    runner = HookRunner(hooks)
+    ctx = HookContext(hooks=[(f"{i}:{h.display_name}", h) for i, h in enumerate(hooks)])
+    masked = runner.run(HookPoint.ON_INPUT, ctx, "Contact alice@example.com").value
+    final = runner.run(HookPoint.ON_OUTPUT, ctx, f"Sent to {masked}").value
+    assert final == "Sent to Contact alice@example.com"
+    assert len(called) == 1
+
+
 def test_a_custom_hook_with_a_detector_node_keeps_component_init_and_tracing_redaction():
     from dynamiq.nodes.agents.hooks.builtin import GuardHook
 

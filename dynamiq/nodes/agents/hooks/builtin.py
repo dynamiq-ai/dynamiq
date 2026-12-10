@@ -939,10 +939,14 @@ class PIIHook(TextGuardHook):
         known = _issued_placeholders(ctx, self, callers=False)
         return list(dict.fromkeys(placeholder for placeholder in found if placeholder not in known))
 
+    @classmethod
+    def _output_phases(cls) -> tuple[str, str] | None:
+        return ("_on_output_mask", "_on_output_restore") if cls.on_output is PIIHook.on_output else None
+
     def _on_output_mask(self, ctx: HookContext, answer: Any) -> Decision:
         return self._screen(ctx, answer, "output") if "output" in self.on else ALLOW
 
-    def on_output_restore(self, ctx: HookContext, answer: Any) -> Decision:
+    def _on_output_restore(self, ctx: HookContext, answer: Any) -> Decision:
         if not self.restore_in_output:
             return ALLOW
         ctx.memory_transforms.append(lambda final: map_strings(final, lambda text: self._unrestore(ctx, text)))
@@ -956,7 +960,7 @@ class PIIHook(TextGuardHook):
             return decision
         if isinstance(decision, Modify):
             value = decision.value
-        restored = self.on_output_restore(ctx, value)
+        restored = self._on_output_restore(ctx, value)
         if isinstance(restored, Modify):
             value = restored.value
         return Modify(value) if value != answer else ALLOW
@@ -1250,7 +1254,9 @@ class JudgementHook(GuardHook):
         return {_RUN_POINTS[name] for name in self.on}
 
     def order(self, point: HookPoint) -> int:
-        return 1
+        # On input and tool results, run after masking hooks (order 0) so PII stays out of the judge.
+        # On output, run after PII output masking (order -2) and before PII restore (order 0).
+        return -1 if point == HookPoint.ON_OUTPUT else 1
 
     @property
     def enabled_questions(self) -> list[JudgementHookQuestion]:
