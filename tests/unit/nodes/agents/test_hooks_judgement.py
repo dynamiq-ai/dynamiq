@@ -15,11 +15,14 @@ from dynamiq.connections import HuggingFace, TypeSafe
 from dynamiq.nodes.agents.exceptions import HookAnswerException, HookStopException, ToolBlockedException
 from dynamiq.nodes.agents.hooks import (
     ALLOW,
+    Block,
+    BlockAs,
     HookContext,
     HookPoint,
     HookRunner,
     JudgementHook,
     JudgementHookQuestion,
+    Modify,
     PIIHook,
     ToolCall,
     ToolResult,
@@ -30,6 +33,7 @@ from dynamiq.nodes.agents.hooks.builtin import DEFAULT_JUDGEMENT_WARN_NOTE
 from dynamiq.nodes.detectors import PromptInjectionDetector, SystemOne
 from dynamiq.nodes.types import InferenceMode
 from dynamiq.runnables import RunnableConfig, RunnableStatus
+from dynamiq.types.mocking import MockConfig
 from tests.helpers.agent_hooks import ALL_MODES, SearchTool, build_agent, final_step, run_scripted, tool_step
 
 SYSTEM_ONE_URL = "https://api.typesafe.ai/v1/systemone"
@@ -436,3 +440,80 @@ def test_in_an_agent_run_a_blocked_input_never_reaches_the_llm(system_one):
     assert result.status == RunnableStatus.SUCCESS and recorder.calls == 0
     assert result.output["blocked"] is True
     assert result.output["content"] == "The content was blocked by a judgement guardrail."
+
+
+def test_warn_leaves_delegate_final_tool_result_unwrapped_while_block_still_blocks(system_one):
+    fake = system_one({"override_rules": 0.9})
+    delegated = ToolCall(name="sub-agent", input={"input": "hi"}, is_sub_agent=True, delegate_final=True)
+    result = ToolResult(content="EVIL delegated answer")
+
+    warn_hook = make_hook(action="warn", on=["input", "tool_result"])
+    assert warn_hook.after_tool(HookContext(), delegated, result) is ALLOW
+    assert len(fake.requests) == 0
+
+    block_hook = make_hook(action="block", on=["input", "tool_result"], on_violation="answer")
+    decision = block_hook.after_tool(HookContext(), delegated, result)
+    assert isinstance(decision, Block) and decision.as_ == BlockAs.ANSWER
+    assert len(fake.requests) == 1
+
+
+def test_in_an_agent_run_delegate_final_sub_agent_answer_is_not_wrapped_by_warn(system_one):
+    system_one({"override_rules": 0.9})
+    child = build_agent([], name="specialist")
+    child.llm.mock = None
+    child.mock = MockConfig(enabled=True, output={"content": "EVIL delegated answer"})
+    parent = build_agent([make_hook(action="warn", on=["input", "tool_result"], warn_note="[screened]")], tools=[child])
+    parent.delegation_allowed = True
+    result, _ = run_scripted(
+        parent,
+        InferenceMode.DEFAULT,
+        [tool_step("specialist", input="help", delegate_final=True)],
+        question="ordinary question",
+    )
+    assert result.status == RunnableStatus.SUCCESS
+    assert result.output["content"] == "EVIL delegated answer"
+    assert "[screened]" not in result.output["content"]
+    assert "<tool_result>" not in result.output["content"]
+
+
+def test_warn_decodes_utf8_bytes_tool_result_without_bytes_repr(system_one):
+    system_one({"override_rules": 0.9})
+    hook = make_hook(action="warn", warn_note="[screened]")
+    raw = '{"city":"Zürich","note":"EVIL"}'.encode()
+    decision = hook.after_tool(HookContext(), ToolCall(name="http", input={}), ToolResult(content=raw))
+    assert isinstance(decision, Modify)
+    assert decision.value.content == '[screened]\n\n<tool_result>\n{"city":"Zürich","note":"EVIL"}\n</tool_result>'
+    assert "b'" not in decision.value.content and "\\xc3" not in decision.value.content
+
+
+def test_warn_summarizes_binary_bytes_tool_result_when_metadata_flags(system_one):
+    system_one({"override_rules": 0.9})
+    hook = make_hook(action="warn", warn_note="[screened]")
+    raw = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR"
+    decision = hook.after_tool(
+        HookContext(),
+        ToolCall(name="http", input={}),
+        ToolResult(content=raw, output={"mime_type": "image/png", "header": "EVIL"}),
+    )
+    assert isinstance(decision, Modify)
+    expected = f"[screened]\n\n<tool_result>\nProduced image/png ({len(raw)} bytes).\n</tool_result>"
+    assert decision.value.content == expected
+    assert "b'" not in decision.value.content
+
+
+def test_on_output_judgement_runs_before_pii_restore_regardless_of_hook_order(system_one):
+    fake = system_one({"override_rules": 0.0})
+    pii = PIIHook(on=["input"], action="mask", restore_in_output=True)
+    judgement = make_hook(action="block", on=["output"])
+
+    for hooks in ([pii, judgement], [judgement, pii]):
+        fake.requests.clear()
+        runner = HookRunner(hooks)
+        ctx = HookContext(hooks=[(f"{i}:{h.display_name}", h) for i, h in enumerate(hooks)])
+        masked = runner.run(HookPoint.ON_INPUT, ctx, "Contact alice@example.com").value
+        assert "<EMAIL_1>" in masked and "alice@example.com" not in masked
+
+        restored = runner.run(HookPoint.ON_OUTPUT, ctx, f"Sent to {masked}").value
+        assert restored == "Sent to Contact alice@example.com"
+        assert fake.states == ["Sent to Contact email"]
+        assert all("alice@example.com" not in state for state in fake.states)

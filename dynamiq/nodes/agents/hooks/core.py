@@ -153,6 +153,7 @@ class ToolCall:
     tool_id: str | None = None
     is_sub_agent: bool = False
     group: str | None = None  # the MCP server the tool belongs to
+    delegate_final: bool = False  # result goes straight to the user as the final answer
 
 
 @dataclass

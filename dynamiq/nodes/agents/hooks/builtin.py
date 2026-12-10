@@ -44,7 +44,7 @@ from dynamiq.nodes.agents.hooks.core import (
     register_hook,
     sanitize_tool_name,
 )
-from dynamiq.nodes.agents.utils import decode_text_payload
+from dynamiq.nodes.agents.utils import _json_fallback, decode_text_payload, summarize_binary_tool_output
 from dynamiq.nodes.detectors import LlamaGuardDetector, PIIDetector, PromptInjectionDetector, SystemOne
 from dynamiq.nodes.detectors.prompt_injection_detector import split_windows
 from dynamiq.nodes.node import InputTransformer, Node, OutputTransformer
@@ -1080,7 +1080,9 @@ class PromptInjectionHook(GuardHook):
         return {_RUN_POINTS[name] for name in self.on}
 
     def order(self, point: HookPoint) -> int:
-        return 1
+        # On input and tool results, run after masking hooks (order 0) so PII stays out of the judge.
+        # On output, run before PIIHook restores the user's real values into the final answer.
+        return -1 if point == HookPoint.ON_OUTPUT else 1
 
     def detect(self, ctx: HookContext, text: str) -> bool:
         """Whether the detector flags ``text``. Override to plug in a detector that is not a node."""
@@ -1241,7 +1243,9 @@ class JudgementHook(GuardHook):
         return {_RUN_POINTS[name] for name in self.on}
 
     def order(self, point: HookPoint) -> int:
-        return 1
+        # On input and tool results, run after masking hooks (order 0) so PII stays out of the judge.
+        # On output, run before PIIHook restores the user's real values into the final answer.
+        return -1 if point == HookPoint.ON_OUTPUT else 1
 
     @property
     def enabled_questions(self) -> list[JudgementHookQuestion]:
@@ -1297,6 +1301,10 @@ class JudgementHook(GuardHook):
         return self.violation() if self.action == "block" else Modify(self._wrap(text, "user_message"))
 
     def after_tool(self, ctx: HookContext, call: ToolCall, result: ToolResult) -> Decision:
+        # A delegated sub-agent's result goes straight to the user as the final answer, with no parent
+        # model turn after it to read a screening note. Only block (or an on_output hook) applies there.
+        if self.action == "warn" and call.delegate_final:
+            return ALLOW
         if not self.triggered(ctx, result):
             return ALLOW
         if self.action == "block":
@@ -1304,8 +1312,13 @@ class JudgementHook(GuardHook):
         if result.content is None and result.error is not None:
             return Modify(ToolResult(content=None, output=result.output, error=self._wrap(result.error, "tool_result")))
         content = result.content
-        if not isinstance(content, str):
-            content = json.dumps(content, ensure_ascii=False, default=str)
+        if isinstance(content, (bytes, bytearray)):
+            decoded = decode_text_payload(content)
+            content = (
+                decoded if decoded is not None else summarize_binary_tool_output({**result.output, "content": content})
+            )
+        elif not isinstance(content, str):
+            content = json.dumps(content, ensure_ascii=False, default=_json_fallback)
         return Modify(ToolResult(content=self._wrap(content, "tool_result"), output=result.output, error=result.error))
 
     def on_output(self, ctx: HookContext, answer: Any) -> Decision:
