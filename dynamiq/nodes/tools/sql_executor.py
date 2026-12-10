@@ -84,6 +84,16 @@ _MYSQL_QUERY_INTERRUPTED = 1317
 _MYSQL_UNKNOWN_VARIABLE = 1193
 # The ClickHouse settings that hold a query to the limits.
 _CLICKHOUSE_LIMIT_SETTINGS = ("readonly", "max_execution_time", "timeout_overflow_mode", "limit")
+# The first words of the statements ClickHouse refuses the FORMAT clause after, which clickhouse-connect's stream puts
+# after every query but an INSERT, as 24.8 and 25.8 read them: GRANT, REVOKE, SET, USE, SYSTEM, MOVE, DELETE, UPDATE,
+# COMMIT and ROLLBACK always, and CREATE, ALTER, DROP and CHECK for a user, role, quota, profile, policy, function,
+# named collection, index or grant, and command() runs their other statements as well. KILL, OPTIMIZE and the rest
+# take the clause.
+_CLICKHOUSE_COMMANDS = frozenset(
+    "ALTER CHECK COMMIT CREATE DELETE DROP GRANT MOVE REVOKE ROLLBACK SET SYSTEM UPDATE USE".split()
+)
+# ClickHouse refuses the clause after a bare SHOW [ROW] POLICIES too, a read whose rows the limit setting still caps.
+_CLICKHOUSE_BARE_POLICIES = re.compile(r"\s*SHOW\s+(?:ROW\s+)?POLICIES\s*", re.IGNORECASE | re.ASCII)
 
 
 @dataclass(frozen=True)
@@ -798,7 +808,11 @@ class SQLExecutor(ConnectionNode):
         self, query: str, parameters: dict[str, Any] | list[Any] | None, limits: _Limits
     ) -> tuple[list[str], list[tuple]]:
         """Runs one statement on ClickHouse within the limits, and returns its columns and up to one row more than
-        the limit.
+        the limit. clickhouse-connect's stream sends a query with FORMAT Native after it, which ClickHouse refuses
+        after a statement such as GRANT, SET, SYSTEM or DELETE: so a statement that starts with one of them goes
+        through command(), with the same settings and kill. Its first word is read as the read-only check reads it,
+        so no read leaves the stream and its row limit but a bare SHOW [ROW] POLICIES, which ClickHouse refuses the
+        clause after too and still holds to the limit setting.
 
         Raises:
             ToolExecutionException: If the user may not set the time limit and its settings profile sets none: a
@@ -822,6 +836,10 @@ class SQLExecutor(ConnectionNode):
             killer.daemon = True
             killer.start()
         try:
+            if _first_word(
+                query, _CLICKHOUSE.hash_comments
+            ) in _CLICKHOUSE_COMMANDS or _CLICKHOUSE_BARE_POLICIES.fullmatch(query):
+                return _clickhouse_command_output(client.command(query, parameters=parameters, settings=settings))
             with ExitStack() as stack:
                 stream = stack.enter_context(
                     client.query_row_block_stream(
@@ -1510,6 +1528,19 @@ def _seconds(text: str) -> float | None:
     """A time limit in seconds, or None for one that holds none: 0, or none at all."""
     seconds = _number(text)
     return seconds if seconds is not None and seconds > 0 else None
+
+
+def _clickhouse_command_output(output: Any) -> tuple[list[str], list[tuple]]:
+    """What a ClickHouse command sent back, as columns and rows: none for a statement without a result set, or one
+    whose result set has no rows; else a column `result`, a row for each line, with a tab between a line's values.
+    clickhouse-connect sends back a number for a single value, and splits the rest at its tabs, lines and all."""
+    if isinstance(output, list):
+        output = "\t".join(output)
+    if isinstance(output, int):
+        return ["result"], [(output,)]
+    if isinstance(output, str) and output:
+        return ["result"], [(line,) for line in output.split("\n")]
+    return [], []
 
 
 def _kill_clickhouse_query(client: Any, query_id: str) -> None:

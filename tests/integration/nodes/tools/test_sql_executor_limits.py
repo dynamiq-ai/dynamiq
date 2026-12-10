@@ -298,7 +298,8 @@ class FakeMySQLCursor:
 
 
 class FakeClickHouse:
-    """A clickhouse-connect client: the settings its user may change, and the blocks of rows a query streams."""
+    """A clickhouse-connect client: the settings its user may change, the blocks of rows a query streams, and what a
+    command sends back."""
 
     SETTINGS = ("readonly", "max_execution_time", "timeout_overflow_mode", "limit")
 
@@ -313,7 +314,11 @@ class FakeClickHouse:
         profile=None,
         bounds=None,
         release=None,
+        command_result=None,
+        command_waits=False,
     ):
+        from clickhouse_connect.driver.summary import QuerySummary
+
         values = {"readonly": readonly} | (profile or {})
         # system.settings for the user: each setting's value, whether they may not change it, and the least and most
         # a constraint of their settings profile lets them change it to.
@@ -336,6 +341,11 @@ class FakeClickHouse:
         self.events: list[str] = []
         self.release = release
         self.closed = threading.Event()
+        # What a statement the stream can't send gets back: a summary, as for one without a result set, unless given.
+        self.command_result = QuerySummary() if command_result is None else command_result
+        self.command_calls: list[dict] = []
+        # Such a statement waits for a kill, if it is to, and then fails as the server's cancel does.
+        self.killed = threading.Event() if command_waits else None
 
     @contextmanager
     def query_row_block_stream(self, query, parameters=None, settings=None, query_formats=None):
@@ -353,9 +363,24 @@ class FakeClickHouse:
             self.events.append("closed")
             self.closed.set()
 
-    def command(self, command):
-        self.commands.append(command)
-        self.events.append(command)
+    def command(self, command, parameters=None, settings=None):
+        if settings is None:
+            # The executor's kill.
+            self.commands.append(command)
+            self.events.append(command)
+            if self.killed is not None:
+                self.killed.set()
+            return None
+        for name in settings:
+            if (setting := self.server_settings.get(name)) is not None and setting.readonly:
+                raise Exception(f"Setting {name} is readonly")
+        self.command_calls.append({"command": command, "parameters": parameters, "settings": settings})
+        if self.killed is not None:
+            assert self.killed.wait(5)
+            raise Exception("Code: 394. DB::Exception: Query was cancelled. (QUERY_WAS_CANCELLED)")
+        if self.error:
+            raise self.error
+        return self.command_result
 
     def query(self, query, parameters=None):
         from clickhouse_connect.driver.binding import bind_query
@@ -1463,6 +1488,132 @@ def test_clickhouse_writes_when_allowed_without_a_row_limit(clickhouse):
     settings = clickhouse.queries[0]["settings"]
     assert "readonly" not in settings and "limit" not in settings
     assert settings["max_execution_time"] == 60
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        "GRANT SELECT ON shop.orders TO analyst",
+        "REVOKE SELECT ON shop.orders FROM analyst",
+        "SET join_use_nulls = 1",
+        "USE shop",
+        "SYSTEM FLUSH LOGS",
+        "MOVE USER analyst TO local_directory",
+        "DELETE FROM shop.orders WHERE id = 1",
+        "UPDATE shop.orders SET status = 'shipped' WHERE id = 1",
+        "ROLLBACK",
+        "CREATE USER analyst IDENTIFIED WITH no_password",
+        "DROP ROW POLICY eu_only ON shop.orders",
+        "CHECK GRANT SELECT ON shop.orders",
+        "-- the analysts need it\nGRANT SELECT ON shop.orders TO analyst",
+        "/* nightly cleanup */ delete from shop.orders where id = 1",
+    ],
+)
+def test_clickhouse_sends_a_statement_that_takes_no_format_clause_as_a_command(clickhouse, query):
+    """clickhouse-connect's stream sends a query with FORMAT Native after it, which ClickHouse refuses after these as
+    a syntax error: they go through command(), within the same limits."""
+    result = run(CH, query, writes_allowed=True)
+
+    assert clickhouse.queries == []
+    [call] = clickhouse.command_calls
+    assert (call["command"], call["parameters"]) == (query, None)
+    assert {key: value for key, value in call["settings"].items() if key != "query_id"} == {
+        "max_execution_time": 60,
+        "timeout_overflow_mode": "throw",
+    }
+    assert result == {"content": [], "columns": [], "truncated": False}
+
+
+@pytest.mark.parametrize("query", ["SHOW ROW POLICIES", " show policies "])
+def test_clickhouse_sends_a_bare_show_policies_as_a_command_within_the_read_only_limits(clickhouse, query):
+    """A read ClickHouse refuses the FORMAT clause after too, whose rows the limit setting still caps."""
+    run(CH, query)
+
+    assert clickhouse.queries == []
+    [call] = clickhouse.command_calls
+    assert {key: value for key, value in call["settings"].items() if key != "query_id"} == {
+        "readonly": 1,
+        "max_execution_time": 60,
+        "timeout_overflow_mode": "throw",
+        "limit": 1001,
+    }
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        "KILL QUERY WHERE user = 'analyst'",
+        "SHOW ROW POLICIES ON shop.orders",
+        "OPTIMIZE TABLE shop.orders FINAL",
+        "TRUNCATE TABLE shop.orders",
+        "INSERT INTO shop.orders SELECT * FROM shop.staging",
+        # ClickHouse reads a comment inside a comment as part of it: a read, which a command would send back whole.
+        "/* /* */ GRANT */ SELECT number FROM numbers(100)",
+    ],
+)
+def test_clickhouse_streams_a_statement_that_takes_the_format_clause(clickhouse, query):
+    result = run(CH, query, writes_allowed=True, max_rows=3)
+
+    assert clickhouse.command_calls == []
+    assert [sent["query"] for sent in clickhouse.queries] == [query]
+    assert (result["truncated"], len(clickhouse.streamed)) == (True, 2)
+
+
+@pytest.mark.parametrize(
+    "query, returned, content",
+    [
+        # Neither a statement without a result set nor one whose result set has no rows returns a row.
+        ("GRANT SELECT ON shop.orders TO analyst", None, []),
+        ("CHECK TABLE shop.orders", "", []),
+        # Otherwise each line it sent back is a row, with a tab between the values of a line.
+        ("CHECK GRANT SELECT ON shop.orders", 1, [{"result": 1}]),
+        (
+            "CHECK TABLE shop.orders",
+            ["all_1_1_0", "1", "\nall_2_2_0", "1", ""],
+            [{"result": "all_1_1_0\t1\t"}, {"result": "all_2_2_0\t1\t"}],
+        ),
+        (
+            "SHOW ROW POLICIES",
+            "eu_only ON shop.orders\nus_only ON shop.orders",
+            [{"result": "eu_only ON shop.orders"}, {"result": "us_only ON shop.orders"}],
+        ),
+    ],
+)
+def test_clickhouse_returns_what_a_command_sends_back(mocker, query, returned, content):
+    fake = FakeClickHouse(command_result=returned)
+    mocker.patch("clickhouse_connect.get_client", return_value=fake)
+
+    result = run(CH, query, writes_allowed=not query.startswith("SHOW"))
+
+    assert result["content"] == content
+
+
+def test_clickhouse_names_the_time_limit_of_the_profile_that_stopped_a_command(mocker):
+    fake = FakeClickHouse(
+        fixed=("max_execution_time",),
+        profile={"max_execution_time": "30"},
+        error=Exception("Code: 159. DB::Exception: Timeout exceeded: elapsed 30.0 seconds. (TIMEOUT_EXCEEDED)"),
+    )
+    mocker.patch("clickhouse_connect.get_client", return_value=fake)
+
+    with pytest.raises(ToolExecutionException) as stopped:
+        run(CH, "SYSTEM SYNC REPLICA shop.orders", writes_allowed=True)
+
+    assert [call["command"] for call in fake.command_calls] == ["SYSTEM SYNC REPLICA shop.orders"]
+    assert "the query ran longer than 30 seconds and was stopped" in str(stopped.value)
+
+
+def test_clickhouse_kills_a_command_past_the_time_limit(mocker):
+    mocker.patch("dynamiq.nodes.tools.sql_executor._KILL_GRACE_SECONDS", 0)
+    fake = FakeClickHouse(command_waits=True)
+    mocker.patch("clickhouse_connect.get_client", return_value=fake)
+
+    with pytest.raises(ToolExecutionException) as stopped:
+        run(CH, "SYSTEM SYNC REPLICA shop.orders", writes_allowed=True, query_timeout_seconds=0.1)
+
+    query_id = fake.command_calls[0]["settings"]["query_id"]
+    assert fake.commands == [f"KILL QUERY WHERE query_id = '{query_id}' ASYNC"]
+    assert "the query ran longer than 0.1 seconds and was stopped" in str(stopped.value)
 
 
 def test_clickhouse_sends_no_setting_a_read_only_profile_fixes(mocker):
