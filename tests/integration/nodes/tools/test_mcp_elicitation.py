@@ -32,7 +32,7 @@ from dynamiq.runnables import RunnableConfig, RunnableStatus
 from dynamiq.runnables.base import NodeRunnableConfig
 from dynamiq.types.mocking import MockPolicy, RunMockConfig
 from dynamiq.types.streaming import InputStreamingTimeoutError, StreamingConfig, StreamingMode
-from tests.helpers.agent_hooks import build_agent, final_step, scripted, scripted_stateless, tool_step
+from tests.helpers.agent_hooks import build_agent, final_step, parallel_step, scripted, scripted_stateless, tool_step
 
 URL = "https://calendarmcp.example.com/mcp/v1"
 STATE = '{"elicitationId":"e-1","requestBinding":"b-1"}'
@@ -907,6 +907,30 @@ def test_an_agent_in_a_map_whose_items_turn_its_tools_asking_on_asks_under_its_i
     assert client.asked_ids == ["agent", "agent"]
     taken = [call.params["inputResponses"] for call in workspace.tool_calls() if "inputResponses" in call.params]
     assert taken == [{"approval_choice": ALLOWED_ONCE}] * 2
+
+
+@STREAM_PLACES
+def test_parallel_calls_to_a_tool_asking_on_its_own_stream_ask_under_its_id_one_at_a_time(
+    workspace, monkeypatch, registered
+):
+    tool = asking_tool()
+    tool.is_parallel_execution_allowed = True
+    agent = build_agent(tools=[tool], parallel_tool_calls_enabled=True)
+    queue = Queue()
+    client = Client({tool.id: queue}, hold=0.1)
+    listening(monkeypatch, MCPTool, client)
+    calls = [("create_event", {"summary": summary}) for summary in SUMMARIES[:2]]
+    steps = [parallel_step(*calls), final_step("Booked.")]
+
+    with scripted(agent, InferenceMode.FUNCTION_CALLING, steps):
+        result = agent.run(input_data={"input": "Book both reviews."}, config=stream_of(tool, queue, registered))
+
+    # Each call runs a copy of the tool. A copy renamed for its call asked under an id nobody registered, and the
+    # person's answer never reached it.
+    assert result.status == RunnableStatus.SUCCESS
+    assert client.asked_ids == [tool.id, tool.id]
+    assert client.most_open == 1
+    assert answers_taken(workspace) == {summary: ALLOWED_ONCE for summary in SUMMARIES[:2]}
 
 
 def test_a_map_over_a_tool_that_asks_nobody_runs_each_item_under_an_id_of_its_own(workspace):
