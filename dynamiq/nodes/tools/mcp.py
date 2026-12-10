@@ -1,8 +1,13 @@
 import asyncio
 import base64
+import binascii
 import hashlib
+import io
 import json
 import keyword
+import mimetypes
+import os
+import re
 import threading
 import time
 import weakref
@@ -12,7 +17,7 @@ from dataclasses import field
 from enum import Enum
 from types import GenericAlias
 from typing import Any, ForwardRef, Literal, Union
-from urllib.parse import urlparse
+from urllib.parse import unquote, urlparse, urlsplit
 
 from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, create_model, model_validator
 
@@ -32,6 +37,7 @@ from dynamiq.nodes.tools.human_feedback import (
     Question,
     QuestionOption,
 )
+from dynamiq.nodes.tools.utils import sanitize_filename
 from dynamiq.runnables import RunnableConfig
 from dynamiq.types.cancellation import CanceledException, check_cancellation
 from dynamiq.types.mocking import MockConfig
@@ -42,6 +48,7 @@ from dynamiq.types.streaming import (
     StreamingEventMessage,
 )
 from dynamiq.utils import is_called_from_async_context
+from dynamiq.utils.files import MAX_TOOL_RESULT_FILES
 from dynamiq.utils.logger import logger
 
 try:  # Python 3.11+ exposes ExceptionGroup as a builtin
@@ -118,6 +125,151 @@ def rename_keys_recursive(data: dict[str, Any] | list[Any], key_map: dict[str, s
 def extract_text_from_mcp_content(content: list[Any]) -> str:
     """Join the text of the TextContent blocks in an MCP result's content list."""
     return "\n".join(block.text for block in content if getattr(block, "type", None) == "text")
+
+
+# Python's own table: the host's MIME database would give the same file another extension on another machine.
+_MIME_TYPES = mimetypes.MimeTypes()
+# A MIME type as RFC 6838 writes one, lowercased: a type and a subtype, each a letter or digit and up to 126 more.
+_MIME_TYPE = re.compile(r"[a-z0-9][a-z0-9!#$&^_.+-]{0,126}/[a-z0-9][a-z0-9!#$&^_.+-]{0,126}")
+# A result's files are decoded in memory, each beside its base64: one may hold 32 MiB, and all of them 64 MiB.
+_MAX_FILE_BYTES = 32 << 20
+_MAX_RESULT_BYTES = 64 << 20
+# The longest a tool's folder is: as long as a function name may be.
+_MAX_FOLDER_CHARS = 64
+# The most the model reads of each detail of a resource link: its name, its URI and its MIME type.
+_MAX_LINK_DETAIL_CHARS = 200
+
+
+def _content_type(mime_type: str | None, name: str) -> str:
+    """A resource's MIME type, lowercased and without its parameters. One that does not read as type/subtype counts
+    as none: the file's name decides, else application/octet-stream."""
+    mime_type = (mime_type or "").split(";", 1)[0].strip().lower()
+    if _MIME_TYPE.fullmatch(mime_type):
+        return mime_type
+    return _MIME_TYPES.guess_type(name)[0] or "application/octet-stream"
+
+
+def _extension(mime_type: str) -> str:
+    """A file extension for a MIME type: the table's, else its subtype's letters and digits, else .bin."""
+    known = _MIME_TYPES.guess_extension(mime_type)
+    if known:
+        return known
+    subtype = mime_type.partition("/")[2].split("+", 1)[0].removeprefix("x-")
+    letters = re.sub(r"[^a-z0-9]", "", subtype)
+    return f".{letters}" if letters else ".bin"
+
+
+def _uri_file_name(uri: Any) -> str:
+    """The last path segment of a URI, URL-decoded, as the base name ``sanitize_filename`` keeps of it."""
+    segment = unquote(urlsplit(str(uri)).path.rsplit("/", 1)[-1])
+    return sanitize_filename(re.split(r"[/\\]", segment)[-1])
+
+
+def _decoded_size(data: str) -> int:
+    """How many bytes base64 holds, read from its length alone."""
+    return len(data) * 3 // 4 - data[-2:].count("=")
+
+
+def _decode(data: str) -> bytes | None:
+    """The bytes of strict base64, whitespace aside; None for anything else."""
+    try:
+        return base64.b64decode(re.sub(r"\s+", "", data), validate=True)
+    except (binascii.Error, ValueError):
+        return None
+
+
+def _one_line(value: Any) -> str:
+    """A server's words as the model reads them within a line: each run of whitespace one space, and cut."""
+    return " ".join(str(value).split())[:_MAX_LINK_DETAIL_CHARS]
+
+
+def _text_of(block: Any) -> str | None:
+    """What the model reads of a block that carries no file: its text, a text resource's, or a resource link."""
+    kind = getattr(block, "type", None)
+    if kind == "text":
+        return block.text
+    if kind == "resource":
+        return getattr(block.resource, "text", None)
+    if kind == "resource_link":
+        size = f"{block.size} bytes" if block.size is not None else None
+        details = [_one_line(detail) for detail in (block.uri, block.mimeType, size) if detail is not None]
+        return f"Linked resource {_one_line(block.name)}: " + ", ".join(detail for detail in details if detail)
+    return None
+
+
+def _named_file(raw: bytes, mime_type: str | None, name: str, folder: str, number: int, taken: set[str]) -> io.BytesIO:
+    """A file for the files channel, in its tool's folder. Unnamed, it is named by the tool and its place among the
+    result's files; a name taken already gets that place as a suffix, or the next one free."""
+    content_type = _content_type(mime_type, name)
+    stem, extension = os.path.splitext(name) if name else (f"{folder}-{number}", _extension(content_type))
+    path, suffix = f"mcp/{folder}/{stem}{extension}", number
+    while path in taken:
+        path = f"mcp/{folder}/{stem}-{suffix}{extension}"
+        suffix += 1
+    taken.add(path)
+    file = io.BytesIO(raw)
+    file.name = path
+    file.content_type = content_type
+    return file
+
+
+def read_mcp_content(content: list[Any], tool_name: str) -> tuple[str, list[io.BytesIO], list[dict[str, Any]]]:
+    """Read an MCP result's content blocks.
+
+    Returns the text for the model (text blocks, text resources and a line for each resource link), the
+    images, audio and blob resources as files, and the blocks dumped as JSON values (a run's trace is written
+    as JSON) with each file's base64 replaced by its size. The files reach the events as files; the dump, which
+    ``raw_response`` keeps, holds no second copy of their bytes.
+
+    The files go in a folder of the tool's own, ``mcp/<tool>/``, never at the root of the workspace, where a
+    server could name a file the shell or Python runs; a blob resource is named by the last segment of its URI.
+    A file past 32 MiB, one that would take the result's files past 64 MiB, and one whose base64 is not valid
+    are left out undecoded, and the text says so. A result keeps its first 100 files: those after them are left out
+    undecoded too, and the text counts them.
+    """
+    folder = sanitize_tool_name(tool_name)[:_MAX_FOLDER_CHARS] or "mcp"
+    texts: list[str] = []
+    files: list[io.BytesIO] = []
+    dumped: list[dict[str, Any]] = []
+    taken: set[str] = set()
+    total = left_out = 0
+    for index, block in enumerate(content, start=1):
+        dump = block.model_dump(mode="json", exclude_none=True)
+        dumped.append(dump)
+        kind = getattr(block, "type", None)
+        resource = getattr(block, "resource", None)
+        if kind in ("image", "audio"):
+            holder, key, mime_type, name = dump, "data", block.mimeType, ""
+        elif kind == "resource" and getattr(resource, "blob", None) is not None:
+            holder, key, mime_type, name = dump["resource"], "blob", resource.mimeType, _uri_file_name(resource.uri)
+        else:
+            text = _text_of(block)
+            if text is not None:
+                texts.append(text)
+            continue
+        size = _decoded_size(holder[key])
+        if len(files) >= MAX_TOOL_RESULT_FILES:
+            holder[key] = f"<{size} bytes, left out>"
+            left_out += 1
+            continue
+        if size > _MAX_FILE_BYTES or total + size > _MAX_RESULT_BYTES:
+            holder[key] = f"<{size} bytes, too large>"
+            texts.append(
+                f"Content {index} ({kind}) is {size} bytes, past what a result may carry "
+                f"({_MAX_FILE_BYTES >> 20} MiB a file, {_MAX_RESULT_BYTES >> 20} MiB in all), and was left out."
+            )
+            continue
+        raw = _decode(holder[key])
+        holder[key] = "<not valid base64>" if raw is None else f"<{len(raw)} bytes>"
+        if raw is None:
+            texts.append(f"Content {index} ({kind}) is not valid base64 and was left out.")
+            continue
+        total += len(raw)
+        files.append(_named_file(raw, mime_type, name, folder, len(files) + 1, taken))
+    if left_out:
+        more = "1 more file was" if left_out == 1 else f"{left_out:,} more files were"
+        texts.append(f"{more} left out, past the {MAX_TOOL_RESULT_FILES} files a result may carry.")
+    return "\n".join(texts), files, dumped
 
 
 def get_json_schema_definitions(schema: dict[str, Any]) -> dict[str, Any]:
@@ -947,18 +1099,15 @@ class MCPTool(ConnectionNode):
             failure.retryable = not asked
             raise failure
 
-        raw_response = result.model_dump(exclude_none=True)
-
+        raw_response = result.model_dump(mode="json", exclude_none=True)
         if not self.is_optimized_for_agents:
-            content = raw_response
-        elif result.structuredContent is not None:
-            content = result.structuredContent
-        else:
-            content = extract_text_from_mcp_content(result.content)
+            return {"content": raw_response}
 
-        output = {"content": content}
-        if self.is_optimized_for_agents:
-            output["raw_response"] = raw_response
+        text, files, raw_response["content"] = read_mcp_content(result.content, self.name)
+        content = result.structuredContent if result.structuredContent is not None else text
+        output = {"content": content, "raw_response": raw_response}
+        if files:
+            output["files"] = files
         return output
 
     async def _call(self, arguments: dict[str, Any], headers: dict[str, Any] | None) -> Any:
