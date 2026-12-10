@@ -1,5 +1,7 @@
 from typing import TYPE_CHECKING, ClassVar
 
+from pydantic import field_validator
+
 from dynamiq.connections import Ollama as OllamaConnection
 from dynamiq.nodes.llms.base import BaseLLM, BaseLLMUsageData
 
@@ -14,12 +16,29 @@ class Ollama(BaseLLM):
     It supports both chat and completion endpoints through model prefixes.
 
     Attributes:
-        MODEL_PREFIX (ClassVar[str | None]): Optional model prefix, None to allow both ollama/ and ollama_chat/.
+        MODEL_PREFIX (ClassVar[str | None]): Default model prefix applied when neither ollama/ nor ollama_chat/ is set.
+        VALID_MODEL_PREFIXES (ClassVar[tuple[str, ...]]): Accepted Ollama model prefixes.
         connection (OllamaConnection | None): The connection to use for the Ollama LLM.
     """
 
     MODEL_PREFIX: ClassVar[str | None] = "ollama/"
+    VALID_MODEL_PREFIXES: ClassVar[tuple[str, ...]] = ("ollama/", "ollama_chat/")
     connection: OllamaConnection | None = None
+
+    @field_validator("model")
+    @classmethod
+    def set_model(cls, value: str | None) -> str:
+        """Set the model with the default prefix unless an Ollama prefix is already present.
+
+        Args:
+            value (str | None): The model value.
+
+        Returns:
+            str: The model value with an Ollama prefix.
+        """
+        if cls.MODEL_PREFIX is not None and not value.startswith(cls.VALID_MODEL_PREFIXES):
+            value = f"{cls.MODEL_PREFIX}{value}"
+        return value
 
     def __init__(self, **kwargs):
         """Initialize the Ollama LLM node.

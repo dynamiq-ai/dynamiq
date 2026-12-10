@@ -14,11 +14,12 @@ import uuid
 import pytest
 from litellm import ModelResponse
 
-from dynamiq import connections, prompts
+from dynamiq import Workflow, connections, prompts
+from dynamiq.flows import Flow
 from dynamiq.nodes.agents import Agent
 from dynamiq.nodes.agents.agent import default_cache_control
 from dynamiq.nodes.agents.utils import SummarizationConfig
-from dynamiq.nodes.llms import Anthropic, AnthropicCacheControl, Bedrock, BedrockCacheControl, OpenAI
+from dynamiq.nodes.llms import Anthropic, AnthropicCacheControl, Bedrock, BedrockCacheControl, OpenAI, OpenRouter
 from dynamiq.nodes.llms.base import FallbackConfig
 from dynamiq.nodes.tools.context_manager import ContextManagerTool
 from dynamiq.runnables import RunnableConfig
@@ -40,6 +41,16 @@ def _openai():
         model="gpt-4o-mini",
         connection=connections.OpenAI(id=str(uuid.uuid4()), api_key="fake-key"),
         prompt=prompts.Prompt(messages=[prompts.Message(role="user", content="{{input}}")]),
+    )
+
+
+def _openrouter(model="anthropic/claude-sonnet-5.5", **kwargs):
+    return OpenRouter(
+        name="TestLLM",
+        model=model,
+        connection=connections.OpenRouter(id=str(uuid.uuid4()), api_key="fake-key"),
+        prompt=prompts.Prompt(messages=[prompts.Message(role="user", content="{{input}}")]),
+        **kwargs,
     )
 
 
@@ -74,6 +85,18 @@ def test_explicit_none_still_gets_the_default():
 
 def test_caller_supplied_config_is_left_alone():
     assert default_cache_control(_anthropic(cache_control=AnthropicCacheControl(ttl="1h"))) is None
+
+
+@pytest.mark.parametrize("make", [_anthropic, _openrouter])
+def test_caller_supplied_breakpoints_are_left_alone(make, mock_llm_executor):
+    """Ours on top of three of the caller's would pass Anthropic's limit of four blocks."""
+    points = [{"location": "message", "index": i, "control": {"type": "ephemeral"}} for i in range(3)]
+    llm = make(cache_control_injection_points=points)
+
+    _run(llm)
+
+    assert llm.cache_control is None
+    assert _points(mock_llm_executor) == points
 
 
 def test_node_without_the_field_is_ignored():
@@ -162,6 +185,36 @@ def test_openai_agent_sends_no_breakpoints(mock_llm_executor):
     _run(_openai())
 
     assert _points(mock_llm_executor) is None
+
+
+def test_claude_through_openrouter_sends_both_breakpoints(mock_llm_executor):
+    """OpenRouter caches Claude only at explicit breakpoints, so without them every call paid full input price."""
+    _run(_openrouter())
+
+    assert _points(mock_llm_executor) == [
+        {"location": "message", "role": "system", "control": {"type": "ephemeral", "ttl": "5m"}},
+        {"location": "message", "index": -1, "control": {"type": "ephemeral", "ttl": "5m"}},
+    ]
+
+
+@pytest.mark.parametrize("model", ["openai/gpt-6.2-sol", "google/gemini-4-hydrogen", "deepseek/deepseek-v4.1-flash"])
+def test_other_models_through_openrouter_send_no_breakpoints(mock_llm_executor, model):
+    """OpenRouter's other providers cache prompts on their own."""
+    _run(_openrouter(model))
+
+    assert _points(mock_llm_executor) is None
+
+
+@pytest.mark.parametrize("model", ["openai/gpt-6.2-sol", "google/gemini-4-hydrogen", "deepseek/deepseek-v4.1-flash"])
+def test_an_explicit_config_is_sent_for_any_model_through_openrouter(mock_llm_executor, model):
+    """Set by the caller, the breakpoints go out as they do from the Anthropic and Bedrock nodes. OpenRouter accepted
+    them, on the system message and on a tool result, for GPT, Gemini, DeepSeek, GLM and Grok models."""
+    _run(_openrouter(model, cache_control=AnthropicCacheControl(ttl="1h")))
+
+    assert _points(mock_llm_executor) == [
+        {"location": "message", "role": "system", "control": {"type": "ephemeral", "ttl": "1h"}},
+        {"location": "message", "index": -1, "control": {"type": "ephemeral", "ttl": "1h"}},
+    ]
 
 
 def test_the_config_is_written_once_and_never_restored(mocker):
@@ -339,6 +392,23 @@ def test_caching_intent_survives_a_yaml_round_trip(kwargs, expected):
     # A *fresh* node: constructing the agent above already wrote the default onto its llm, so
     # reusing it would dump a config in every case and prove nothing about the unset one.
     assert _caches(_roundtrip(_anthropic(**kwargs))) is expected
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "expected"),
+    [({}, "5m"), ({"cache_control": False}, False), ({"cache_control": AnthropicCacheControl(ttl="1h")}, "1h")],
+    ids=["unset", "opted-out", "custom-config"],
+)
+def test_openrouter_caching_intent_survives_a_yaml_round_trip(tmp_path, kwargs, expected):
+    """A saved workflow restores the default config for a Claude model, the opt-out, or the caller's own TTL."""
+    saved, resaved = tmp_path / "saved.yaml", tmp_path / "resaved.yaml"
+    agent = Agent(name="a", id="agent_1", llm=_openrouter(**kwargs), tools=[])
+    Workflow(id="wf_1", flow=Flow(id="flow_1", nodes=[agent])).to_yaml_file(saved)
+    Workflow.from_yaml_file(str(saved), init_components=True).to_yaml_file(resaved)
+
+    control = Workflow.from_yaml_file(str(resaved), init_components=True).flow.nodes[0].llm.cache_control
+
+    assert (control.ttl if control else control) == expected
 
 
 def test_custom_ttl_survives_a_yaml_round_trip():

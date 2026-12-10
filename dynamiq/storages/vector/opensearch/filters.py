@@ -85,28 +85,8 @@ def _parse_logical_condition(condition: dict[str, Any], initial: bool = True) ->
     if operator == "AND":
         if _is_all_logical(conditions):
             if initial:
-                conditions = [_parse_logical_condition(c, initial=False) for c in conditions]
-                merged = {}
-                for d in conditions:
-                    for k, v in d.items():
-                        if k in merged:
-                            if isinstance(merged[k], list) and isinstance(v, list):
-                                merged[k].extend(v)
-                            elif isinstance(merged[k], dict) and isinstance(v, dict):
-                                for sub_k, sub_v in v.items():
-                                    if (
-                                        sub_k in merged[k]
-                                        and isinstance(merged[k][sub_k], list)
-                                        and isinstance(sub_v, list)
-                                    ):
-                                        merged[k][sub_k].extend(sub_v)
-                                    else:
-                                        merged[k][sub_k] = sub_v
-                            else:
-                                merged[k] = v
-                        else:
-                            merged[k] = v
-                return merged
+                # Each group stays its own `bool` clause: merging their keys would drop or loosen conditions.
+                return {"must": [{"bool": _parse_logical_condition(c, initial=False)} for c in conditions]}
             else:
                 msg = f"Logical conditions are only allowed at levels 0 and 1: {condition}"
                 raise VectorStoreFilterException(msg)
