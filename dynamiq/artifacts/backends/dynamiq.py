@@ -25,8 +25,13 @@ from dynamiq.connections import Dynamiq as DynamiqConnection
 from dynamiq.connections import HTTPMethod
 from dynamiq.utils.logger import logger
 
-# The platform keeps an artifact's latest 50 versions, so one page holds every version it has.
-_MAX_VERSIONS = 50
+# The platform keeps up to 200 versions of an artifact (dynamiq-ai/mono#1991) and lists them newest first, so one
+# page of 200 holds every version it has.
+_MAX_VERSIONS = 200
+
+# Text longer than this goes as an upload. The platform takes a JSON body of 26 MiB at most, and JSON escapes a
+# character as up to 12 bytes: a page within the 16 MiB a page may be, dense in non-ASCII text, would pass it.
+_MAX_JSON_CHARS = 1 << 20
 
 
 class Dynamiq(ArtifactBackend):
@@ -91,7 +96,7 @@ class Dynamiq(ArtifactBackend):
         entry_path: str | None = None,
         user_id: str | None = None,
     ) -> Artifact:
-        """Create an artifact: text kinds as JSON, everything else as an upload."""
+        """Create an artifact: text kinds as JSON, everything else, and long text, as an upload."""
         kind = ArtifactKind(kind)
         mime_type = mime_type or default_mime_type(kind, file_name)
         fields = {
@@ -102,14 +107,14 @@ class Dynamiq(ArtifactBackend):
             "kind": kind.value,
             "mime_type": mime_type,
         }
-        if isinstance(content, str) and kind in TEXT_KINDS:
+        if isinstance(content, str) and kind in TEXT_KINDS and len(content) <= _MAX_JSON_CHARS:
             data = self._request(HTTPMethod.POST, operation="create", json=_compact({**fields, "content": content}))
         else:
             data = self._request(
                 HTTPMethod.POST,
                 "/upload",
                 operation="create",
-                **_multipart({**fields, "entry_path": entry_path}, file_name, content, mime_type),
+                **_multipart({**fields, "entry_path": _entry_path(kind, entry_path)}, file_name, content, mime_type),
             )
         return self._to_artifact(data or {})
 
@@ -125,11 +130,11 @@ class Dynamiq(ArtifactBackend):
         if_match: str | None = None,
         user_id: str | None = None,
     ) -> Artifact:
-        """Add a version: text kinds as JSON, everything else as an upload."""
+        """Add a version: text kinds as JSON, everything else, and long text, as an upload."""
         artifact = self._fetch(artifact_id, operation="update", user_id=user_id)
         fields = {"name": name, "description": description, "mime_type": mime_type}
         headers = {"If-Match": f'"{if_match}"'} if if_match else None
-        if isinstance(content, str) and artifact.kind in TEXT_KINDS:
+        if isinstance(content, str) and artifact.kind in TEXT_KINDS and len(content) <= _MAX_JSON_CHARS:
             data = self._request(
                 HTTPMethod.POST,
                 f"/{artifact_id}/versions",
@@ -146,7 +151,7 @@ class Dynamiq(ArtifactBackend):
                 artifact_id=artifact_id,
                 headers=headers,
                 **_multipart(
-                    {**fields, "entry_path": entry_path},
+                    {**fields, "entry_path": _entry_path(artifact.kind, entry_path)},
                     artifact.file_name,
                     content,
                     mime_type or artifact.mime_type,
@@ -381,6 +386,11 @@ class Dynamiq(ArtifactBackend):
 def _compact(fields: dict[str, Any]) -> dict[str, Any]:
     """The fields that are set."""
     return {k: v for k, v in fields.items() if v is not None}
+
+
+def _entry_path(kind: ArtifactKind, entry_path: str | None) -> str | None:
+    """The page a bundle opens on. The platform refuses an upload of any other kind that names one."""
+    return entry_path if kind == ArtifactKind.BUNDLE else None
 
 
 def _multipart(fields: dict[str, Any], file_name: str, content: str | bytes, mime_type: str) -> dict[str, Any]:

@@ -2875,7 +2875,9 @@ class Agent(HistoryManagerMixin, BaseAgent):
                             f"Agent {self.name} - {self.id}: {len(parallel_group)} parallel tool calls "
                             f"queued across {max_workers} workers (max_parallel_tool_calls)."
                         )
-                    with ContextAwareThreadPoolExecutor(max_workers=max_workers) as executor:
+                    executor = ContextAwareThreadPoolExecutor(max_workers=max_workers)
+                    # The executor waits for every call before the group's file names are forgotten.
+                    with self._parallel_tool_calls(), executor:
                         future_map = {}
                         for tool_payload in parallel_group:
                             check_cancellation(config)

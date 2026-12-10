@@ -1,7 +1,11 @@
+import io
+import mimetypes
 import shlex
 import threading
 import time
-from typing import Any, ClassVar
+import uuid
+from pathlib import Path
+from typing import Any, BinaryIO, ClassVar
 
 from e2b.exceptions import RateLimitException as E2BRateLimitException
 from e2b.sandbox.commands.command_handle import CommandExitException
@@ -14,6 +18,7 @@ from dynamiq.nodes import Node
 from dynamiq.nodes.tools.code_interpreter import SandboxCreationErrorHandling
 from dynamiq.sandboxes.base import Sandbox, SandboxInfo, ShellCommandResult
 from dynamiq.sandboxes.exceptions import SandboxConnectionError
+from dynamiq.storages.file.base import FileInfo, StorageError
 from dynamiq.utils.logger import logger
 
 
@@ -405,7 +410,7 @@ class E2BSandbox(Sandbox):
     def upload_file(
         self,
         file_name: str,
-        content: bytes,
+        content: bytes | BinaryIO,
         destination_path: str | None = None,
         ensure_parent_dirs: bool = True,
     ) -> str:
@@ -417,7 +422,7 @@ class E2BSandbox(Sandbox):
 
         Args:
             file_name: Name of the file.
-            content: File content as bytes.
+            content: File content as bytes, or a binary file object, which E2B streams in chunks.
             destination_path: Optional destination path in sandbox. If None, uses base_path/file_name.
             ensure_parent_dirs: When True, run mkdir -p for the destination's parent before write.
 
@@ -445,6 +450,52 @@ class E2BSandbox(Sandbox):
         except Exception as e:
             logger.error(f"Failed to upload file {file_name}: {e}")
             raise
+
+    def store(
+        self,
+        file_path: str | Path,
+        content: str | bytes | BinaryIO,
+        content_type: str = None,
+        metadata: dict[str, Any] = None,
+        overwrite: bool = False,
+    ) -> FileInfo:
+        """Store a file in the sandbox, as ``Sandbox.store`` does, but stream a file on disk to it from where it
+        stands rather than read it into memory: a tool's file may be larger than the memory to spare.
+
+        Only a file on disk is streamed; a file already in memory gains nothing from streaming, so it goes as bytes,
+        which keep the request timeout. The SDK gives a streamed upload no timeout at all, and envd opens the path it
+        writes, which waits for good on a FIFO a command left there. So the stream goes to a random name beside the
+        destination and is then renamed over it: a rename replaces whatever stands there without opening it."""
+        if not (isinstance(content, io.BufferedReader) and isinstance(content.raw, io.FileIO)):
+            return super().store(file_path, content, content_type=content_type, metadata=metadata, overwrite=overwrite)
+
+        resolved_path = self._resolve_path(str(file_path))
+        folder, file_name = resolved_path.rsplit("/", 1)
+        start = content.tell()
+        size = content.seek(0, io.SEEK_END) - start
+        content.seek(start)
+        upload_path = f"{folder}/.{uuid.uuid4().hex}.upload"
+        try:
+            self.upload_file(file_name, content, destination_path=upload_path)
+        except Exception:
+            self.delete_file(upload_path)
+            raise
+        # -T: a directory at the destination fails the move instead of receiving the file.
+        moved = self.run_command_shell(f"mv -fT {shlex.quote(upload_path)} {shlex.quote(resolved_path)}")
+        if not moved.is_success:
+            self.delete_file(upload_path)
+            raise StorageError(
+                f"Failed to move the uploaded file to {resolved_path}: {(moved.error or moved.stderr or '').strip()}",
+                operation="store",
+                path=resolved_path,
+            )
+        return FileInfo(
+            name=file_name,
+            path=resolved_path,
+            size=size,
+            content_type=content_type or mimetypes.guess_type(file_name)[0] or "application/octet-stream",
+            metadata=metadata or {},
+        )
 
     def list_files(self, target_dir: str | None = None) -> list[str]:
         """List files in the E2B sandbox directory.

@@ -223,6 +223,15 @@ class TestFileStoreCheckpointRoundTrip:
         files = agent.to_checkpoint_state().file_store_state["files"]
         assert set(files) == {REPORT_PATH, IMAGE_PATH}
 
+    def test_the_outputs_the_agent_kept_whole_never_take_the_room_of_its_files(self, monkeypatch):
+        monkeypatch.setattr(agent_checkpoint, "MAX_CHECKPOINT_FILE_STORE_BYTES", 300)
+        agent = make_file_store_agent()
+        agent.file_store_backend.store(".tools/sql/call-1.txt", b"x" * 200)
+        agent.file_store_backend.store(IMAGE_PATH, IMAGE_CONTENT)  # 256 bytes: one of the two fits.
+
+        files = agent.to_checkpoint_state().file_store_state["files"]
+        assert set(files) == {IMAGE_PATH}
+
     def test_nothing_is_captured_when_no_file_fits(self, monkeypatch):
         monkeypatch.setattr(agent_checkpoint, "MAX_CHECKPOINT_FILE_STORE_BYTES", 10)
         agent = make_file_store_agent()

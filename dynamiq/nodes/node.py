@@ -550,7 +550,11 @@ class Node(BaseModel, Runnable, DryRunMixin, CheckpointNodeMixin, ABC):
     )
     is_output_persisted_in_sandbox_allowed: bool = Field(
         default=False,
-        description="Whether output persistence to sandbox is allowed when this node is used as an agent tool.",
+        description=(
+            "Whether a large output of this node, used as an agent tool, is saved to the agent's sandbox and shown "
+            "as a preview. An output the agent cuts is kept whole in its sandbox or file store either way, unless "
+            "the agent's tool_output_sandbox_persistence is turned off."
+        ),
     )
     action_type: ActionType | None = Field(default=None, description="Action type classification for streaming.")
 
