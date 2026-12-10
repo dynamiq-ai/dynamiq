@@ -172,6 +172,13 @@ class ReportTool(Node):
         ("/etc/escape.txt", "etc/escape.txt"),
         ("C:\\Users\\me\\chart.png", "Users/me/chart.png"),
         ("._agent/todos.json", "todos.json"),
+        (".profile", "profile"),
+        ("x/.bashrc", "x/bashrc"),
+        (".tools/out.txt", "tools/out.txt"),
+        ("a\u202e.png", "a.png"),
+        ("/home/user/data/orders.jsonl", "data/orders.jsonl"),
+        ("~/x.csv", "x.csv"),
+        ("/tmp/x", "tmp/x"),
     ],
 )
 def test_a_generated_file_is_saved_inside_the_sandbox_workspace(file_name, saved_as):

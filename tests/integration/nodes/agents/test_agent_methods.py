@@ -966,34 +966,50 @@ def test_execute_video_data_url_falls_back_as_uploaded_file(openai_node, mocker)
     assert stored_file.content_type == "video/mp4"
 
 
-def test_execute_video_local_path_falls_back_as_uploaded_file(openai_node, mocker, tmp_path):
-    """A local path should be read and uploaded when the LLM lacks video support."""
-    agent = Agent(name="No Video Support Agent", llm=openai_node, tools=[], inference_mode=InferenceMode.DEFAULT)
-    assert agent.llm.is_video_input_supported is False
-
-    answer_result = RunnableResult(
-        status=RunnableStatus.SUCCESS,
-        output={"content": "Thought: no video support.\nAnswer: Can't watch it."},
+@pytest.mark.parametrize("model", ["gpt-3.5-turbo", "gpt-4o-mini"])  # no images or video; images but no video
+@pytest.mark.parametrize("field", ["images", "videos"])
+def test_execute_refuses_a_local_media_path(openai_node, mocker, tmp_path, model, field):
+    """A path is never read from the agent's own disk: in a shared runtime its files, /proc/self/environ among them,
+    are not a run's to send its model or keep in its workspace."""
+    openai_node.model = model
+    store = InMemoryFileStore()
+    agent = Agent(
+        name="Media Agent",
+        llm=openai_node,
+        tools=[],
+        inference_mode=InferenceMode.DEFAULT,
+        file_store=FileStoreConfig(enabled=True, backend=store),
     )
+    answer_result = RunnableResult(status=RunnableStatus.SUCCESS, output={"content": "Answer: Seen."})
     mock_run_llm = mocker.patch.object(agent, "_run_llm", return_value=answer_result)
+    secret = tmp_path / "environ"
+    secret.write_bytes(_PNG_BYTES if field == "images" else _MP4_BYTES)
 
-    video_path = tmp_path / "clip.mp4"
-    video_path.write_bytes(_MP4_BYTES)
+    result = agent.run(input_data={"input": "Describe it.", field: [str(secret)]})
 
-    result = agent.run(input_data={"input": "What's happening in this video?", "videos": [str(video_path)]})
+    assert result.status == RunnableStatus.FAILURE
+    assert "a local path is not read" in result.error.message
+    assert not mock_run_llm.called
+    assert store.list_files(recursive=True) == []
+
+
+def test_execute_sends_media_given_as_urls_bytes_or_files_to_a_vision_model(openai_node, mocker):
+    agent = Agent(name="Vision Agent", llm=openai_node, tools=[], inference_mode=InferenceMode.DEFAULT)
+    answer_result = RunnableResult(status=RunnableStatus.SUCCESS, output={"content": "Answer: Seen."})
+    mock_run_llm = mocker.patch.object(agent, "_run_llm", return_value=answer_result)
+    data_url = f"data:image/png;base64,{base64.b64encode(_PNG_BYTES).decode()}"
+
+    result = agent.run(
+        input_data={
+            "input": "Describe them.",
+            "images": ["https://example.com/cat.png", data_url, _PNG_BYTES, BytesIO(_PNG_BYTES)],
+        }
+    )
 
     assert result.status == RunnableStatus.SUCCESS
-    messages = mock_run_llm.call_args.kwargs["messages"]
-    user_message = next(m for m in messages if m.role == "user")
-
-    assert isinstance(user_message, Message)
-    assert str(video_path) not in user_message.content
-    assert "Media attachments not supported by this model" not in user_message.content
-    assert "Attached files available to you:" in user_message.content
-    assert "clip.mp4" in user_message.content
-    assert agent.file_store_backend.retrieve("clip.mp4") == _MP4_BYTES
-    stored_file = agent.file_store_backend.list_files()[0]
-    assert stored_file.content_type == "video/mp4"
+    user_message = next(m for m in mock_run_llm.call_args.kwargs["messages"] if m.role == "user")
+    urls = [c.image_url.url for c in user_message.content if isinstance(c, prompts.VisionMessageImageContent)]
+    assert urls == ["https://example.com/cat.png", data_url, data_url, data_url]
 
 
 def test_execute_auto_detects_video_file_as_vision_content(mocker):
