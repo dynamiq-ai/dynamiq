@@ -88,8 +88,8 @@ def _parse_logical_condition(condition: dict[str, Any], initial: bool = True) ->
     if operator == "AND":
         if _is_all_logical(conditions):
             if initial:
-                conditions = [_parse_logical_condition(c, initial=False) for c in conditions]
-                return {k: v for d in conditions for k, v in d.items()}
+                # Each group stays its own `bool` clause: merging their keys would drop or loosen conditions.
+                return {"must": [{"bool": _parse_logical_condition(c, initial=False)} for c in conditions]}
             else:
                 msg = f"Logical conditions are only allowed at levels 0 and 1: {condition}"
                 raise VectorStoreFilterException(msg)
