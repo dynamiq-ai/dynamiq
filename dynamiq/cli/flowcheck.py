@@ -628,13 +628,6 @@ def nested_nodes(node: dict, label):
             if not isinstance(item, dict):
                 continue
             item_type = item.get("type")
-            if key == "judge" and not item_type and node.get("type") in JUDGEMENT_HOOK_TYPES:
-                # A judgement hook's judge defaults to System One when `type` is omitted.
-                item_label = f"{label} > {item.get('id') or item.get('name') or key}"
-                typed = {**item, "type": SYSTEM_ONE_TYPE}
-                yield item_label, typed
-                yield from nested_nodes(typed, item_label)
-                continue
             if not isinstance(item_type, str):
                 continue
             if "." in item_type:
@@ -1356,6 +1349,9 @@ def check_judgement(node, label) -> list:
             errors.append(f"{where}: type {kind!r} is not one of {', '.join(QUESTION_TYPES)}.")
         if not str(question.get("instructions") or "").strip():
             errors.append(f"{where} has no `instructions`.")
+        threshold = question.get("threshold")
+        if threshold is not None and not (_is_number(threshold) and 0 <= threshold <= 1):
+            errors.append(f"{where}: threshold {threshold!r} is not a number between 0 and 1.")
         if kind in ("choice", "score"):
             limit, what = (MAX_CHOICE_OPTIONS, "option") if kind == "choice" else (MAX_SCORE_LEVELS, "level")
             a_what = f"{'an' if what == 'option' else 'a'} {what}"
@@ -1418,7 +1414,7 @@ def check_judgement_hook(hook, where) -> list:
     judge = hook.get("judge")
     if not isinstance(judge, dict):
         errors.append(f"{where}: `judge` must be a {SYSTEM_ONE_TYPE!r} node object.")
-    elif (judge.get("type") or SYSTEM_ONE_TYPE) != SYSTEM_ONE_TYPE:
+    elif judge.get("type") != SYSTEM_ONE_TYPE:
         errors.append(f"{where}: `judge` must be a {SYSTEM_ONE_TYPE!r} node, got {judge.get('type')!r}.")
     else:
         errors.extend(

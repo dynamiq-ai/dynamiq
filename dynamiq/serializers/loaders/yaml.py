@@ -597,9 +597,9 @@ class WorkflowYAMLLoader:
     @classmethod
     def get_hooks_with_initialized_nodes(cls, hooks_data: Any, **kwargs) -> Any:
         """Pass agent hook configs through untouched (their ``type`` is a hook's, not a node's), except for the
-        nodes a hook embeds, in the fields its class lists in ``embedded_node_fields``: a node config there is built
-        like any nested node, taking the type the class gives in ``embedded_node_types`` when it names none. In the
-        earlier ``kind`` form of a ``detector`` the ``connection`` reference is resolved to the workflow connection."""
+        nodes a hook embeds, in the fields its class lists in ``embedded_node_fields``: a node config there, with its
+        ``type``, is built like any nested node. In the earlier ``kind`` form of a ``detector`` the ``connection``
+        reference is resolved to the workflow connection."""
         if not isinstance(hooks_data, list):
             return hooks_data
         resolved = []
@@ -608,9 +608,6 @@ class WorkflowYAMLLoader:
                 hook_class = cls.get_hook_class(hook_data.get("type"))
                 for field_name in hook_class.embedded_node_fields:
                     node_data = hook_data.get(field_name)
-                    default_type = hook_class.embedded_node_types.get(field_name)
-                    if default_type and isinstance(node_data, dict) and not node_data.get("type"):
-                        node_data = {"type": default_type, **node_data}
                     if isinstance(node_data, dict) and cls.is_node_type(node_data.get("type")):
                         node = cls.get_updated_node_init_data_with_initialized_nodes({field_name: node_data}, **kwargs)
                         hook_data = {**hook_data, field_name: node[field_name]}

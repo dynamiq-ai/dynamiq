@@ -282,8 +282,6 @@ class Hook(BaseModel):
         embedded_node_fields: Class attribute. The fields that hold a node (a detector, a judge): the agent sets
             them up with its own components and serializes them as nodes. ``detector`` unless a hook class says
             otherwise.
-        embedded_node_types: Class attribute. The node ``type`` an embedded node's config defaults to when it sets
-            none, by field.
     """
 
     model_config = ConfigDict(extra="forbid")
@@ -297,7 +295,6 @@ class Hook(BaseModel):
     hook_type: ClassVar[str | None] = None
     screens_context: ClassVar[bool] = False
     embedded_node_fields: ClassVar[tuple[str, ...]] = ("detector",)
-    embedded_node_types: ClassVar[dict[str, str]] = {}
 
     @model_serializer(mode="wrap")
     def _serialize_with_type(self, handler):

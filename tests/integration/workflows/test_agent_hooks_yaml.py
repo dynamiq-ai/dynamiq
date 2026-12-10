@@ -2,6 +2,7 @@
 
 import json
 import os
+from typing import ClassVar
 
 import pytest
 import yaml
@@ -384,16 +385,13 @@ def test_a_missing_judge_connection_names_the_connection(tmp_path):
             WorkflowYAMLLoader.load(file_path=path, connection_manager=cm, init_components=True)
 
 
-def test_a_yaml_judge_without_type_defaults_to_system_one(tmp_path):
+def test_a_yaml_judge_must_name_its_type(tmp_path):
     no_type_yaml = JUDGEMENT_YAML.replace("          type: dynamiq.nodes.detectors.SystemOne\n", "")
     path = os.path.join(tmp_path, "no_judge_type.yaml")
     with open(path, "w") as f:
         f.write(no_type_yaml)
-    workflow = Workflow.from_yaml_file(path, init_components=True)
-    hook = workflow.flow.nodes[0].hooks[0]
-    assert isinstance(hook, JudgementHook) and isinstance(hook.judge, SystemOne)
-    assert hook.judge.connection.api_key == "ts-key" and hook.judge.model == "jev-latest"
-    assert not hook.judge.is_postponed_component_init and hook.judge.client is not None
+    with pytest.raises(WorkflowYAMLLoaderException, match="set its `type`"):
+        Workflow.from_yaml_file(path, init_components=True)
 
 
 class JudgedBy(Hook):
@@ -403,7 +401,7 @@ class JudgedBy(Hook):
 
 
 def test_the_loader_builds_only_the_nodes_a_hook_class_embeds(tmp_path):
-    assert Hook.embedded_node_fields == ("detector",) and Hook.embedded_node_types == {}
+    assert Hook.embedded_node_fields == ("detector",)
     custom = JUDGEMENT_YAML.replace(
         "      - type: judgement\n", f"      - type: {JudgedBy.__module__}.JudgedBy\n"
     ).split("        action: block")[0]
@@ -411,6 +409,25 @@ def test_the_loader_builds_only_the_nodes_a_hook_class_embeds(tmp_path):
     hook = load_yaml(tmp_path, text=custom).flow.nodes[0].hooks[0]
     assert isinstance(hook, JudgedBy)
     assert hook.judge["type"] == "dynamiq.nodes.detectors.SystemOne" and hook.judge["connection"] == "typesafe"
+
+
+class ClassifiedBy(Hook):
+    """A Python hook that embeds a node of its own under another field name."""
+
+    classifier: SystemOne
+    embedded_node_fields: ClassVar[tuple[str, ...]] = ("classifier",)
+
+
+def test_a_custom_hook_node_field_resolves_its_connection_reference(tmp_path):
+    custom = (
+        JUDGEMENT_YAML.replace("      - type: judgement\n", f"      - type: {ClassifiedBy.__module__}.ClassifiedBy\n")
+        .replace("        judge:\n", "        classifier:\n")
+        .split("        action: block")[0]
+    )
+    custom += "flows:\n  f:\n    nodes: [agent]\nworkflows:\n  w:\n    flow: f\n"
+    hook = load_yaml(tmp_path, text=custom).flow.nodes[0].hooks[0]
+    assert isinstance(hook, ClassifiedBy) and isinstance(hook.classifier, SystemOne)
+    assert hook.classifier.connection.api_key == "ts-key"
 
 
 def test_a_judgement_hook_on_a_nested_agent_round_trips_with_its_connection_hoisted(tmp_path):

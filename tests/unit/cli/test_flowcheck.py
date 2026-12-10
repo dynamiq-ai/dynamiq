@@ -395,7 +395,7 @@ def test_a_judgement_node_is_checked_the_way_the_platform_checks_it():
             judgement(
                 judge={"type": "dynamiq.nodes.tools.Python"},
                 questions=[
-                    {"id": "q1", "name": "is urgent", "type": "maybe", "instructions": " "},
+                    {"id": "q1", "name": "is urgent", "type": "maybe", "instructions": " ", "threshold": 2},
                     {
                         "id": "q2",
                         "name": "anger",
@@ -431,6 +431,7 @@ def test_a_judgement_node_is_checked_the_way_the_platform_checks_it():
         "question 'anger' needs between 2 and 255 options, got 1",
         "question names used more than once: anger",
         "noul_threshold 1.5 is not a number between 0 and 1",
+        "question 'is urgent': threshold 2 is not a number between 0 and 1",
     ):
         assert [e for e in found if fragment in e], fragment
 
@@ -672,8 +673,6 @@ def judgement_hook(**overrides) -> dict:
 def test_an_agent_with_a_judgement_hook_validates():
     assert errors_of(flow_with(agent(hooks=[judgement_hook()]))) == []
     assert errors_of(flow_with(agent(hooks=[judgement_hook(type="judgement")]))) == []
-    untyped_judge = {k: v for k, v in system_one_judge(id="jev", name="jev", model="jev-latest").items() if k != "type"}
-    assert errors_of(flow_with(agent(hooks=[judgement_hook(type="judgement", judge=untyped_judge)]))) == []
     blocking = judgement_hook(action="block", on=["input", "output"], on_violation="answer")
     assert errors_of(flow_with(agent(hooks=[blocking]))) == []
 
@@ -683,6 +682,10 @@ def test_a_judgement_hook_is_checked_as_the_sdk_loads_it():
     cases = [
         (judgement_hook(judge=None), "`judge` must be a 'dynamiq.nodes.detectors.SystemOne' node object"),
         (judgement_hook(judge=llm_judge()), "`judge` must be a 'dynamiq.nodes.detectors.SystemOne' node, got"),
+        (
+            judgement_hook(judge={k: v for k, v in system_one_judge().items() if k != "type"}),
+            "`judge` must be a 'dynamiq.nodes.detectors.SystemOne' node, got None",
+        ),
         (judgement_hook(judge=system_one_judge(connection="typesafe")), "judge: connection 'typesafe' is not"),
         (judgement_hook(questions=[]), "has no `questions`"),
         (judgement_hook(questions=[questions[0], {**questions[1], "name": "reveal_internals"}]), "more than once"),
@@ -710,14 +713,11 @@ def test_a_judgement_hook_is_checked_as_the_sdk_loads_it():
 
 def test_the_judge_of_a_judgement_hook_needs_an_id_and_a_name_like_any_nested_node():
     for hook_type in ("dynamiq.nodes.agents.hooks.JudgementHook", "judgement"):
-        for include_type in (True, False):
-            bad_judge = system_one_judge(id="", name="", streaming={"enabled": True, "event": "  "})
-            if not include_type:
-                bad_judge.pop("type")
-            errors = errors_of(flow_with(agent(hooks=[judgement_hook(type=hook_type, judge=bad_judge)])))
-            assert [e for e in errors if "needs an `id`" in e], (hook_type, include_type, errors)
-            assert [e for e in errors if "needs a `name`" in e], (hook_type, include_type, errors)
-            assert [e for e in errors if "streaming.event is blank" in e], (hook_type, include_type, errors)
+        bad_judge = system_one_judge(id="", name="", streaming={"enabled": True, "event": "  "})
+        errors = errors_of(flow_with(agent(hooks=[judgement_hook(type=hook_type, judge=bad_judge)])))
+        assert [e for e in errors if "needs an `id`" in e], (hook_type, errors)
+        assert [e for e in errors if "needs a `name`" in e], (hook_type, errors)
+        assert [e for e in errors if "streaming.event is blank" in e], (hook_type, errors)
 
 
 def test_a_judgement_hook_on_an_agent_inside_another_node_is_checked():
@@ -734,5 +734,6 @@ def test_a_judgement_hook_on_an_agent_inside_another_node_is_checked():
 def test_the_judgement_hook_rules_match_the_sdk():
     from dynamiq.nodes.agents.hooks.builtin import _SYSTEM_ONE_TYPE, SYSTEM_ONE_STATE_MAX_CHARS, JudgementHook
 
-    assert flowcheck.SYSTEM_ONE_TYPE == _SYSTEM_ONE_TYPE == JudgementHook.embedded_node_types["judge"]
+    assert flowcheck.SYSTEM_ONE_TYPE == _SYSTEM_ONE_TYPE
+    assert JudgementHook.embedded_node_fields == ("judge",)
     assert flowcheck.SYSTEM_ONE_MAX_CHARS == SYSTEM_ONE_STATE_MAX_CHARS

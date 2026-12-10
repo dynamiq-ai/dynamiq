@@ -44,7 +44,7 @@ from dynamiq.nodes.agents.hooks.core import (
     register_hook,
     sanitize_tool_name,
 )
-from dynamiq.nodes.agents.utils import _json_fallback, decode_text_payload, summarize_binary_tool_output
+from dynamiq.nodes.agents.utils import decode_text_payload, tool_output_text
 from dynamiq.nodes.detectors import LlamaGuardDetector, PIIDetector, PromptInjectionDetector, SystemOne
 from dynamiq.nodes.detectors.prompt_injection_detector import split_windows
 from dynamiq.nodes.detectors.system_one import SYSTEM_ONE_STATE_MAX_TOKENS
@@ -437,14 +437,6 @@ def _detection_text(text: str, issued: Collection[str]) -> str:
     injection."""
     text = _sub_issued(text, issued, lambda match: match.group("label").replace("_", " ").lower())
     return _ZERO_WIDTH.sub("", unicodedata.normalize("NFKC", _untag(text)))
-
-
-def _screening_windows(ctx: HookContext, hook: Hook, value: Any, max_chars: int) -> Iterator[str]:
-    """All the text of ``value`` joined and normalized for a detector or judge, in windows of at most ``max_chars``
-    that overlap by ``BATCH_OVERLAP_RATIO``, so that a request one window cuts is whole in the next."""
-    joined = "\n".join(part for part in iter_strings(value) if part)
-    if text := _detection_text(joined, _issued_placeholders(ctx, hook)):
-        yield from split_windows(text, max_chars, int(max_chars * BATCH_OVERLAP_RATIO))
 
 
 def _neutralize_tag(text: str, tag: str) -> str:
@@ -1071,8 +1063,38 @@ def build_detector_node(data: dict) -> Node:
     )["detector"]
 
 
+class NodeScreeningHook(GuardHook):
+    """A guard that screens the text the agent reads or answers with a node: the user's input (and the run input's
+    ``context``), tool results and, where a subclass allows it, the answer. The node sees the text after the
+    masking hooks (``pii``) ran, whatever the order of the list, in windows of at most ``max_chars``.
+
+    Attributes:
+        on: The points screened, by name.
+        max_chars: The longest text sent to the node in one call.
+    """
+
+    on: list[RunPoint] = Field(default_factory=lambda: ["input", "tool_result"], min_length=1)
+    max_chars: int = Field(default=20000, gt=0, description="The longest text sent to the node in one call.")
+
+    screens_context: ClassVar[bool] = True
+
+    def points(self) -> set[HookPoint]:
+        return {_RUN_POINTS[name] for name in self.on}
+
+    def order(self, point: HookPoint) -> int:
+        # After the masking hooks (order 0), so the node never reads what they hide.
+        return 1
+
+    def _batches(self, ctx: HookContext, value: Any) -> Iterator[str]:
+        """All the text of ``value`` joined and normalized for the node, in windows of at most ``max_chars`` that
+        overlap by ``BATCH_OVERLAP_RATIO``, so that a request one window cuts is whole in the next."""
+        joined = "\n".join(part for part in iter_strings(value) if part)
+        if text := _detection_text(joined, _issued_placeholders(ctx, self)):
+            yield from split_windows(text, self.max_chars, int(self.max_chars * BATCH_OVERLAP_RATIO))
+
+
 @register_hook("prompt_injection")
-class PromptInjectionHook(GuardHook):
+class PromptInjectionHook(NodeScreeningHook):
     """Check the user's input and tool results (failed calls included) with a detector node.
 
     ``detector`` is written as a node config, like an agent's ``llm``: ``type`` is the node
@@ -1086,9 +1108,10 @@ class PromptInjectionHook(GuardHook):
 
     message: str = "Potential prompt injection detected; the content was withheld."
     detector: Annotated[Node, _DetectorNodeSchema]
-    on: list[Literal["input", "tool_result"]] = Field(default_factory=lambda: ["input", "tool_result"], min_length=1)
-    max_chars: int = Field(default=20000, gt=0, description="The longest text sent to the detector in one call.")
-    screens_context: ClassVar[bool] = True
+    # Narrower than the base's points: a detector screens what the agent reads, not its answer.
+    on: list[Literal["input", "tool_result"]] = Field(  # pyright: ignore[reportIncompatibleVariableOverride]
+        default_factory=lambda: ["input", "tool_result"], min_length=1
+    )
     embedded_node_fields: ClassVar[tuple[str, ...]] = ("detector",)
 
     @field_validator("detector", mode="before")
@@ -1112,12 +1135,6 @@ class PromptInjectionHook(GuardHook):
     def _dump_detector(self, detector: Node) -> dict:
         return detector.to_dict()
 
-    def points(self) -> set[HookPoint]:
-        return {_RUN_POINTS[name] for name in self.on}
-
-    def order(self, point: HookPoint) -> int:
-        return 1
-
     def detect(self, ctx: HookContext, text: str) -> bool:
         """Whether the detector flags ``text``. Override to plug in a detector that is not a node."""
         config = ctx.config or RunnableConfig(callbacks=[])
@@ -1134,9 +1151,6 @@ class PromptInjectionHook(GuardHook):
         if output.get("is_safe") is not None:
             return output["is_safe"] is False
         raise ValueError(f"detector output has no verdict (prompt_detected, is_detected or is_safe): {sorted(output)}")
-
-    def _batches(self, ctx: HookContext, value: Any) -> Iterator[str]:
-        return _screening_windows(ctx, self, value, self.max_chars)
 
     def on_input(self, ctx: HookContext, text: str) -> Decision:
         return self.violation() if any(self.detect(ctx, batch) for batch in self._batches(ctx, text)) else ALLOW
@@ -1169,19 +1183,8 @@ SYSTEM_ONE_STATE_MAX_CHARS = SYSTEM_ONE_STATE_MAX_TOKENS * CHARS_PER_TOKEN
 
 
 class JudgementHookQuestion(JudgementQuestion):
-    """A yes/no question a ``judgement`` hook asks about each text it screens.
-
-    Attributes:
-        threshold: The probability of a yes at or above which the question flags the text; unset, the hook's
-            ``noul_threshold`` applies.
-    """
-
-    threshold: float | None = Field(
-        default=None,
-        ge=0.0,
-        le=1.0,
-        description="Probability of a yes at or above which this question flags the text; unset, the hook's applies.",
-    )
+    """A yes/no question a ``judgement`` hook asks about each text it screens. It flags the text when its
+    probability of a yes is at or above its ``threshold``; unset, the hook's ``noul_threshold`` applies."""
 
     @field_validator("type")
     @classmethod
@@ -1201,8 +1204,9 @@ class _JudgeNodeSchema:
 
 def build_judge_node(data: dict) -> SystemOne:
     """A ``SystemOne`` judge from its config, built as the YAML loader builds a node. ``connection`` is an inline
-    config or a connection instance; ``type`` defaults to ``SystemOne``."""
-    data = {"type": _SYSTEM_ONE_TYPE, **data}
+    config or a connection instance."""
+    if data.get("type") != _SYSTEM_ONE_TYPE:
+        raise ValueError(f"judge must be a {_SYSTEM_ONE_TYPE} (set its `type`), got {data.get('type')!r}")
     node = build_detector_node(data)
     if not isinstance(node, SystemOne):
         raise ValueError(f"judge must be a {_SYSTEM_ONE_TYPE}, got {type(node).__name__}")
@@ -1210,7 +1214,7 @@ def build_judge_node(data: dict) -> SystemOne:
 
 
 @register_hook("judgement")
-class JudgementHook(GuardHook):
+class JudgementHook(NodeScreeningHook):
     """Ask a System One judge yes/no questions about the user's input, tool results (failed calls included) or the
     answer, and warn the agent or block when they flag it.
 
@@ -1238,7 +1242,6 @@ class JudgementHook(GuardHook):
     questions: list[JudgementHookQuestion] = Field(
         min_length=1, description="Yes/no questions asked about each screened text; their names are unique."
     )
-    on: list[RunPoint] = Field(default_factory=lambda: ["input", "tool_result"], min_length=1)
     action: Literal["warn", "block"] = Field(
         default="warn",
         description="`warn` wraps a flagged text in `warn_note` for the agent; `block` refuses it per `on_violation`.",
@@ -1268,9 +1271,7 @@ class JudgementHook(GuardHook):
         description="The longest text sent to the judge in one call; System One reads at most 128,000 characters.",
     )
 
-    screens_context: ClassVar[bool] = True
     embedded_node_fields: ClassVar[tuple[str, ...]] = ("judge",)
-    embedded_node_types: ClassVar[dict[str, str]] = {"judge": _SYSTEM_ONE_TYPE}
 
     @field_validator("judge", mode="before")
     @classmethod
@@ -1296,20 +1297,15 @@ class JudgementHook(GuardHook):
             raise ValueError("judgement hook cannot warn on `output`: use `action: block` to screen the answer")
         return self
 
-    def points(self) -> set[HookPoint]:
-        return {_RUN_POINTS[name] for name in self.on}
-
-    def order(self, point: HookPoint) -> int:
-        return 1
-
     @property
     def enabled_questions(self) -> list[JudgementHookQuestion]:
         return [question for question in self.questions if question.enabled]
 
     def flagged_questions(self, ctx: HookContext, text: str) -> set[str]:
-        """The names of the enabled questions whose probability of a yes reaches their threshold for ``text``.
-        Raises ``RuntimeError`` when the judge fails and ``ValueError`` when it leaves a question unanswered, so that
-        ``on_error`` decides, and ``CanceledException`` when the run is canceled."""
+        """The names of the enabled questions the judge decides yes for ``text``: those whose probability of a yes
+        reaches their ``threshold``, or ``noul_threshold``. Raises ``RuntimeError`` when the judge fails and
+        ``ValueError`` when it leaves a question undecided, so that ``on_error`` decides, and ``CanceledException``
+        when the run is canceled."""
         questions = self.enabled_questions
         judgement = Judgement(
             name=self.display_name, judge=self.judge, questions=questions, noul_threshold=self.noul_threshold
@@ -1325,19 +1321,10 @@ class JudgementHook(GuardHook):
             raise CanceledException()
         if result.status != RunnableStatus.SUCCESS:
             raise RuntimeError(f"judge failed: {result.error.message if result.error else result.status}")
-        answers = (result.output or {}).get("answers") or {}
-        flagged = set()
-        for question in questions:
-            answer = answers.get(question.name)
-            if not isinstance(answer, dict) or answer.get("probability") is None:
-                raise ValueError(f"judge returned no probability for {question.name!r}")
-            threshold = question.threshold if question.threshold is not None else self.noul_threshold
-            if float(answer["probability"]) >= threshold:
-                flagged.add(question.name)
-        return flagged
-
-    def _batches(self, ctx: HookContext, value: Any) -> Iterator[str]:
-        return _screening_windows(ctx, self, value, self.max_chars)
+        decisions = (result.output or {}).get("decisions") or {}
+        if missing := [question.name for question in questions if not isinstance(decisions.get(question.name), bool)]:
+            raise ValueError(f"judge returned no decision for {', '.join(map(repr, missing))}")
+        return {question.name for question in questions if decisions[question.name]}
 
     def triggered(self, ctx: HookContext, value: Any) -> bool:
         """Whether ``value`` is flagged: with ``match: any`` one question flagging a window is enough; with
@@ -1374,14 +1361,8 @@ class JudgementHook(GuardHook):
             return self.violation()
         if result.content is None and result.error is not None:
             return Modify(ToolResult(content=None, output=result.output, error=self._wrap(result.error, "tool_result")))
-        content = result.content
-        if isinstance(content, (bytes, bytearray)):
-            decoded = decode_text_payload(content)
-            content = (
-                decoded if decoded is not None else summarize_binary_tool_output({**result.output, "content": content})
-            )
-        elif not isinstance(content, str):
-            content = json.dumps(content, ensure_ascii=False, default=_json_fallback)
+        # Rendered as the agent renders an unflagged result, so the model reads the same text inside the tag.
+        content = tool_output_text({**result.output, "content": result.content})
         return Modify(ToolResult(content=self._wrap(content, "tool_result"), output=result.output, error=result.error))
 
     def on_output(self, ctx: HookContext, answer: Any) -> Decision:
