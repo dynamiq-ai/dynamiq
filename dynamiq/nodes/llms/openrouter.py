@@ -1,6 +1,7 @@
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 from dynamiq.connections import OpenRouter as OpenRouterConnection
+from dynamiq.nodes.llms.anthropic import AnthropicCacheControl, apply_anthropic_cache_control
 from dynamiq.nodes.llms.base import BaseLLM
 from dynamiq.runnables import RunnableConfig
 from dynamiq.utils.litellm import on_litellm_import
@@ -64,11 +65,16 @@ class OpenRouter(BaseLLM):
 
     Attributes:
         connection (OpenRouterConnection): The connection to use for the OpenRouter LLM.
+        cache_control (AnthropicCacheControl | Literal[False] | None): Prompt caching breakpoints, sent for any
+            model once set. Claude models cache only at explicit breakpoints, so with ``None`` (the default) an
+            :class:`Agent` sets them for a Claude model; the other providers OpenRouter routes to cache prompts on
+            their own. ``False`` opts out.
         MODEL_PREFIX (str): The prefix for the OpenRouter provider.
     """
 
     connection: OpenRouterConnection
     MODEL_PREFIX = "openrouter/"
+    cache_control: AnthropicCacheControl | Literal[False] | None = None
 
     def __init__(self, **kwargs):
         """Initialize the OpenRouter LLM node.
@@ -79,6 +85,11 @@ class OpenRouter(BaseLLM):
         if kwargs.get("client") is None and kwargs.get("connection") is None:
             kwargs["connection"] = OpenRouterConnection()
         super().__init__(**kwargs)
+
+    def update_completion_params(self, params: dict[str, Any]) -> dict[str, Any]:
+        """Attach the node's prompt caching breakpoints to completion params."""
+        params = super().update_completion_params(params)
+        return apply_anthropic_cache_control(params, self.cache_control)
 
     def _handle_completion_response(self, response: "ModelResponse", config: RunnableConfig = None, **kwargs) -> dict:
         # A response that was not streamed still has the provider's own reason; a stream's is corrected as it is read.
