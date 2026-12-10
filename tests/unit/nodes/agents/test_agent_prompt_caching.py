@@ -87,6 +87,18 @@ def test_caller_supplied_config_is_left_alone():
     assert default_cache_control(_anthropic(cache_control=AnthropicCacheControl(ttl="1h"))) is None
 
 
+@pytest.mark.parametrize("make", [_anthropic, _openrouter])
+def test_caller_supplied_breakpoints_are_left_alone(make, mock_llm_executor):
+    """Ours on top of three of the caller's would pass Anthropic's limit of four blocks."""
+    points = [{"location": "message", "index": i, "control": {"type": "ephemeral"}} for i in range(3)]
+    llm = make(cache_control_injection_points=points)
+
+    _run(llm)
+
+    assert llm.cache_control is None
+    assert _points(mock_llm_executor) == points
+
+
 def test_node_without_the_field_is_ignored():
     assert default_cache_control(_openai()) is None
 

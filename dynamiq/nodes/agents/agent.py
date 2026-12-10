@@ -224,13 +224,17 @@ def default_cache_control(llm: Node) -> BaseModel | None:
     """Prompt caching config for providers that cache nothing without a breakpoint.
 
     Returns None when the node has no ``cache_control`` field, the model does not support
-    caching, or the caller already chose -- ``cache_control=False`` is how you opt out.
+    caching, or the caller already chose -- ``cache_control=False`` is how you opt out, and
+    breakpoints of their own (``cache_control_injection_points``) are a choice too: ours on
+    top could pass Anthropic's limit of 4 and fail every request.
 
     Keyed on the field's value, not ``model_fields_set``: deserialization marks every
     field as set, so that would read a YAML round trip as an opt-out.
     """
     field = type(llm).model_fields.get("cache_control")
     if field is None or llm.cache_control is not None:
+        return None
+    if (llm.model_extra or {}).get("cache_control_injection_points"):
         return None
 
     # `Bedrock` serves far more than Claude, and an unsupporting model rejects the request
