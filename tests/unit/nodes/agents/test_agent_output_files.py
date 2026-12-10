@@ -5,8 +5,11 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
+from dynamiq.connections import E2B
 from dynamiq.nodes.types import InferenceMode
 from dynamiq.runnables import RunnableResult, RunnableStatus
+from dynamiq.sandboxes.base import SandboxConfig
+from dynamiq.sandboxes.e2b import E2BSandbox
 from dynamiq.storages.file.base import FileStoreConfig
 from dynamiq.storages.file.in_memory import InMemoryFileStore
 from tests.helpers.agent_hooks import SearchTool, build_agent
@@ -63,3 +66,25 @@ def test_output_files_sent_as_a_list_are_returned(mode):
 
     assert result.status == RunnableStatus.SUCCESS
     assert sorted(getattr(f, "name", "") for f in result.output.get("files", [])) == ["out/data.csv", "out/report.md"]
+
+
+def test_a_failed_sandbox_download_keeps_the_other_files_and_is_named_in_the_answer():
+    def retrieve(self, path):
+        if path.endswith("deck.pptx"):
+            raise ConnectionError("too_many_data_frames")
+        return b"notes"
+
+    sandbox = E2BSandbox(connection=E2B(api_key="test"))
+    agent = build_agent(tools=[SearchTool()], sandbox=SandboxConfig(enabled=True, backend=sandbox))
+    llm_result = MagicMock(spec=RunnableResult)
+    llm_result.status = RunnableStatus.SUCCESS
+    llm_result.output = final_answer(InferenceMode.FUNCTION_CALLING, "/out/deck.pptx,/out/notes.md")
+    agent.inference_mode = InferenceMode.FUNCTION_CALLING
+    agent._init_prompt_blocks()
+
+    with patch.object(E2BSandbox, "exists", return_value=True), patch.object(E2BSandbox, "retrieve", retrieve):
+        with patch.object(agent.llm, "run", return_value=llm_result):
+            result = agent.run(input_data={"input": "Build the deck."})
+
+    assert [f.name for f in result.output["files"]] == ["notes.md"]
+    assert result.output["content"].endswith("These files could not be retrieved: deck.pptx")
