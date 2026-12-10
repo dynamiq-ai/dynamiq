@@ -1482,6 +1482,16 @@ def test_a_query_is_checked_in_time_that_grows_with_its_length_not_its_square(mo
     assert time.monotonic() - started < 2
 
 
+@pytest.mark.parametrize("connection", [PG, CH])
+def test_a_result_file_is_refused_within_the_limits_before_anything_runs(postgres, clickhouse, connection):
+    tool = SQLExecutor(connection=connection, max_rows=10)
+
+    with pytest.raises(ToolExecutionException, match="output_file isn't available within the tool's limits"):
+        tool.execute(tool.input_schema(query="SELECT 1", output_file="rows.jsonl"))
+
+    assert postgres.connect.call_count == 0 and clickhouse.queries == []
+
+
 def test_clickhouse_writes_when_allowed_without_a_row_limit(clickhouse):
     run(CH, "INSERT INTO t SELECT number FROM numbers(10)", writes_allowed=True, max_rows=5)
 
