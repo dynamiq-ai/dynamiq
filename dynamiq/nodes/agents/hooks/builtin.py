@@ -1080,9 +1080,7 @@ class PromptInjectionHook(GuardHook):
         return {_RUN_POINTS[name] for name in self.on}
 
     def order(self, point: HookPoint) -> int:
-        # On input and tool results, run after masking hooks (order 0) so PII stays out of the judge.
-        # On output, run before PIIHook restores the user's real values into the final answer.
-        return -1 if point == HookPoint.ON_OUTPUT else 1
+        return 1
 
     def detect(self, ctx: HookContext, text: str) -> bool:
         """Whether the detector flags ``text``. Override to plug in a detector that is not a node."""
@@ -1259,6 +1257,10 @@ class JudgementHook(GuardHook):
             name=self.display_name, judge=self.judge, questions=questions, noul_threshold=self.noul_threshold
         )
         config = ctx.config or RunnableConfig(callbacks=[])
+        # Judgement is in NodeGroup.TOOLS, so a run-level dry-run mock (MockPolicy.ALL) would mock this
+        # throwaway wrapper node and return no `answers`, blocking or silently disabling screening.
+        if config.mock is not None:
+            config = config.model_copy(update={"mock": None})
         options = {"parent_run_id": ctx.run_id} if ctx.run_id else {}
         result = judgement.run_sync(input_data={"state": text}, config=config, **options)
         if result.status != RunnableStatus.SUCCESS:

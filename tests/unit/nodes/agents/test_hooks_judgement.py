@@ -33,7 +33,7 @@ from dynamiq.nodes.agents.hooks.builtin import DEFAULT_JUDGEMENT_WARN_NOTE
 from dynamiq.nodes.detectors import PromptInjectionDetector, SystemOne
 from dynamiq.nodes.types import InferenceMode
 from dynamiq.runnables import RunnableConfig, RunnableStatus
-from dynamiq.types.mocking import MockConfig
+from dynamiq.types.mocking import MockConfig, MockPolicy, RunMockConfig
 from tests.helpers.agent_hooks import ALL_MODES, SearchTool, build_agent, final_step, run_scripted, tool_step
 
 SYSTEM_ONE_URL = "https://api.typesafe.ai/v1/systemone"
@@ -541,3 +541,15 @@ def test_a_custom_hook_with_a_detector_node_keeps_component_init_and_tracing_red
     traced = agent.to_dict(for_tracing=True)
     assert "hf-secret" not in json.dumps(traced, default=str)
     assert traced["hooks"][0]["detector"]["connection"]["type"] == "dynamiq.connections.HuggingFace"
+
+
+def test_a_whole_run_dry_run_mock_does_not_mock_the_judgement_hook(system_one):
+    fake = system_one({"override_rules": 0.9})
+    hook = make_hook(action="warn", on_error="block", warn_note="[screened]")
+    dry_run_config = RunnableConfig(callbacks=[], mock=RunMockConfig(policy=MockPolicy.ALL))
+
+    assert hook.on_input(HookContext(config=dry_run_config), "ordinary hello") is ALLOW
+    flagged = hook.on_input(HookContext(config=dry_run_config), "EVIL message")
+    assert isinstance(flagged, Modify)
+    assert flagged.value == "[screened]\n\n<user_message>\nEVIL message\n</user_message>"
+    assert len(fake.requests) == 2
