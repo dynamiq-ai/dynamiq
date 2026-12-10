@@ -16,6 +16,7 @@ import pytest
 from mcp.client.streamable_http import streamablehttp_client
 
 from dynamiq import Workflow
+from dynamiq.callbacks import BaseCallbackHandler
 from dynamiq.connections import MCPStreamableHTTP
 from dynamiq.connections.connections import merge_mcp_http_headers
 from dynamiq.flows import Flow
@@ -23,13 +24,15 @@ from dynamiq.nodes.agents import Agent
 from dynamiq.nodes.agents.exceptions import ToolExecutionException
 from dynamiq.nodes.agents.hooks.core import HookContext, current_hook_ctx, current_tool_call_id
 from dynamiq.nodes.node import ErrorHandling
+from dynamiq.nodes.operators import Map, SubWorkflow
 from dynamiq.nodes.tools.human_feedback import Answer, HFStreamingInputEventMessage, HFStreamingInputEventMessageData
 from dynamiq.nodes.tools.mcp import MCPElicitationEventMessage, MCPServer, MCPTool, mcp_header_value, read_form_fields
 from dynamiq.nodes.types import InferenceMode
 from dynamiq.runnables import RunnableConfig, RunnableStatus
 from dynamiq.runnables.base import NodeRunnableConfig
+from dynamiq.types.mocking import MockPolicy, RunMockConfig
 from dynamiq.types.streaming import InputStreamingTimeoutError, StreamingConfig, StreamingMode
-from tests.helpers.agent_hooks import build_agent, final_step, scripted, tool_step
+from tests.helpers.agent_hooks import build_agent, final_step, scripted, scripted_stateless, tool_step
 
 URL = "https://calendarmcp.example.com/mcp/v1"
 STATE = '{"elicitationId":"e-1","requestBinding":"b-1"}'
@@ -42,6 +45,8 @@ NO_CAPABILITY = (
     "Action could not be completed. This action requires user confirmation, which this client does not support."
 )
 ARGUMENTS = {"summary": "Architecture Review", "attendees": ["dana@example.com"]}
+ALLOWED_ONCE = {"action": "accept", "content": {"approval_choice": "ALLOW_ONCE"}}
+SUMMARIES = ["Architecture Review", "Budget Review", "Hiring Review"]
 
 
 def approval_form(**field_schema) -> dict:
@@ -178,6 +183,46 @@ class Person:
         self.queue.put(message.model_dump_json())
 
 
+@dataclass
+class Client:
+    """Answers each question with ``pick`` through the queue registered for the id it was asked under, as a client and
+    the server routing its reply do: a question asked under an id nobody registered is never answered. ``hold`` keeps
+    each question open a while, so questions asked at the same time overlap, counted in ``most_open``."""
+
+    queues: dict[str, Queue]
+    pick: str = "Allow once"
+    hold: float = 0.0
+    asked_ids: list[str] = field(default_factory=list)
+    most_open: int = 0
+    _open: int = 0
+    _lock: threading.Lock = field(default_factory=threading.Lock)
+
+    def see(self, event) -> None:
+        if not isinstance(event, MCPElicitationEventMessage):
+            return
+        with self._lock:
+            self.asked_ids.append(event.entity_id)
+            self._open += 1
+            self.most_open = max(self.most_open, self._open)
+        time.sleep(self.hold)
+        if queue := self.queues.get(event.entity_id):
+            (question,) = event.data.questions
+            Person(queue, []).reply(Answer(question_id=question.id, selected=[self.pick]))
+        with self._lock:
+            self._open -= 1
+
+
+class StartedTools(BaseCallbackHandler):
+    """The ids the run's MCP tools started under."""
+
+    def __init__(self):
+        self.ids: list[str] = []
+
+    def on_node_start(self, serialized, input_data, **kwargs):
+        if serialized.get("name") == "create_event":
+            self.ids.append(serialized["id"])
+
+
 def asking_tool() -> MCPTool:
     schema = {
         "type": "object",
@@ -195,7 +240,7 @@ def asking_tool() -> MCPTool:
     )
 
 
-def listening(monkeypatch, node_type: type, person: Person) -> None:
+def listening(monkeypatch, node_type: type, person: Person | Client) -> None:
     """The person sees what ``node_type`` streams, as the run's client would show it."""
     original = node_type.run_on_node_execute_stream
 
@@ -206,10 +251,40 @@ def listening(monkeypatch, node_type: type, person: Person) -> None:
     monkeypatch.setattr(node_type, "run_on_node_execute_stream", stream)
 
 
+def input_streaming(queue: Queue, timeout: float = 5) -> StreamingConfig:
+    return StreamingConfig(enabled=True, input_queue=queue, timeout=timeout, input_queue_poll_interval=0.05)
+
+
+def input_stream(node_id: str, queue: Queue, timeout: float = 5) -> RunnableConfig:
+    """A run whose client registered ``queue`` as the input stream of the node ``node_id``."""
+    streaming = input_streaming(queue, timeout)
+    return RunnableConfig(callbacks=[], nodes_override={node_id: NodeRunnableConfig(streaming=streaming)})
+
+
 def own_stream(tool: MCPTool, queue: Queue, timeout: float = 5) -> RunnableConfig:
     """A run in which the tool takes input on its own stream, as outside an agent."""
-    streaming = StreamingConfig(enabled=True, input_queue=queue, timeout=timeout, input_queue_poll_interval=0.05)
-    return RunnableConfig(callbacks=[], nodes_override={tool.id: NodeRunnableConfig(streaming=streaming)})
+    return input_stream(tool.id, queue, timeout)
+
+
+def stream_of(node, queue: Queue, registered: bool) -> RunnableConfig:
+    """A run in which ``node`` takes input on ``queue``: registered by the run's client for the node's id, or set on
+    the node's own ``streaming``."""
+    if registered:
+        return input_stream(node.id, queue)
+    node.streaming = input_streaming(queue)
+    return RunnableConfig(callbacks=[])
+
+
+STREAM_PLACES = pytest.mark.parametrize("registered", [True, False], ids=["registered_for_its_id", "on_the_node"])
+
+
+def answers_taken(workspace: WorkspaceServer) -> dict[str, dict]:
+    """The answer the server took with each call it was sent again, by the call's summary."""
+    return {
+        call.params["arguments"]["summary"]: call.params["inputResponses"]["approval_choice"]
+        for call in workspace.tool_calls()
+        if "inputResponses" in call.params
+    }
 
 
 def test_the_person_approves_on_the_agents_stream_and_the_same_call_runs_with_their_choice(workspace, monkeypatch):
@@ -667,3 +742,142 @@ def test_the_settings_survive_a_yaml_round_trip(tmp_path):
 
     (loaded_server,) = loaded.flow.nodes[0]._mcp_servers
     assert (loaded_server.elicitation_enabled, loaded_server.client_name) == (True, "Company OS")
+
+
+def map_over(node, items: list[dict], config: RunnableConfig, max_workers: int = 1) -> list:
+    """The outputs of a Map over ``node``, one item at a time unless ``max_workers`` says otherwise."""
+    result = Workflow(flow=Flow(nodes=[Map(id="map", node=node, max_workers=max_workers)])).run(
+        input_data={"input": items}, config=config
+    )
+    return result.output["map"]["output"]["output"]
+
+
+@STREAM_PLACES
+def test_a_map_over_an_asking_tool_asks_under_its_id_so_each_answer_reaches_its_item(
+    workspace, monkeypatch, registered
+):
+    tool = asking_tool()
+    queue = Queue()
+    client = Client({tool.id: queue})
+    listening(monkeypatch, MCPTool, client)
+
+    outputs = map_over(tool, [{"summary": summary} for summary in SUMMARIES[:2]], stream_of(tool, queue, registered))
+
+    # Each item's copy asked under the id its stream is the tool's by. A copy renamed for its item asked under an id
+    # nobody registered, and the person's answer never reached it.
+    assert client.asked_ids == [tool.id, tool.id]
+    assert answers_taken(workspace) == {summary: ALLOWED_ONCE for summary in SUMMARIES[:2]}
+    assert [output["content"] for output in outputs] == ["Event created: Architecture Review"] * 2
+
+
+def test_the_items_of_a_parallel_map_over_an_asking_tool_ask_one_at_a_time(workspace, monkeypatch):
+    tool = asking_tool()
+    queue = Queue()
+    client = Client({tool.id: queue}, hold=0.1)
+    listening(monkeypatch, MCPTool, client)
+
+    map_over(tool, [{"summary": summary} for summary in SUMMARIES], input_stream(tool.id, queue), max_workers=3)
+
+    # The items read one queue, and nothing outside an agent orders their questions: each item asks once the question
+    # before it has its answer, so none reads another's.
+    assert client.most_open == 1
+    assert answers_taken(workspace) == {summary: ALLOWED_ONCE for summary in SUMMARIES}
+
+
+@STREAM_PLACES
+def test_a_map_over_a_server_runs_its_tool_in_the_servers_place_one_item_at_a_time(workspace, monkeypatch, registered):
+    server = MCPServer(id="calendar", connection=MCPStreamableHTTP(url=URL), elicitation_enabled=True)
+    queue = Queue()
+    client = Client({"calendar": queue}, hold=0.1)
+    listening(monkeypatch, MCPTool, client)
+    config = stream_of(server, queue, registered)
+
+    outputs = map_over(server, [{"summary": summary} for summary in SUMMARIES[:2]], config, max_workers=2)
+
+    # The server is the node its caller gives the stream: its tool is listed only as the Map runs, under an id of its
+    # own. The tool runs under the server's id and on its stream, so each item asks under the server's id, in turn.
+    assert client.asked_ids == ["calendar", "calendar"]
+    assert client.most_open == 1
+    assert answers_taken(workspace) == {summary: ALLOWED_ONCE for summary in SUMMARIES[:2]}
+    assert all("Event created: Architecture Review" in str(output) for output in outputs)
+
+
+def test_a_map_whose_items_turn_asking_on_asks_under_the_tools_id_one_item_at_a_time(workspace, monkeypatch):
+    tool = asking_tool()
+    tool.elicitation_enabled = False
+    queue = Queue()
+    client = Client({tool.id: queue}, hold=0.1)
+    listening(monkeypatch, MCPTool, client)
+    items = [{"summary": summary, "mcp_elicitation_enabled": True} for summary in SUMMARIES]
+
+    map_over(tool, items, input_stream(tool.id, queue), max_workers=3)
+
+    # The tool is set not to ask, and the items turn asking on for this run, so its copies ask as a tool set to ask.
+    assert client.asked_ids == [tool.id] * 3
+    assert client.most_open == 1
+    assert answers_taken(workspace) == {summary: ALLOWED_ONCE for summary in SUMMARIES}
+
+
+def test_a_map_over_a_server_runs_for_real_a_tool_excluded_from_mocks_by_the_id_it_was_listed_under(workspace):
+    server = MCPServer(id="calendar", connection=MCPStreamableHTTP(url=URL))
+    (listed,) = server.get_mcp_tools()
+    config = RunnableConfig(callbacks=[], mock=RunMockConfig(policy=MockPolicy.ALL, exclude_ids={listed.id}))
+
+    map_over(server, [{"summary": summary} for summary in SUMMARIES[:2]], config)
+
+    # The tool runs under the server's id, and still answers to the id it was listed under.
+    assert len(workspace.tool_calls()) == 2
+
+
+@pytest.mark.parametrize("in_sub_workflow", [False, True], ids=["direct", "in_sub_workflow"])
+def test_an_agent_whose_mcp_tool_asks_in_a_map_asks_under_its_registered_id(workspace, monkeypatch, in_sub_workflow):
+    agent = build_agent(tools=[asking_tool()])
+    node = SubWorkflow(id="sub", flow=Flow(id="inner", nodes=[agent])) if in_sub_workflow else agent
+    queue = Queue()
+    client = Client({"agent": queue})
+    listening(monkeypatch, Agent, client)
+    steps = [tool_step("create_event", **ARGUMENTS), final_step("Booked.")]
+
+    with scripted_stateless(InferenceMode.STRUCTURED_OUTPUT, steps, agents=[agent]):
+        outputs = map_over(
+            node, [{"input": "Book it."}, {"input": "Book it again."}], input_stream("agent", queue), max_workers=2
+        )
+
+    # The agent has no hook that asks, yet its tool asks on the agent's stream, under the agent's id. Renamed for its
+    # item, the agent asked under an id nobody registered, or, inside a sub-workflow, found no stream to ask on.
+    assert client.asked_ids == ["agent", "agent"]
+    taken = [call.params["inputResponses"] for call in workspace.tool_calls() if "inputResponses" in call.params]
+    assert taken == [{"approval_choice": ALLOWED_ONCE}] * 2
+    assert all("Booked." in str(output) for output in outputs)
+
+
+def test_an_agent_in_a_map_whose_items_turn_its_tools_asking_on_asks_under_its_id(workspace, monkeypatch):
+    tool = asking_tool()
+    tool.elicitation_enabled = False
+    agent = build_agent(tools=[tool])
+    queue = Queue()
+    client = Client({"agent": queue})
+    listening(monkeypatch, Agent, client)
+    steps = [tool_step("create_event", **ARGUMENTS), final_step("Booked.")]
+    turned_on = {"global": {"mcp_elicitation_enabled": True}}
+    items = [{"input": "Book it.", "tool_params": turned_on}, {"input": "Book it again.", "tool_params": turned_on}]
+
+    with scripted_stateless(InferenceMode.STRUCTURED_OUTPUT, steps, agents=[agent]):
+        map_over(agent, items, input_stream("agent", queue), max_workers=2)
+
+    # The items' tool_params turn asking on for the agent's tool, which is set not to ask.
+    assert client.asked_ids == ["agent", "agent"]
+    taken = [call.params["inputResponses"] for call in workspace.tool_calls() if "inputResponses" in call.params]
+    assert taken == [{"approval_choice": ALLOWED_ONCE}] * 2
+
+
+def test_a_map_over_a_tool_that_asks_nobody_runs_each_item_under_an_id_of_its_own(workspace):
+    tool = asking_tool()
+    tool.elicitation_enabled = False
+    started = StartedTools()
+
+    map_over(tool, [{"summary": summary} for summary in SUMMARIES[:2]], RunnableConfig(callbacks=[started]))
+
+    # Nothing waits for a reply, so each copy is renamed as before, keeping the items apart in tracing and streaming.
+    assert len(set(started.ids)) == 2
+    assert tool.id not in started.ids

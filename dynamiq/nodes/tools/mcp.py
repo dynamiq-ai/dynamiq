@@ -853,9 +853,11 @@ class MCPTool(ConnectionNode):
         """Also answer to the owning server, so it can be excluded by the name on the canvas.
 
         Tool names are discovered at runtime; the server is the node the operator actually
-        configured, so `exclude_ids={server.id}` has to reach the tools it owns.
+        configured, so `exclude_ids={server.id}` has to reach the tools it owns. A tool that runs
+        in its server's place (``resolve_mcp_node``) also answers to the id it was listed under.
         """
         ids, names = super().mock_identity
+        ids = ids | {self.authored_id}
         if self._owner_server is not None:
             ids = ids | {self._owner_server.id}
             if self._owner_server.name:
@@ -1437,17 +1439,22 @@ Usage Strategy:
 
 
 def resolve_mcp_node(node):
-    """Resolve an MCPServer wrapper to its single runnable MCPTool.
+    """Resolve an MCPServer wrapper to its single runnable MCPTool, which runs in the server's place.
 
     An MCPServer is a discovery wrapper whose execute() is disabled, so operators that wrap and
-    run a single child node (e.g. Map) must resolve it to the individual tool first. Non-MCPServer
-    nodes pass through unchanged.
+    run a single child node (e.g. Map) must resolve it to the individual tool first. The tool is
+    listed under an id of its own, while the server is the node its caller configured, so the
+    tool runs under the server's id and on its streaming: an input stream given for the server,
+    which a question of the server goes out on and its reply comes back to, is the tool's. The
+    tool still answers to the id it was listed under where a run excludes nodes from mocks.
+    Non-MCPServer nodes pass through unchanged.
 
     Args:
         node: The wrapped node to resolve.
 
     Returns:
-        The runnable node: the single MCPTool for an MCPServer, or node itself otherwise.
+        The runnable node: a copy of the MCPServer's single MCPTool under the server's id and on its
+        streaming, or node itself otherwise.
 
     Raises:
         ValueError: If the MCPServer does not resolve to exactly one tool.
@@ -1457,7 +1464,10 @@ def resolve_mcp_node(node):
 
     tools = node.get_mcp_tools()
     if len(tools) == 1:
-        return tools[0]
+        (listed,) = tools
+        tool = listed.model_copy(update={"id": node.id, "streaming": node.streaming})
+        tool._authored_id = listed.authored_id
+        return tool
 
     selected = ", ".join(tool.name for tool in tools) or "none"
     raise ValueError(
