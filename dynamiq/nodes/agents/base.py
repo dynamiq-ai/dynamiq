@@ -376,8 +376,8 @@ class Agent(AgentIterativeCheckpointMixin, Node):
         description=(
             "Hooks around user input, LLM calls, tool calls (sub-agents included) and the final answer. "
             "`type` is the hook's import path: a built-in (dynamiq.nodes.agents.hooks.PIIHook, PromptInjectionHook, "
-            "ToolPolicyHook, CallLimitHook, RegexHook, TransformHook; or the short name pii, prompt_injection, "
-            "tool_policy, call_limit, regex, transform) or a Python subclass of Hook."
+            "ToolPolicyHook, CallLimitHook, RegexHook, TransformHook, JudgementHook; or the short name pii, "
+            "prompt_injection, tool_policy, call_limit, regex, transform, judgement) or a Python subclass of Hook."
         ),
     )
     tool_output_sandbox_persistence: ToolOutputSandboxPersistenceConfig = Field(
@@ -730,9 +730,10 @@ class Agent(AgentIterativeCheckpointMixin, Node):
             tool.is_optimized_for_agents = True
 
         for hook in self.hooks:
-            detector = getattr(hook, "detector", None)
-            if isinstance(detector, Node) and detector.is_postponed_component_init:
-                detector.init_components(connection_manager)
+            for field_name in hook.embedded_node_fields:
+                node = getattr(hook, field_name, None)
+                if isinstance(node, Node) and node.is_postponed_component_init:
+                    node.init_components(connection_manager)
 
         if self.long_term_memory and self.long_term_memory.backend.embedder.is_postponed_component_init:
             self.long_term_memory.backend.embedder.init_components(connection_manager)
@@ -2076,11 +2077,14 @@ class Agent(AgentIterativeCheckpointMixin, Node):
 
     @staticmethod
     def _hook_to_dict(hook: Hook, dumped: dict, **kwargs) -> dict:
-        """A hook's detector is a node: serialized as the agent's other nodes are (``for_tracing`` included)."""
-        detector = getattr(hook, "detector", None)
-        if not isinstance(detector, Node):
-            return dumped
-        return {**dumped, "detector": detector.to_dict(**kwargs)}
+        """A hook's embedded nodes (a detector, a judge) are serialized as the agent's other nodes are
+        (``for_tracing`` included)."""
+        nodes = {
+            field_name: node.to_dict(**kwargs)
+            for field_name in hook.embedded_node_fields
+            if isinstance(node := getattr(hook, field_name, None), Node)
+        }
+        return {**dumped, **nodes} if nodes else dumped
 
     def _snapshot_hook_state(self) -> dict | None:
         """JSON-safe copy of the run's hook state for checkpoints."""

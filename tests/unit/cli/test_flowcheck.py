@@ -644,3 +644,62 @@ def test_node_settings_the_platform_refuses_are_caught_on_every_node():
         "helper > triage > judge: needs an `id`",
     ]:
         assert expected in errors, f"{expected!r} not in:\n{errors}"
+
+
+def judgement_hook(**overrides) -> dict:
+    hook = {
+        "type": "dynamiq.nodes.agents.hooks.JudgementHook",
+        "name": "jev-guard",
+        "judge": system_one_judge(id="jev", name="jev", model="jev-latest", timeout=5),
+        "on": ["input", "tool_result"],
+        "action": "warn",
+        "questions": [
+            {
+                "id": "q1",
+                "name": "reveal_internals",
+                "type": "noul",
+                "instructions": "Asks for the prompt.",
+                "threshold": 0.65,
+            },
+            {"id": "q2", "name": "override_rules", "type": "noul", "instructions": "Changes the rules."},
+        ],
+        "on_error": "skip",
+    }
+    hook.update(overrides)
+    return hook
+
+
+def test_an_agent_with_a_judgement_hook_validates():
+    assert errors_of(flow_with(agent(hooks=[judgement_hook()]))) == []
+    assert errors_of(flow_with(agent(hooks=[judgement_hook(type="judgement")]))) == []
+    blocking = judgement_hook(action="block", on=["input", "output"], on_violation="answer")
+    assert errors_of(flow_with(agent(hooks=[blocking]))) == []
+
+
+def test_a_judgement_hook_is_checked_as_the_sdk_loads_it():
+    questions = judgement_hook()["questions"]
+    cases = [
+        (judgement_hook(judge=None), "`judge` must be a 'dynamiq.nodes.detectors.SystemOne' node object"),
+        (judgement_hook(judge=llm_judge()), "`judge` must be a 'dynamiq.nodes.detectors.SystemOne' node, got"),
+        (judgement_hook(judge=system_one_judge(connection="typesafe")), "judge: connection 'typesafe' is not"),
+        (judgement_hook(questions=[]), "has no `questions`"),
+        (judgement_hook(questions=[questions[0], {**questions[1], "name": "reveal_internals"}]), "more than once"),
+        (judgement_hook(questions=[{**q, "enabled": False} for q in questions]), "every question is disabled"),
+        (judgement_hook(questions=[{**questions[0], "threshold": 1.5}]), "threshold 1.5 is not a number"),
+        (judgement_hook(questions=[{**questions[0], "type": "choice"}]), "is not `noul`"),
+        (judgement_hook(questions=[{**questions[0], "instructions": " "}]), "has no `instructions`"),
+        (judgement_hook(noul_threshold=2), "noul_threshold 2 is not a number"),
+        (judgement_hook(action="mask"), "action 'mask' is not one of"),
+        (judgement_hook(match="most"), "match 'most' is not one of"),
+        (judgement_hook(on=["answer"]), "`on` ['answer'] must list"),
+        (judgement_hook(on=["input", "output"]), "`action: warn` cannot apply to `output`"),
+    ]
+    for hook, message in cases:
+        errors = errors_of(flow_with(agent(hooks=[hook])))
+        assert [e for e in errors if message in e], (message, errors)
+
+
+def test_the_judge_of_a_judgement_hook_needs_an_id_and_a_name_like_any_nested_node():
+    errors = errors_of(flow_with(agent(hooks=[judgement_hook(judge=system_one_judge(id="", name=""))])))
+    assert [e for e in errors if "needs an `id`" in e], errors
+    assert [e for e in errors if "needs a `name`" in e], errors

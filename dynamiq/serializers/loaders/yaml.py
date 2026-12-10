@@ -17,6 +17,8 @@ from dynamiq.utils.jsonpath import filter_all as jsonpath_filter_all
 from dynamiq.utils.lazy_imports import OptionalDependencyError
 from dynamiq.utils.logger import logger
 
+HOOK_NODE_FIELDS = ("detector", "judge")
+
 
 class WorkflowYAMLLoaderException(Exception):
     """Exception raised for errors in the WorkflowYAMLDumper."""
@@ -586,19 +588,22 @@ class WorkflowYAMLLoader:
 
     @classmethod
     def get_hooks_with_initialized_nodes(cls, hooks_data: Any, **kwargs) -> Any:
-        """Pass agent hook configs through untouched (their ``type`` is a hook's, not a node's), except for a
-        ``detector``: a node config (``type: dynamiq.nodes.detectors.PromptInjectionDetector``) is built like any
-        nested node, and in the earlier ``kind`` form the ``connection`` reference is resolved to the workflow
-        connection."""
+        """Pass agent hook configs through untouched (their ``type`` is a hook's, not a node's), except for the
+        nodes a hook embeds: a ``detector`` or ``judge`` node config (``type: dynamiq.nodes.detectors.SystemOne``) is
+        built like any nested node, and in the earlier ``kind`` form of a ``detector`` the ``connection`` reference is
+        resolved to the workflow connection."""
         if not isinstance(hooks_data, list):
             return hooks_data
         resolved = []
         for hook_data in hooks_data:
+            if isinstance(hook_data, dict):
+                for field_name in HOOK_NODE_FIELDS:
+                    node_data = hook_data.get(field_name)
+                    if isinstance(node_data, dict) and cls.is_node_type(node_data.get("type")):
+                        node = cls.get_updated_node_init_data_with_initialized_nodes({field_name: node_data}, **kwargs)
+                        hook_data = {**hook_data, field_name: node[field_name]}
             detector = hook_data.get("detector") if isinstance(hook_data, dict) else None
-            if isinstance(detector, dict) and cls.is_node_type(detector.get("type")):
-                node = cls.get_updated_node_init_data_with_initialized_nodes({"detector": detector}, **kwargs)
-                hook_data = {**hook_data, "detector": node["detector"]}
-            elif (
+            if (
                 isinstance(detector, dict)
                 and detector.get("connection") is not None
                 and not isinstance(detector["connection"], BaseConnection)

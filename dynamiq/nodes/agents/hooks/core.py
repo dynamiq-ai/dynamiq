@@ -277,6 +277,8 @@ class Hook(BaseModel):
         screens_context: Class attribute. ``on_input`` also runs on each text of the run input's ``context``, dict
             keys included, which the system prompt shows the model, so the hook cannot tell it from the message.
             Off unless a hook class opts in, as the built-in text guards do.
+        embedded_node_fields: Class attribute. The fields that hold a node (a detector, a judge): the agent sets
+            them up with its own components and serializes them as nodes.
     """
 
     model_config = ConfigDict(extra="forbid")
@@ -289,6 +291,7 @@ class Hook(BaseModel):
 
     hook_type: ClassVar[str | None] = None
     screens_context: ClassVar[bool] = False
+    embedded_node_fields: ClassVar[tuple[str, ...]] = ()
 
     @model_serializer(mode="wrap")
     def _serialize_with_type(self, handler):
