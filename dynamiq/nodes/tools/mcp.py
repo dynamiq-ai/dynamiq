@@ -36,6 +36,7 @@ from dynamiq.nodes.tools.human_feedback import (
     HumanFeedbackAction,
     Question,
     QuestionOption,
+    answers_an_elicitation,
 )
 from dynamiq.nodes.tools.utils import sanitize_filename
 from dynamiq.runnables import RunnableConfig
@@ -815,16 +816,6 @@ def elicitation_request_id(*parts: Any) -> str:
     """An id that is the same for the same question of the same call, as when the call runs again after a resume,
     and differs once anything the person is shown or the call would do differs."""
     return hashlib.sha256(json.dumps(parts, sort_keys=True, default=str).encode()).hexdigest()[:16]
-
-
-# The id of a form field's question: ``<elicitation_request_id>:<field name>``.
-_ELICITATION_QUESTION_ID = re.compile(r"[0-9a-f]{16}:")
-
-
-def answers_an_elicitation(answers: list[Answer]) -> bool:
-    """Whether the answers are to an MCP server's form, which only an elicitation wait takes from ``HeldAnswers``,
-    and not, say, to a human feedback tool's questions."""
-    return any(_ELICITATION_QUESTION_ID.match(answer.question_id) for answer in answers)
 
 
 def mcp_header_value(value: str) -> str:

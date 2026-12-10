@@ -25,12 +25,17 @@ from dynamiq.nodes.agents.exceptions import ToolExecutionException
 from dynamiq.nodes.agents.hooks.core import HookContext, current_hook_ctx, current_tool_call_id
 from dynamiq.nodes.node import ErrorHandling, share_input_queues
 from dynamiq.nodes.operators import Map, SubWorkflow
-from dynamiq.nodes.tools.human_feedback import Answer, HFStreamingInputEventMessage, HFStreamingInputEventMessageData
+from dynamiq.nodes.tools.human_feedback import (
+    Answer,
+    HFStreamingInputEventMessage,
+    HFStreamingInputEventMessageData,
+    HumanFeedbackTool,
+)
 from dynamiq.nodes.tools.mcp import MCPElicitationEventMessage, MCPServer, MCPTool, mcp_header_value, read_form_fields
 from dynamiq.nodes.types import InferenceMode
 from dynamiq.runnables import RunnableConfig, RunnableStatus
 from dynamiq.runnables.base import NodeRunnableConfig
-from dynamiq.types.feedback import ApprovalConfig
+from dynamiq.types.feedback import ApprovalConfig, FeedbackMethod
 from dynamiq.types.mocking import MockPolicy, RunMockConfig
 from dynamiq.types.streaming import InputStreamingTimeoutError, StreamingConfig, StreamingMode
 from tests.helpers.agent_hooks import build_agent, final_step, parallel_step, scripted, scripted_stateless, tool_step
@@ -486,6 +491,24 @@ def test_a_form_answer_read_by_an_approval_wait_is_put_back_on_the_stream():
     )
 
     assert approval.is_approved is True
+    assert json.loads(queue.get_nowait()) == json.loads(form_answer)
+    assert queue.empty()
+
+
+def test_a_form_answer_read_by_a_human_feedback_wait_is_put_back_on_the_stream():
+    feedback = HumanFeedbackTool(input_method=FeedbackMethod.STREAM)
+    queue = Queue()
+    # After a resume a form's answer waits on the stream ahead of the person's reply to the feedback tool.
+    form_answer = HFStreamingInputEventMessage(
+        event="streaming",
+        data=HFStreamingInputEventMessageData(answers=[Answer(question_id=f"{'a' * 16}:choice", selected=["Yes"])]),
+    ).model_dump_json()
+    queue.put(form_answer)
+    queue.put(json.dumps({"event": "streaming", "data": {"content": "Go ahead"}}))
+
+    content, answers = feedback.input_method_streaming("Proceed?", config=own_stream(feedback, queue))
+
+    assert (content, answers) == ("Go ahead", None)
     assert json.loads(queue.get_nowait()) == json.loads(form_answer)
     assert queue.empty()
 
