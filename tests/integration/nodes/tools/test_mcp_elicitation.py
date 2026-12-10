@@ -30,6 +30,7 @@ from dynamiq.nodes.tools.mcp import MCPElicitationEventMessage, MCPServer, MCPTo
 from dynamiq.nodes.types import InferenceMode
 from dynamiq.runnables import RunnableConfig, RunnableStatus
 from dynamiq.runnables.base import NodeRunnableConfig
+from dynamiq.types.feedback import ApprovalConfig
 from dynamiq.types.mocking import MockPolicy, RunMockConfig
 from dynamiq.types.streaming import InputStreamingTimeoutError, StreamingConfig, StreamingMode
 from tests.helpers.agent_hooks import build_agent, final_step, parallel_step, scripted, scripted_stateless, tool_step
@@ -445,9 +446,9 @@ def test_an_answer_read_by_another_calls_wait_reaches_its_own_call(workspace, mo
 @pytest.mark.parametrize(
     "other_reply",
     [
-        {"is_approved": True, "request_id": "approval-1", "feedback": ""},
-        {"content": "use the staging calendar"},
-        {"answers": [{"question_id": "0", "selected": ["Staging"]}]},
+        ("approval", {"is_approved": True, "request_id": "approval-1", "feedback": ""}),
+        ("streaming", {"content": "use the staging calendar"}),
+        ("streaming", {"answers": [{"question_id": "0", "selected": ["Staging"]}]}),
     ],
     ids=["a hook approval", "a feedback reply", "a feedback tool's answers to its questions"],
 )
@@ -455,7 +456,8 @@ def test_another_calls_reply_on_the_stream_neither_cancels_the_form_nor_is_lost(
     tool = asking_tool()
     queue = Queue()
     # After a resume the reply to another call (an approval, or a human feedback tool's words) waits on the stream.
-    other = json.dumps({"event": "streaming", "entity_id": "other-call", "data": other_reply})
+    event, data = other_reply
+    other = json.dumps({"event": event, "entity_id": "other-call", "data": data})
     queue.put(other)
     person = Person(queue, ["Allow once"])
     listening(monkeypatch, MCPTool, person)
@@ -465,6 +467,26 @@ def test_another_calls_reply_on_the_stream_neither_cancels_the_form_nor_is_lost(
     assert answers_taken(workspace) == {"Architecture Review": ALLOWED_ONCE}
     # Put back on the stream, as it came, for the call it answers.
     assert json.loads(queue.get_nowait()) == json.loads(other)
+    assert queue.empty()
+
+
+def test_a_form_answer_read_by_an_approval_wait_is_put_back_on_the_stream():
+    node = asking_tool()
+    queue = Queue()
+    # After a resume a form's answer waits on the stream ahead of the approval's.
+    form_answer = HFStreamingInputEventMessage(
+        event="streaming",
+        data=HFStreamingInputEventMessageData(answers=[Answer(question_id=f"{'a' * 16}:choice", selected=["Yes"])]),
+    ).model_dump_json()
+    queue.put(form_answer)
+    queue.put(json.dumps({"event": "approval", "data": {"is_approved": True, "request_id": "approval-1"}}))
+
+    approval = node.send_streaming_approval_message(
+        "Run it?", {}, ApprovalConfig(enabled=True), config=own_stream(node, queue), request_id="approval-1"
+    )
+
+    assert approval.is_approved is True
+    assert json.loads(queue.get_nowait()) == json.loads(form_answer)
     assert queue.empty()
 
 

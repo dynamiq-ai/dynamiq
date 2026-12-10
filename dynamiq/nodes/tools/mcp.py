@@ -1406,12 +1406,12 @@ class MCPTool(ConnectionNode):
                 asker.run_on_node_execute_stream(config.callbacks, event=event, **kwargs)
                 # Replies to other calls, such as an approval or a human feedback tool's answers, after a resume;
                 # put back on the stream for their calls once this one has its answer.
-                others: list[_Reply] = []
+                others: list[str] = []
                 try:
                     while True:
                         try:
                             reply = asker.get_input_streaming_event(
-                                event_msg_type=_Reply, event=streaming.event, config=config
+                                event_msg_type=_Reply, event=streaming.event, config=config, others=others
                             )
                         except InputStreamingTimeoutError as e:
                             # A retry of the call would ask again; the run's pause is what waits for the answer.
@@ -1426,10 +1426,10 @@ class MCPTool(ConnectionNode):
                         if answers_an_elicitation(answers):
                             held.hold(answers)
                         else:
-                            others.append(reply)
+                            others.append(reply.model_dump_json(exclude_unset=True))
                 finally:
                     for reply in others:
-                        streaming.input_queue.put(reply.model_dump_json(exclude_unset=True))
+                        streaming.input_queue.put(reply)
 
 
 class MCPServer(ConnectionNode):
