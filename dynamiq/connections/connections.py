@@ -8,6 +8,7 @@ from enum import Enum
 from functools import cache, cached_property, partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, ClassVar, Literal
+from urllib.parse import quote
 
 from pydantic import (
     BaseModel,
@@ -1766,7 +1767,8 @@ class PostgreSQL(BaseConnection):
             dict: A string containing the host, the port, the database,
             the user, and the password for the connection.
         """
-        return f"postgresql://{self.user}:{self.password}@{self.host}:{self.port}/{self.database}"
+        user, password, database = (quote(value, safe="") for value in (self.user, self.password, self.database))
+        return f"postgresql://{user}:{password}@{self.host}:{self.port}/{database}"
 
 
 class ApacheAGE(PostgreSQL):
