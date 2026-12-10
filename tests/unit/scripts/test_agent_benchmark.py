@@ -5,7 +5,7 @@ from dynamiq.types.cancellation import CancellationToken
 from scripts.agent_benchmark.records import RunRecord, ToolCall, read_records
 from scripts.agent_benchmark.report import mcnemar_p
 from scripts.agent_benchmark.run import OUT_OF_CREDIT, PROVIDER_ERROR, build_agent, recorded_keys, run_agent
-from scripts.agent_benchmark.tasks import TASKS
+from scripts.agent_benchmark.tasks import SQL_TABLES, TASKS, run_sql
 from tests.helpers.agent_hooks import ALL_MODES, final_step, scripted, tool_step
 
 TASKS_BY_NAME = {task.name: task for task in TASKS}
@@ -180,6 +180,30 @@ def test_right_run_passes(task):
 @pytest.mark.parametrize("task_name, answer, tool_calls", FAILING_RUNS)
 def test_wrong_run_fails(task_name, answer, tool_calls):
     assert not TASKS_BY_NAME[task_name].passed(answer, tool_calls)
+
+
+@pytest.mark.parametrize(
+    "equity_value",
+    ["129.2 million EUR", "129.20 million EUR", "129,2 Mio. EUR", "EUR 129,200,000", "EUR 129 200 000"],
+)
+def test_equity_value_passes_in_any_form_the_prompt_allows(equity_value):
+    answer = f"EV/EBITDA is 9.0x and the implied equity value is {equity_value}."
+
+    assert TASKS_BY_NAME["pe_multiple"].passed(answer, PASSING_RUNS["pe_multiple"][1])
+
+
+def test_wrong_equity_value_fails():
+    answer = "EV/EBITDA is 9.0x and the implied equity value is 129.25 million EUR."
+
+    assert not TASKS_BY_NAME["pe_multiple"].passed(answer, PASSING_RUNS["pe_multiple"][1])
+
+
+def test_sql_answers_a_query_on_the_regions_table_it_lists():
+    assert run_sql("SELECT name FROM regions") == "EMEA\nAMER\nAPAC"
+
+
+def test_sql_names_the_real_tables_when_a_query_misses():
+    assert run_sql("SELECT SUM(revenue) FROM revenue") == f"ERROR: relation does not exist. Tables: {SQL_TABLES}."
 
 
 @pytest.mark.parametrize("mode", ALL_MODES, ids=lambda mode: mode.value)
