@@ -54,3 +54,47 @@ def test_not_wrapping_contains_raises_clear_error(operator):
     }
     with pytest.raises(VectorStoreFilterException, match="cannot be used inside a 'NOT' filter"):
         convert_filters(filters)
+
+
+def _as_tree(result):
+    # Weaviate's logical filter classes do not implement equality.
+    if hasattr(result, "filters"):
+        return type(result).__name__, [_as_tree(child) for child in result.filters]
+    return result
+
+
+A_EQUALS = {"field": "a", "operator": "==", "value": 1}
+B_EQUALS = {"field": "b", "operator": "==", "value": 2}
+
+
+@pytest.mark.parametrize(
+    "filters, equivalent",
+    [
+        (
+            {"operator": "NOT", "conditions": [{"operator": "NOT", "conditions": [A_EQUALS]}]},
+            {"operator": "OR", "conditions": [{"operator": "AND", "conditions": [A_EQUALS]}]},
+        ),
+        (
+            {
+                "operator": "NOT",
+                "conditions": [
+                    {"operator": "AND", "conditions": [A_EQUALS, {"operator": "NOT", "conditions": [B_EQUALS]}]}
+                ],
+            },
+            {
+                "operator": "OR",
+                "conditions": [
+                    {
+                        "operator": "OR",
+                        "conditions": [
+                            {"field": "a", "operator": "!=", "value": 1},
+                            {"operator": "AND", "conditions": [B_EQUALS]},
+                        ],
+                    }
+                ],
+            },
+        ),
+    ],
+)
+def test_nested_not_is_negated(filters, equivalent):
+    assert _as_tree(convert_filters(filters)) == _as_tree(convert_filters(equivalent))
