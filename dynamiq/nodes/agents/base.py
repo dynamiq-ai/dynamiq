@@ -2408,7 +2408,8 @@ class Agent(AgentIterativeCheckpointMixin, Node):
         )
 
         is_child_agent = isinstance(tool, SubAgentTool)
-        effective_delegate_final = delegate_final and is_child_agent
+        # As the loop decides it: a delegate_final that tool_params put in the call doesn't make the answer final.
+        answer_is_final = delegate_final and is_child_agent
 
         def hook_call(tool_input: Any) -> ToolCall:
             return ToolCall(
@@ -2417,7 +2418,7 @@ class Agent(AgentIterativeCheckpointMixin, Node):
                 tool_id=tool.authored_id,
                 is_sub_agent=is_child_agent,
                 group=getattr(getattr(tool, "_owner_server", None), "name", None),
-                delegate_final=effective_delegate_final,
+                delegate_final=answer_is_final,
             )
 
         # Resolved before the sub-agent is built: a mocked delegation suppresses the whole

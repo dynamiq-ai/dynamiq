@@ -482,6 +482,29 @@ def test_in_an_agent_run_delegate_final_sub_agent_answer_is_not_wrapped_by_warn(
     assert "<tool_result>" not in result.output["content"]
 
 
+@pytest.mark.parametrize("delegation_allowed", [True, False])
+def test_warn_screens_a_sub_agent_answer_the_loop_returns_to_the_model(system_one, delegation_allowed):
+    # tool_params puts delegate_final in the call, but the model didn't delegate: the answer comes back as an
+    # observation, so warn screens it like any other tool result.
+    fake = system_one({"override_rules": 0.9})
+    child = build_agent([], name="specialist")
+    child.llm.mock = None
+    child.mock = MockConfig(enabled=True, output={"content": "EVIL sub-agent answer"})
+    parent = build_agent([make_hook(action="warn", on=["tool_result"], warn_note="[screened]")], tools=[child])
+    parent.delegation_allowed = delegation_allowed
+    result, recorder = run_scripted(
+        parent,
+        InferenceMode.DEFAULT,
+        [tool_step("specialist", input="help"), final_step("done")],
+        question="ordinary question",
+        input_extra={"tool_params": {"by_name": {"specialist": {"delegate_final": True}}}},
+    )
+    assert result.status == RunnableStatus.SUCCESS
+    assert result.output["content"] == "done"
+    assert len(fake.requests) == 1
+    assert "[screened]" in str(recorder.prompts[-1])
+
+
 def test_warn_decodes_utf8_bytes_tool_result_without_bytes_repr(system_one):
     system_one({"override_rules": 0.9})
     hook = make_hook(action="warn", warn_note="[screened]")
