@@ -8,6 +8,7 @@ from pydantic import BaseModel, Field
 
 from dynamiq.nodes import NodeGroup
 from dynamiq.nodes.node import Node
+from dynamiq.nodes.tools.python import Python
 from dynamiq.nodes.types import InferenceMode
 from dynamiq.runnables import RunnableConfig, RunnableResult, RunnableStatus
 from tests.helpers.agent_hooks import (
@@ -52,6 +53,22 @@ def test_a_repeated_identical_call_runs_the_tool_again(mode):
     assert result.status == RunnableStatus.SUCCESS
     assert shell.runs == 2
     assert "run 2: pytest" in recorder.sent_text(2)
+
+
+@pytest.mark.parametrize("mode", ALL_MODES)
+def test_a_tool_without_declared_inputs_gets_the_arguments_its_description_asks_for(mode):
+    # Such a tool is left out of the input formats, and the prompt says to pass what its description asks for.
+    adder = Python(
+        name="add",
+        description="Adds two numbers. Pass a and b.",
+        code="def run(input_data):\n    return 'sum=' + str(input_data['a'] + input_data['b'])",
+    )
+    steps = [tool_step("add", a=1234, b=4321), final_step("5555")]
+
+    result, recorder = run_scripted(build_agent(tools=[adder]), mode, steps)
+
+    assert result.status == RunnableStatus.SUCCESS
+    assert "sum=5555" in recorder.sent_text(1)
 
 
 @pytest.mark.parametrize("mode", ALL_MODES)
@@ -239,3 +256,16 @@ def test_a_complete_action_runs_when_the_reply_ran_on_to_the_output_limit(mode):
 
     assert result.status == RunnableStatus.SUCCESS
     assert shell.runs == 1
+
+
+@pytest.mark.parametrize("mode", ALL_MODES)
+def test_unknown_tool_result_names_the_tools_the_model_can_call(mode):
+    agent = build_agent()
+    steps = [tool_step("web_search", query="refund policy"), final_step("done")]
+
+    result, recorder = run_scripted(agent, mode, steps)
+
+    assert result.status == RunnableStatus.SUCCESS
+    observation = recorder.sent_text(1).split("Unknown tool: web_search", 1)[1]
+    assert "search" in observation and "send-email" in observation
+    assert "action field" not in observation

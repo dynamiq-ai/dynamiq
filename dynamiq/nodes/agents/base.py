@@ -1789,13 +1789,17 @@ class Agent(AgentIterativeCheckpointMixin, Node):
         """Retrieves the tool corresponding to the given action."""
         tool = self.tool_by_names.get(self.sanitize_tool_name(action))
         if not tool:
-            raise AgentUnknownToolException(
-                f"Unknown tool: {action}."
-                "Use only available tools and provide only the tool's name in the action field. "
-                "Do not include any additional reasoning. "
-                "Please correct the action field or state that you cannot answer the question."
-            )
+            raise AgentUnknownToolException(self._unknown_tool_message(action))
         return tool
+
+    def _unknown_tool_message(self, action: str) -> str:
+        """What the model is told when it calls a tool it was not offered."""
+        if not (names := list(self.tool_by_names)):
+            return f"Unknown tool: {action}. No tools are available; give your final answer."
+        return (
+            f"Unknown tool: {action}. Call one of the available tools by its exact name ({', '.join(names)}), "
+            "or give your final answer."
+        )
 
     def _apply_tool_input_transformer(self, tool: Node, tool_input: dict) -> bool:
         """Merge what this tool's selector resolved to into the arguments the model produced.

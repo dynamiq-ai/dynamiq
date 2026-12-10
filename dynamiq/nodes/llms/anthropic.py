@@ -97,6 +97,34 @@ class AnthropicCacheControl(BaseModel):
     cache_system: bool = True
 
 
+def apply_anthropic_cache_control(
+    params: dict[str, Any], cache_control: AnthropicCacheControl | Literal[False] | None
+) -> dict[str, Any]:
+    """Attach Anthropic prompt caching breakpoints for the given configuration to completion params."""
+    if not cache_control:
+        return params
+
+    control = cache_control.model_dump(
+        exclude_none=True,
+        exclude={"cache_injection_point_index", "cache_system"},
+    )
+    points = params.setdefault("cache_control_injection_points", [])
+
+    # Head first: points are honored in order, so the durable one wins if the
+    # 4-block budget runs short. Separate copies -- LiteLLM assigns by reference.
+    if cache_control.cache_system:
+        points.append({"location": "message", "role": "system", "control": dict(control)})
+
+    points.append(
+        {
+            "location": "message",
+            "index": cache_control.cache_injection_point_index,
+            "control": dict(control),
+        }
+    )
+    return params
+
+
 class Anthropic(BaseLLM):
     """Anthropic LLM node.
 
@@ -177,28 +205,7 @@ class Anthropic(BaseLLM):
 
     def _apply_cache_control(self, params: dict[str, Any], cache_control: Any) -> dict[str, Any]:
         """Attach Anthropic prompt caching breakpoints for the given configuration."""
-        if not cache_control:
-            return params
-
-        control = cache_control.model_dump(
-            exclude_none=True,
-            exclude={"cache_injection_point_index", "cache_system"},
-        )
-        points = params.setdefault("cache_control_injection_points", [])
-
-        # Head first: points are honored in order, so the durable one wins if the
-        # 4-block budget runs short. Separate copies -- LiteLLM assigns by reference.
-        if cache_control.cache_system:
-            points.append({"location": "message", "role": "system", "control": dict(control)})
-
-        points.append(
-            {
-                "location": "message",
-                "index": cache_control.cache_injection_point_index,
-                "control": dict(control),
-            }
-        )
-        return params
+        return apply_anthropic_cache_control(params, cache_control)
 
     def _to_strict_function(self, fn: dict) -> dict:
         """Clean one tool's schema to Anthropic's strict subset and attach ``strict``.
