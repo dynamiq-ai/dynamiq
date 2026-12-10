@@ -14,6 +14,8 @@ from uuid import UUID, uuid4
 
 from pydantic import BaseModel, PydanticUserError, RootModel
 
+from dynamiq.utils.files import DiskFile
+
 TRUNCATE_EMBEDDINGS_LIMIT = 20
 TRUNCATE_LIST_LIMIT = 50
 
@@ -27,6 +29,9 @@ CHARS_PER_TOKEN = 4
 # Values for these keys are credentials; traces and logs must not persist them in cleartext.
 TRACING_REDACTED_KEYS = frozenset({"mcp_http_headers"})
 TRACING_REDACTED_PLACEHOLDER = "***"
+# Logs redact these besides. A desktop tool's stream URL carries the stream's key: its result keeps the URL for the
+# platform, which shows the stream, while the node's DEBUG dump of that result must not write it out.
+LOG_REDACTED_KEYS = TRACING_REDACTED_KEYS | {"stream_url"}
 
 # Exact types `format_value` returns unchanged. Its generic tail (a pydantic RootModel round trip) gives the same
 # value for them, but costs a model build per leaf, and every streamed chunk is a tree of such leaves.
@@ -159,14 +164,21 @@ def merge(a: Any, b: Any) -> dict[str, Any]:
 
 
 def serialize_file(file_obj: Any) -> Any:
-    """Serialize a file-like object (BytesIO, bytes) to a JSON-safe dict with base64 content.
+    """Serialize a file-like object (BytesIO, bytes) to a JSON-safe dict, as events carry it.
+
+    A file held in memory carries its bytes whole, whatever its size, as base64 ``content`` beside its ``size`` and
+    its ``name`` and ``mime_type`` where it has them: whatever receives the event may keep the file from them, and
+    leaves them out of an event too large for its transport. A :class:`DiskFile` stays on disk: it serializes to its
+    metadata (``name``, ``path``, ``size`` and ``mime_type``), without ``content``.
 
     Args:
-        file_obj: A BytesIO, bytes, or other object to serialize.
+        file_obj: A BytesIO, bytes, DiskFile, or other object to serialize.
 
     Returns:
-        A dict with base64-encoded content and metadata, or the original object if not binary.
+        A dict with base64-encoded content and metadata, a DiskFile's metadata, or the original object if not binary.
     """
+    if isinstance(file_obj, DiskFile):
+        return file_obj.to_dict()
     if isinstance(file_obj, BytesIO):
         name = getattr(file_obj, "name", None)
         content_type = getattr(file_obj, "content_type", None)
@@ -191,7 +203,7 @@ def serialize_files_in_value(value: Any) -> Any:
     Returns:
         The same structure with all BytesIO/bytes replaced by JSON-safe dicts.
     """
-    if isinstance(value, (BytesIO, bytes)):
+    if isinstance(value, (BytesIO, bytes, DiskFile)):
         return serialize_file(value)
     if isinstance(value, dict):
         return {k: serialize_files_in_value(v) for k, v in value.items()}
@@ -216,7 +228,7 @@ def _file_name_for_log(file_obj: Any, index: int | None = None) -> str:
 
 def _log_value_or_redaction(key: str, value: Any) -> Any:
     """The formatted value, or the placeholder when the key names a credential."""
-    if key in TRACING_REDACTED_KEYS:
+    if key in LOG_REDACTED_KEYS:
         return TRACING_REDACTED_PLACEHOLDER
     return format_value_for_log(value)
 
@@ -227,11 +239,11 @@ def format_value_for_log(value: Any) -> Any:
     Mirrors :func:`serialize_files_in_value` structure but never embeds file content —
     only ``name`` (or a ``file_{i}`` / ``<unnamed file>`` placeholder).
 
-    Values of :data:`TRACING_REDACTED_KEYS` are replaced too: the node lifecycle logs render
-    a validated input instance through here at DEBUG, and that instance carries the same
-    credentials the trace redacts.
+    Values of :data:`LOG_REDACTED_KEYS` are replaced too: the node lifecycle logs render
+    a validated input instance and the node's result through here at DEBUG, and those carry
+    the same credentials the trace redacts, and a desktop's stream URL, which the trace keeps.
     """
-    if isinstance(value, BytesIO):
+    if isinstance(value, (BytesIO, DiskFile)):
         return _file_name_for_log(value)
     if isinstance(value, bytes):
         return f"<bytes len={len(value)}>"
@@ -239,12 +251,12 @@ def format_value_for_log(value: Any) -> Any:
         return {k: _log_value_or_redaction(k, v) for k, v in value.items()}
     if isinstance(value, list):
         return [
-            _file_name_for_log(item, i) if isinstance(item, BytesIO) else format_value_for_log(item)
+            _file_name_for_log(item, i) if isinstance(item, (BytesIO, DiskFile)) else format_value_for_log(item)
             for i, item in enumerate(value)
         ]
     if isinstance(value, tuple):
         return tuple(
-            _file_name_for_log(item, i) if isinstance(item, BytesIO) else format_value_for_log(item)
+            _file_name_for_log(item, i) if isinstance(item, (BytesIO, DiskFile)) else format_value_for_log(item)
             for i, item in enumerate(value)
         )
     if isinstance(value, BaseModel):
@@ -421,6 +433,8 @@ def encode(value: Any) -> Any:
         return str(value)
     if isinstance(value, (datetime, date)):
         return value.isoformat()
+    if isinstance(value, DiskFile):
+        return value.to_dict()
     if isinstance(value, (BytesIO, bytes, Exception)) or callable(value):
         return format_value(value)
     return value

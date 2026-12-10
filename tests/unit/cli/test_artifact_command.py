@@ -42,7 +42,8 @@ class RecordingApi:
             name, handle, mime_type = files["file"]
             kwargs = {**kwargs, "files": {"file": (name, handle.read(), mime_type)}}
         self.calls.append((method, path, kwargs))
-        return self.responses.pop(0) if self.responses else _response({"data": ARTIFACT})
+        response = self.responses.pop(0) if self.responses else _response({"data": ARTIFACT})
+        return response(kwargs.get("params") or {}) if callable(response) else response
 
     def get(self, path, **kwargs):
         return self._record("GET", path, kwargs)
@@ -234,6 +235,23 @@ def test_get_a_version_resolves_its_id(tmp_path):
     assert result.exit_code == 0, result.output
     assert [c[1] for c in api.calls] == ["/v1/artifacts/a1/versions", "/v1/artifacts/a1/versions/v2/download"]
     assert "Saved v2 of a1" in result.output
+
+
+def _versions_newest_first(count: int):
+    """The platform's answer to a versions listing: newest first, `page_size` of them, 25 unless asked, 10 to 500."""
+    versions = [{"id": f"v{number}", "version": number} for number in range(count, 0, -1)]
+    return lambda params: _response({"data": versions[: min(max(params.get("page_size", 25), 10), 500)]})
+
+
+def test_get_the_first_of_151_versions(tmp_path):
+    """The platform keeps up to 200 versions of an artifact and lists them newest first."""
+    out = tmp_path / "saved.html"
+    api = RecordingApi([_versions_newest_first(151), _response(content=b"<html>v1</html>")])
+
+    result, api = invoke(["get", "a1", "--version", "1", "--out", str(out)], api=api)
+
+    assert result.exit_code == 0, result.output
+    assert [c[1] for c in api.calls] == ["/v1/artifacts/a1/versions", "/v1/artifacts/a1/versions/v1/download"]
 
 
 def test_get_a_version_that_is_gone():

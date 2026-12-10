@@ -211,3 +211,39 @@ def test_a_run_sends_the_token_when_listing_tools_and_when_calling_one(teammate,
     assert "get_manager" in prompts[0]
     assert "list_everything" not in prompts[0]
     assert agent.tool_names == ""
+
+
+def test_a_loaded_agents_per_run_tools_answer_the_model_in_text(teammate, llm, mocker):
+    """A workflow loaded from YAML builds the agent with postponed init, as the platform does; its per-run tools are
+    optimized for the agent like its other tools, so the model reads the tool's text, not the raw MCP result."""
+    replies = [
+        "Thought: Look up the manager.\nAction: get_manager\nAction Input: " + json.dumps({"employee": "me"}),
+        "Thought: Done.\nAnswer: Your manager is Alex Kim.",
+    ]
+    prompts = []
+
+    def respond(*args, **kwargs):
+        prompts.append(kwargs.get("messages"))
+        response = ModelResponse()
+        response["choices"][0]["message"]["content"] = replies.pop(0)
+        return response
+
+    mocker.patch("dynamiq.nodes.llms.base.BaseLLM._completion", side_effect=respond)
+
+    with teammate.serving():
+        agent = Agent(
+            name="hr",
+            llm=llm,
+            tools=[per_run_server()],
+            inference_mode=InferenceMode.DEFAULT,
+            is_postponed_component_init=True,
+        )
+        agent.init_components()
+        agent.run(
+            {
+                "input": "Who is my manager?",
+                "tool_params": {"by_name": {"mcp-server": {"mcp_http_headers": RUN_HEADERS}}},
+            }
+        )
+
+    assert prompts[1][-1]["content"] == "Observation: get_manager: Alex Kim\n"
