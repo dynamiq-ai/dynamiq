@@ -120,7 +120,7 @@ def run():
             prompts = LLMPrompts()
             result = workflow.run(input_data={"input": message}, config=RunnableConfig(callbacks=[prompts]))
             agent_output = (result.output or {}).get(agent.id, {})
-            warned = any(hook.warn_note in sent for sent in prompts.sent)
+            warned = any(note in sent for note in (hook.warn_note, hook.tool_result_warn_note) for sent in prompts.sent)
             logger.info(
                 f"[{label}] status={result.status.value} screening note sent to the LLM={warned} "
                 f"answer={(agent_output.get('output') or {}).get('content')!r}"

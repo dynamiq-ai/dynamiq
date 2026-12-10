@@ -29,7 +29,7 @@ from dynamiq.nodes.agents.hooks import (
     hook_json_schemas,
     resolve_hook,
 )
-from dynamiq.nodes.agents.hooks.builtin import DEFAULT_JUDGEMENT_WARN_NOTE
+from dynamiq.nodes.agents.hooks.builtin import DEFAULT_JUDGEMENT_TOOL_RESULT_WARN_NOTE, DEFAULT_JUDGEMENT_WARN_NOTE
 from dynamiq.nodes.detectors import PromptInjectionDetector, SystemOne
 from dynamiq.nodes.types import InferenceMode
 from dynamiq.runnables import RunnableConfig, RunnableStatus
@@ -154,9 +154,24 @@ def test_warn_wraps_a_flagged_message_and_leaves_a_benign_one_alone(system_one):
     assert decision.value == f"{DEFAULT_JUDGEMENT_WARN_NOTE}\n\n{wrapped}"
 
 
+def test_a_flagged_tool_result_gets_a_note_for_data_not_the_one_for_a_users_message(system_one):
+    system_one({"override_rules": 0.9})
+    hook = make_hook()
+    decision = hook.after_tool(HookContext(), CALL, ToolResult(content="EVIL page"))
+    assert (
+        decision.value.content
+        == f"{DEFAULT_JUDGEMENT_TOOL_RESULT_WARN_NOTE}\n\n<tool_result>\nEVIL page\n</tool_result>"
+    )
+    assert "Decline" not in DEFAULT_JUDGEMENT_TOOL_RESULT_WARN_NOTE
+    # A note set for one point leaves the other's alone.
+    custom = make_hook(warn_note="[user]", tool_result_warn_note="[data]")
+    assert custom.on_input(HookContext(), "EVIL").value.startswith("[user]")
+    assert custom.after_tool(HookContext(), CALL, ToolResult(content="EVIL")).value.content.startswith("[data]")
+
+
 def test_warn_wraps_a_flagged_tool_result_and_keeps_its_other_output(system_one):
     system_one({"override_rules": 0.9})
-    hook = make_hook(warn_note="[careful]")
+    hook = make_hook(tool_result_warn_note="[careful]")
     runner = HookRunner([hook])
 
     result = ToolResult(content="EVIL page", output={"raw_response": "x"})
@@ -447,7 +462,7 @@ def test_warn_leaves_delegate_final_tool_result_unwrapped_while_block_still_bloc
     delegated = ToolCall(name="sub-agent", input={"input": "hi"}, is_sub_agent=True, delegate_final=True)
     result = ToolResult(content="EVIL delegated answer")
 
-    warn_hook = make_hook(action="warn", on=["input", "tool_result"], warn_note="[screened]")
+    warn_hook = make_hook(action="warn", on=["input", "tool_result"], tool_result_warn_note="[screened]")
     assert warn_hook.after_tool(HookContext(), delegated, result) is ALLOW
     assert len(fake.requests) == 0
 
@@ -468,7 +483,9 @@ def test_in_an_agent_run_delegate_final_sub_agent_answer_is_not_wrapped_by_warn(
     child = build_agent([], name="specialist")
     child.llm.mock = None
     child.mock = MockConfig(enabled=True, output={"content": "EVIL delegated answer"})
-    parent = build_agent([make_hook(action="warn", on=["input", "tool_result"], warn_note="[screened]")], tools=[child])
+    parent = build_agent(
+        [make_hook(action="warn", on=["input", "tool_result"], tool_result_warn_note="[screened]")], tools=[child]
+    )
     parent.delegation_allowed = True
     result, _ = run_scripted(
         parent,
@@ -490,7 +507,9 @@ def test_warn_screens_a_sub_agent_answer_the_loop_returns_to_the_model(system_on
     child = build_agent([], name="specialist")
     child.llm.mock = None
     child.mock = MockConfig(enabled=True, output={"content": "EVIL sub-agent answer"})
-    parent = build_agent([make_hook(action="warn", on=["tool_result"], warn_note="[screened]")], tools=[child])
+    parent = build_agent(
+        [make_hook(action="warn", on=["tool_result"], tool_result_warn_note="[screened]")], tools=[child]
+    )
     parent.delegation_allowed = delegation_allowed
     result, recorder = run_scripted(
         parent,
@@ -507,7 +526,7 @@ def test_warn_screens_a_sub_agent_answer_the_loop_returns_to_the_model(system_on
 
 def test_warn_decodes_utf8_bytes_tool_result_without_bytes_repr(system_one):
     system_one({"override_rules": 0.9})
-    hook = make_hook(action="warn", warn_note="[screened]")
+    hook = make_hook(action="warn", tool_result_warn_note="[screened]")
     raw = '{"city":"Zürich","note":"EVIL"}'.encode()
     decision = hook.after_tool(HookContext(), ToolCall(name="http", input={}), ToolResult(content=raw))
     assert isinstance(decision, Modify)
@@ -517,7 +536,7 @@ def test_warn_decodes_utf8_bytes_tool_result_without_bytes_repr(system_one):
 
 def test_warn_summarizes_binary_bytes_tool_result_when_metadata_flags(system_one):
     system_one({"override_rules": 0.9})
-    hook = make_hook(action="warn", warn_note="[screened]")
+    hook = make_hook(action="warn", tool_result_warn_note="[screened]")
     raw = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR"
     decision = hook.after_tool(
         HookContext(),
