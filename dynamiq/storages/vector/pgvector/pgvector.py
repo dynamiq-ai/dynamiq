@@ -168,6 +168,8 @@ class PGVectorStore(BaseVectorStore, DryRunMixin):
             raise ValueError(f"index_method must be one of {list(PGVectorIndexMethod)}")
 
         self._owns_client = client is None or bool(getattr(client, "closed", False))
+        # Reconnecting through the connection keeps its TLS settings, which a connection string leaves out.
+        self._postgresql = connection if self._owns_client and isinstance(connection, PostgreSQL) else None
         if self._owns_client:
             if isinstance(connection, str):
                 self.connection_string = connection
@@ -316,9 +318,11 @@ class PGVectorStore(BaseVectorStore, DryRunMixin):
     def _get_connection(self):
         """Context manager for handling a single connection"""
         if self._conn is None or self._conn.closed:
-            if not self.connection_string:
+            if self._postgresql is None and not self.connection_string:
                 raise VectorStoreException("Connection is closed and no connection string available for reconnection")
-            self._conn = psycopg.connect(self.connection_string)
+            self._conn = (
+                self._postgresql.connect() if self._postgresql is not None else psycopg.connect(self.connection_string)
+            )
             register_vector(self._conn)
             self.client = self._conn
         try:
