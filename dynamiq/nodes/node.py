@@ -158,6 +158,15 @@ def _copy_serialized(value: Any) -> Any:
 RETRY_JITTER_RATIO = 0.1
 
 
+def is_streaming_event_message(data: Any) -> bool:
+    """Whether ``data``, read off an input stream, is a message some reader of the stream could take."""
+    try:
+        StreamingEventMessage.model_validate_json(data)
+    except ValueError:
+        return False
+    return True
+
+
 def is_retryable_error(exc: BaseException) -> bool:
     """Whether waiting and trying again could plausibly succeed.
 
@@ -1187,15 +1196,25 @@ class Node(BaseModel, Runnable, DryRunMixin, CheckpointNodeMixin, ABC):
         with self._input_queue_turn(config):
             self.run_on_node_execute_stream(callbacks=config.callbacks, event=event, **kwargs)
 
-            while True:
-                output: ApprovalInputData = self.get_input_streaming_event(
-                    event=approval_config.event, event_msg_type=ApprovalStreamingInputEventMessage, config=config
-                ).data
-                if request_id is None or output.request_id == request_id:
-                    return output
-                logger.warning(
-                    self._node_run_log(f"ignoring an approval answer that is not for request {request_id}.")
-                )
+            # Replies for other calls on the stream, such as an MCP form's answer after a resume; put back for them.
+            others: list[str] = []
+            try:
+                while True:
+                    output: ApprovalInputData = self.get_input_streaming_event(
+                        event=approval_config.event,
+                        event_msg_type=ApprovalStreamingInputEventMessage,
+                        config=config,
+                        others=others,
+                    ).data
+                    if request_id is None or output.request_id == request_id:
+                        return output
+                    logger.warning(
+                        self._node_run_log(f"ignoring an approval answer that is not for request {request_id}.")
+                    )
+            finally:
+                streaming = getattr(config.nodes_override.get(self.id), "streaming", None) or self.streaming
+                for reply in others:
+                    streaming.input_queue.put(reply)
 
     def send_console_approval_message(self, template: str, config: RunnableConfig = None) -> ApprovalInputData:
         """
@@ -2083,13 +2102,17 @@ class Node(BaseModel, Runnable, DryRunMixin, CheckpointNodeMixin, ABC):
         return {}
 
     @contextmanager
-    def _input_queue_turn(self, config: RunnableConfig) -> Iterator[None]:
-        """Hold the node's input queue for one request and its reply, if a Map shares it (see share_input_queues)."""
+    def _input_queue_turn(self, config: RunnableConfig, until: Callable[[], bool] | None = None) -> Iterator[bool]:
+        """Hold the node's input queue for one request and its reply, if a Map shares it (see share_input_queues).
+
+        Yields whether the turn came: waiting for it ends early, without it, once ``until`` holds, as it may once the
+        turn is taken, before a missed request stops the node from asking.
+        """
         streaming = getattr(config.nodes_override.get(self.id), "streaming", None) or self.streaming
         with _shared_input_queues_guard:
             shared = _shared_input_queues.get(getattr(streaming.input_queue, "not_empty", None))
         if shared is None:
-            yield
+            yield True
             return
         deadline = _execution_deadline.get()
 
@@ -2101,15 +2124,21 @@ class Node(BaseModel, Runnable, DryRunMixin, CheckpointNodeMixin, ABC):
 
         while not shared.lock.acquire(timeout=0.5):
             check_still_wanted()
+            if until is not None and until():
+                yield False
+                return
         try:
             check_still_wanted()
+            if until is not None and until():
+                yield False
+                return
             if shared.missed:
                 logger.warning(
                     self._node_run_log("not asking: the reply to an earlier request on its input queue never came.")
                 )
                 raise InputStreamingTimeoutError(node_id=self.id, timeout=streaming.timeout)
             try:
-                yield
+                yield True
             except InputStreamingTimeoutError:
                 shared.missed = True
                 raise
@@ -2121,6 +2150,7 @@ class Node(BaseModel, Runnable, DryRunMixin, CheckpointNodeMixin, ABC):
         event_msg_type: "type[StreamingEventMessage]" = StreamingEventMessage,
         event: str | None = None,
         config: RunnableConfig = None,
+        others: list[str] | None = None,
     ) -> StreamingEventMessage:
         """
         Get the input streaming event from the input streaming.
@@ -2129,6 +2159,9 @@ class Node(BaseModel, Runnable, DryRunMixin, CheckpointNodeMixin, ABC):
             event_msg_type (Type[StreamingEventMessage], optional): The event message type to use.
             event (str, optional): The event to use for the message.
             config (RunnableConfig, optional): Configuration for the runnable.
+            others (list[str], optional): Where to keep, as they came, the messages read meanwhile that are for
+                another reader of the stream (another event, or another type); without it they are dropped. The
+                caller puts them back on the stream once its own wait ends.
 
         Returns:
             StreamingEventMessage: The validated streaming event message.
@@ -2179,6 +2212,9 @@ class Node(BaseModel, Runnable, DryRunMixin, CheckpointNodeMixin, ABC):
                 if event and event_msg.event != event:
                     raise ValueError()
             except ValueError:
+                if others is not None and is_streaming_event_message(data):
+                    others.append(data)
+                    continue
                 logger.error(
                     f"Invalid streaming event data: {data}. "
                     f"Allowed event: {event}, event_msg_type: {event_msg_type}"

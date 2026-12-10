@@ -355,8 +355,8 @@ class Map(Node):
         # Resolve an MCPServer to its single MCPTool.
         run_node = resolve_mcp_node(self.node)
         # A node waiting for a human reply is found by the id it asks under, so each item's copy keeps that id,
-        # and the copies take turns on the input queue they then share.
-        waiting_nodes = reply_waiting_nodes(run_node)
+        # and the copies take turns on the input queue they then share. The items may turn an MCP tool's asking on.
+        waiting_nodes = reply_waiting_nodes(run_node, input_data)
         keep_ids = frozenset(node.id for node in waiting_nodes)
 
         try:
