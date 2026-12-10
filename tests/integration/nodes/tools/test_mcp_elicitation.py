@@ -23,7 +23,7 @@ from dynamiq.flows import Flow
 from dynamiq.nodes.agents import Agent
 from dynamiq.nodes.agents.exceptions import ToolExecutionException
 from dynamiq.nodes.agents.hooks.core import HookContext, current_hook_ctx, current_tool_call_id
-from dynamiq.nodes.node import ErrorHandling
+from dynamiq.nodes.node import ErrorHandling, share_input_queues
 from dynamiq.nodes.operators import Map, SubWorkflow
 from dynamiq.nodes.tools.human_feedback import Answer, HFStreamingInputEventMessage, HFStreamingInputEventMessageData
 from dynamiq.nodes.tools.mcp import MCPElicitationEventMessage, MCPServer, MCPTool, mcp_header_value, read_form_fields
@@ -440,6 +440,65 @@ def test_an_answer_read_by_another_calls_wait_reaches_its_own_call(workspace, mo
         "Architecture Review": {"action": "accept", "content": {"approval_choice": "DENY_ONCE"}},
         "Budget Review": {"action": "accept", "content": {"approval_choice": "ALLOW_ONCE"}},
     }
+
+
+def wait_until(condition, timeout: float = 5) -> None:
+    deadline = time.monotonic() + timeout
+    while not condition() and time.monotonic() < deadline:
+        time.sleep(0.01)
+
+
+@pytest.mark.parametrize("b_answered", [True, False], ids=["b is answered", "b's wait runs out"])
+def test_an_answer_read_while_a_maps_item_waits_its_turn_reaches_it_without_asking_again(
+    workspace, monkeypatch, b_answered
+):
+    tool = asking_tool()
+    queue = Queue()
+    person = Person(queue, [])
+    listening(monkeypatch, MCPTool, person)
+
+    def call(call_id: str, summary: str, timeout: float) -> threading.Thread:
+        # A Map's item: no agent orders its questions, and the items take turns on the queue they share.
+        def execute():
+            current_tool_call_id.set(call_id)
+            with contextlib.suppress(ToolExecutionException, InputStreamingTimeoutError):
+                asyncio.run(
+                    tool.execute_async(tool.input_schema(summary=summary), config=own_stream(tool, queue, timeout))
+                )
+
+        thread = threading.Thread(target=execute)
+        thread.start()
+        return thread
+
+    # Before a pause: item A asks, and nobody answers in time.
+    with share_input_queues([tool], own_stream(tool, queue)):
+        call("call-a", "Architecture Review", timeout=0.2).join()
+    (asked_a,) = person.shown
+    (question_a,) = asked_a.data.questions
+
+    # After the resume item B takes the queue first, and A waits for its turn. The answer to A comes only then, and B
+    # reads it off the stream; B's own answer comes later, or never.
+    with share_input_queues([tool], own_stream(tool, queue)):
+        call_b = call("call-b", "Budget Review", timeout=5 if b_answered else 1)
+        wait_until(lambda: len(person.shown) == 2)
+        (question_b,) = person.shown[1].data.questions
+        call_a = call("call-a", "Architecture Review", timeout=5)
+        time.sleep(0.3)  # A waits for its turn
+        person.reply(Answer(question_id=question_a.id, selected=["Allow once"]))
+        if b_answered:
+            time.sleep(0.3)
+            person.reply(Answer(question_id=question_b.id, selected=["Don't allow"]))
+        call_a.join(10)
+        call_b.join(10)
+
+    # A was asked once, before the pause: it took the answer B read for it instead of asking the person again.
+    assert [event.data.questions[0].id for event in person.shown].count(question_a.id) == 1
+    assert answers_taken(workspace)["Architecture Review"] == ALLOWED_ONCE
+    if b_answered:
+        assert answers_taken(workspace)["Budget Review"] == {
+            "action": "accept",
+            "content": {"approval_choice": "DENY_ONCE"},
+        }
 
 
 @pytest.mark.parametrize("picks", [["Don't allow"], []], ids=["the person refuses", "nobody answers"])

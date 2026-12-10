@@ -2083,13 +2083,17 @@ class Node(BaseModel, Runnable, DryRunMixin, CheckpointNodeMixin, ABC):
         return {}
 
     @contextmanager
-    def _input_queue_turn(self, config: RunnableConfig) -> Iterator[None]:
-        """Hold the node's input queue for one request and its reply, if a Map shares it (see share_input_queues)."""
+    def _input_queue_turn(self, config: RunnableConfig, until: Callable[[], bool] | None = None) -> Iterator[bool]:
+        """Hold the node's input queue for one request and its reply, if a Map shares it (see share_input_queues).
+
+        Yields whether the turn came: waiting for it ends early, without it, once ``until`` holds, as it may once the
+        turn is taken, before a missed request stops the node from asking.
+        """
         streaming = getattr(config.nodes_override.get(self.id), "streaming", None) or self.streaming
         with _shared_input_queues_guard:
             shared = _shared_input_queues.get(getattr(streaming.input_queue, "not_empty", None))
         if shared is None:
-            yield
+            yield True
             return
         deadline = _execution_deadline.get()
 
@@ -2101,15 +2105,21 @@ class Node(BaseModel, Runnable, DryRunMixin, CheckpointNodeMixin, ABC):
 
         while not shared.lock.acquire(timeout=0.5):
             check_still_wanted()
+            if until is not None and until():
+                yield False
+                return
         try:
             check_still_wanted()
+            if until is not None and until():
+                yield False
+                return
             if shared.missed:
                 logger.warning(
                     self._node_run_log("not asking: the reply to an earlier request on its input queue never came.")
                 )
                 raise InputStreamingTimeoutError(node_id=self.id, timeout=streaming.timeout)
             try:
-                yield
+                yield True
             except InputStreamingTimeoutError:
                 shared.missed = True
                 raise

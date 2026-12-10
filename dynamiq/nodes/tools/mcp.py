@@ -1377,7 +1377,10 @@ class MCPTool(ConnectionNode):
             # call's wait; it is not asked again.
             if not turn or answered_meanwhile():
                 return taken[0]
-            with asker._input_queue_turn(config):
+            with asker._input_queue_turn(config, until=answered_meanwhile) as queue_turn:
+                # A Map's items share the queue: the answer may have been read off it while this call waited its turn.
+                if not queue_turn:
+                    return taken[0]
                 asker.run_on_node_execute_stream(config.callbacks, event=event, **kwargs)
                 while True:
                     try:
