@@ -92,6 +92,7 @@ vectorstores = [
     "weaviate-client>=4.22.0,<4.23.0",
 ]
 sql = [
+    "clickhouse-connect>=1.13.0,<2.0.0",
     "databricks-sql-connector>=4.7.0,<4.9.0",
     "google-cloud-bigquery>=3.40.1,<4.0.0",
     "mysql-connector-python>=9.1.0,<9.2.0",

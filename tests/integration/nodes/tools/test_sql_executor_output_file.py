@@ -16,6 +16,7 @@ from datetime import time as time_of_day
 from datetime import timedelta, timezone
 from decimal import Decimal
 
+import psycopg
 import pytest
 import yaml
 from databricks.sql.types import Row
@@ -245,6 +246,11 @@ class RedshiftServerCursor(ServerCursor):
 
 class RedshiftConnection(PostgresConnection):
     server_cursor_class = RedshiftServerCursor
+
+    def __init__(self, database):
+        super().__init__(database)
+        # AWSRedshift.connect registers a loader for intervals on it.
+        self.adapters = psycopg.adapt.AdaptersMap(psycopg.adapters)
 
 
 class MySQLCursor(Cursor):
