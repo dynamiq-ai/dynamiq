@@ -64,6 +64,8 @@ RULE_MISSING_POLICIES = ("not_evaluated", "fail", "not_applicable")
 QUESTION_TYPES = ("noul", "choice", "score")
 CONFIDENCE_MODES = ("verbalized", "sampling")
 SYSTEM_ONE_TYPE = "dynamiq.nodes.detectors.SystemOne"
+# The longest state System One reads, so the most a judgement hook's `max_chars` may be.
+SYSTEM_ONE_MAX_CHARS = 128_000
 JUDGE_TYPE_PREFIXES = ("dynamiq.nodes.llms.", "dynamiq.nodes.agents.")
 MAX_CHOICE_OPTIONS = 255
 MAX_SCORE_LEVELS = 10
@@ -560,9 +562,7 @@ def validate(flow, known_types: set | None = None):
                     "Run `dynamiq connection list`."
                 )
 
-        for index, hook in enumerate(node.get("hooks") or []):
-            if isinstance(hook, dict) and hook.get("type") in JUDGEMENT_HOOK_TYPES:
-                errors.extend(check_judgement_hook(hook, f"hook {hook.get('name') or index!r} on node {label!r}"))
+        errors.extend(check_hooks(node, label))
 
         # The API reports these as `cannot be blank` with no node name.
         if node_type.startswith("dynamiq.nodes.llms."):
@@ -597,6 +597,7 @@ def validate(flow, known_types: set | None = None):
         # Expression node there compiles its text as a top-level one does, and is checked the
         # same way, labelled with the path to it.
         for nested_label, nested in nested_nodes(node, label):
+            errors.extend(check_hooks(nested, nested_label))
             if nested.get("type") in (RULES_TYPE, EXPRESSION_TYPE):
                 errors.extend(check_operator(nested, nested_label))
                 expression_errors, expression_warnings = check_expressions(nested, nested_label)
@@ -1401,6 +1402,15 @@ def check_judgement(node, label) -> list:
     return errors
 
 
+def check_hooks(node: dict, label) -> list:
+    """The hooks of `node`, an agent at the top of the flow or inside another node."""
+    errors = []
+    for index, hook in enumerate(node.get("hooks") or []):
+        if isinstance(hook, dict) and hook.get("type") in JUDGEMENT_HOOK_TYPES:
+            errors.extend(check_judgement_hook(hook, f"hook {hook.get('name') or index!r} on node {label!r}"))
+    return errors
+
+
 def check_judgement_hook(hook, where) -> list:
     """A `judgement` hook as the SDK loads it: a System One `judge` with its TypeSafe connection, and unique yes/no
     questions, at least one enabled. `nested_nodes` checks the judge's `id` and `name` like any nested node."""
@@ -1442,6 +1452,11 @@ def check_judgement_hook(hook, where) -> list:
     threshold = hook.get("noul_threshold")
     if threshold is not None and not (_is_number(threshold) and 0 <= threshold <= 1):
         errors.append(f"{where}: noul_threshold {threshold!r} is not a number between 0 and 1.")
+    max_chars = hook.get("max_chars")
+    if max_chars is not None and not (
+        isinstance(max_chars, int) and not isinstance(max_chars, bool) and 0 < max_chars <= SYSTEM_ONE_MAX_CHARS
+    ):
+        errors.append(f"{where}: max_chars {max_chars!r} is not a whole number from 1 to {SYSTEM_ONE_MAX_CHARS:,}.")
     action = hook.get("action", "warn")
     if action not in JUDGEMENT_HOOK_ACTIONS:
         errors.append(f"{where}: action {action!r} is not one of {', '.join(JUDGEMENT_HOOK_ACTIONS)}.")

@@ -396,6 +396,43 @@ def test_a_yaml_judge_without_type_defaults_to_system_one(tmp_path):
     assert not hook.judge.is_postponed_component_init and hook.judge.client is not None
 
 
+class JudgedBy(Hook):
+    """A Python hook whose own ``judge`` field is plain settings, not a node."""
+
+    judge: dict = {}
+
+
+def test_the_loader_builds_only_the_nodes_a_hook_class_embeds(tmp_path):
+    assert Hook.embedded_node_fields == ("detector",) and Hook.embedded_node_types == {}
+    custom = JUDGEMENT_YAML.replace(
+        "      - type: judgement\n", f"      - type: {JudgedBy.__module__}.JudgedBy\n"
+    ).split("        action: block")[0]
+    custom += "flows:\n  f:\n    nodes: [agent]\nworkflows:\n  w:\n    flow: f\n"
+    hook = load_yaml(tmp_path, text=custom).flow.nodes[0].hooks[0]
+    assert isinstance(hook, JudgedBy)
+    assert hook.judge["type"] == "dynamiq.nodes.detectors.SystemOne" and hook.judge["connection"] == "typesafe"
+
+
+def test_a_judgement_hook_on_a_nested_agent_round_trips_with_its_connection_hoisted(tmp_path):
+    child = make_agent("child", hooks=[make_judgement_hook()])
+    parent = make_agent("parent", hooks=[])
+    parent.tools.append(SubAgentTool(id="sub", agent=child, name="Researcher", description="researches"))
+    workflow = Workflow(id="wf", flow=Flow(id="flow", nodes=[parent, Map(id="mapper", node=child)]))
+    path = os.path.join(tmp_path, "wf.yaml")
+    workflow.to_yaml_file(path)
+    with open(path) as f:
+        data = yaml.safe_load(f)
+    assert data["connections"]["ts-conn"]["type"] == "dynamiq.connections.TypeSafe"
+
+    loaded = round_trip(workflow, tmp_path)
+    loaded_parent = next(n for n in loaded.flow.nodes if n.id == "parent")
+    loaded_map = next(n for n in loaded.flow.nodes if n.id == "mapper")
+    sub_tool = next(t for t in loaded_parent.tools if isinstance(t, SubAgentTool))
+    for hook in (sub_tool.agent.hooks[0], loaded_map.node.hooks[0]):
+        assert isinstance(hook, JudgementHook) and isinstance(hook.judge, SystemOne)
+        assert hook.judge.connection.api_key == "ts-key"
+
+
 def test_the_standalone_judgement_guardrail_example_round_trips(tmp_path, monkeypatch):
     monkeypatch.setenv("TYPESAFE_API_KEY", "ts-key")
     monkeypatch.setenv("OPENAI_API_KEY", "key")

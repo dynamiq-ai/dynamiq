@@ -87,9 +87,11 @@ class LLMPrompts(BaseCallbackHandler):
 
 
 def round_trip(workflow: Workflow) -> Workflow:
-    path = os.path.join(tempfile.mkdtemp(), "judgement_guardrail_workflow.yaml")
-    workflow.to_yaml_file(path)
-    reloaded = Workflow.from_yaml_file(file_path=path, init_components=True)
+    # The dump holds the connections' keys, so it is deleted once read back.
+    with tempfile.TemporaryDirectory() as directory:
+        path = os.path.join(directory, "judgement_guardrail_workflow.yaml")
+        workflow.to_yaml_file(path)
+        reloaded = Workflow.from_yaml_file(file_path=path, init_components=True)
     if len(reloaded.flow.nodes) != len(workflow.flow.nodes):
         raise RuntimeError("the workflow lost nodes in a YAML dump and reload")
     return reloaded

@@ -47,15 +47,18 @@ from dynamiq.nodes.agents.hooks.core import (
 from dynamiq.nodes.agents.utils import _json_fallback, decode_text_payload, summarize_binary_tool_output
 from dynamiq.nodes.detectors import LlamaGuardDetector, PIIDetector, PromptInjectionDetector, SystemOne
 from dynamiq.nodes.detectors.prompt_injection_detector import split_windows
+from dynamiq.nodes.detectors.system_one import SYSTEM_ONE_STATE_MAX_TOKENS
 from dynamiq.nodes.node import InputTransformer, Node, OutputTransformer
 from dynamiq.nodes.tools.judgement import Judgement, JudgementQuestion, QuestionType
 from dynamiq.prompts import Message, MessageRole, VisionMessage, VisionMessageTextContent
 from dynamiq.runnables import RunnableConfig, RunnableStatus
+from dynamiq.types.cancellation import CanceledException
 from dynamiq.types.feedback import FeedbackMethod
 from dynamiq.utils.jsonpath import _is_rooted, is_jsonpath
 from dynamiq.utils.jsonpath import mapper as jsonpath_mapper
 from dynamiq.utils.lazy_imports import import_type
 from dynamiq.utils.logger import logger
+from dynamiq.utils.utils import CHARS_PER_TOKEN
 
 REGEX_TIMEOUT_SECONDS = 1.0
 BATCH_OVERLAP_RATIO = 0.1
@@ -434,6 +437,39 @@ def _detection_text(text: str, issued: Collection[str]) -> str:
     injection."""
     text = _sub_issued(text, issued, lambda match: match.group("label").replace("_", " ").lower())
     return _ZERO_WIDTH.sub("", unicodedata.normalize("NFKC", _untag(text)))
+
+
+def _screening_windows(ctx: HookContext, hook: Hook, value: Any, max_chars: int) -> Iterator[str]:
+    """All the text of ``value`` joined and normalized for a detector or judge, in windows of at most ``max_chars``
+    that overlap by ``BATCH_OVERLAP_RATIO``, so that a request one window cuts is whole in the next."""
+    joined = "\n".join(part for part in iter_strings(value) if part)
+    if text := _detection_text(joined, _issued_placeholders(ctx, hook)):
+        yield from split_windows(text, max_chars, int(max_chars * BATCH_OVERLAP_RATIO))
+
+
+def _neutralize_tag(text: str, tag: str) -> str:
+    """``text`` with each ``<tag`` and ``</tag`` in it escaped, so that it cannot open or close a ``<tag>`` it is
+    quoted in. A tag is found as an LLM reads it, as the judge sees the text: also in full-width or tag characters,
+    or with invisible characters inside."""
+    pattern = re.compile(rf"(?i)<\s*(/?)\s*{re.escape(tag)}\b")
+    if text.isascii():
+        return pattern.sub(lambda match: f"&lt;{match.group(1)}{tag}", text)
+    # Read each character as the judge reads it, keeping where in ``text`` each read character came from.
+    read: list[str] = []
+    origins: list[int] = []
+    for index, char in enumerate(text):
+        for folded in _ZERO_WIDTH.sub("", unicodedata.normalize("NFKC", _untag(char))):
+            read.append(folded)
+            origins.append(index)
+    parts, pos = [], 0
+    for match in pattern.finditer("".join(read)):
+        start, end = origins[match.start()], origins[match.end() - 1] + 1
+        if start < pos:
+            continue
+        parts.extend((text[pos:start], f"&lt;{match.group(1)}{tag}"))
+        pos = end
+    parts.append(text[pos:])
+    return "".join(parts)
 
 
 def _strip_zero_width(text: str) -> tuple[str, Sequence[int]]:
@@ -1087,6 +1123,8 @@ class PromptInjectionHook(GuardHook):
         config = ctx.config or RunnableConfig(callbacks=[])
         options = {"parent_run_id": ctx.run_id} if ctx.run_id else {}
         result = self.detector.run_sync(input_data={"message": text}, config=config, **options)
+        if result.status == RunnableStatus.CANCELED:
+            raise CanceledException()
         if result.status != RunnableStatus.SUCCESS:
             raise RuntimeError(f"detector failed: {result.error.message if result.error else result.status}")
         output = result.output or {}
@@ -1098,11 +1136,7 @@ class PromptInjectionHook(GuardHook):
         raise ValueError(f"detector output has no verdict (prompt_detected, is_detected or is_safe): {sorted(output)}")
 
     def _batches(self, ctx: HookContext, value: Any) -> Iterator[str]:
-        """All the text of ``value`` joined and normalized for detection, in windows of at most ``max_chars`` that
-        overlap by ``BATCH_OVERLAP_RATIO``, so that an injection one window cuts is whole in the next."""
-        joined = "\n".join(part for part in iter_strings(value) if part)
-        if text := _detection_text(joined, _issued_placeholders(ctx, self)):
-            yield from split_windows(text, self.max_chars, int(self.max_chars * BATCH_OVERLAP_RATIO))
+        return _screening_windows(ctx, self, value, self.max_chars)
 
     def on_input(self, ctx: HookContext, text: str) -> Decision:
         return self.violation() if any(self.detect(ctx, batch) for batch in self._batches(ctx, text)) else ALLOW
@@ -1130,6 +1164,8 @@ DEFAULT_JUDGEMENT_TOOL_RESULT_WARN_NOTE = (
 
 
 _SYSTEM_ONE_TYPE = "dynamiq.nodes.detectors.SystemOne"
+# The longest state System One reads.
+SYSTEM_ONE_STATE_MAX_CHARS = SYSTEM_ONE_STATE_MAX_TOKENS * CHARS_PER_TOKEN
 
 
 class JudgementHookQuestion(JudgementQuestion):
@@ -1211,7 +1247,11 @@ class JudgementHook(GuardHook):
         default=0.5, ge=0.0, le=1.0, description="Probability of a yes at or above which a question flags the text."
     )
     match: Literal["any", "all"] = Field(
-        default="any", description="Flag a text when any enabled question flags it, or only when all of them do."
+        default="any",
+        description=(
+            "Flag a text when any enabled question flags it, or only when all of them do. A text longer than "
+            "`max_chars` is judged in parts; with `all` each question may flag a different part of it."
+        ),
     )
     warn_note: str = Field(
         default=DEFAULT_JUDGEMENT_WARN_NOTE,
@@ -1221,10 +1261,16 @@ class JudgementHook(GuardHook):
         default=DEFAULT_JUDGEMENT_TOOL_RESULT_WARN_NOTE,
         description="The note put before a flagged tool result with `action: warn`.",
     )
-    max_chars: int = Field(default=20000, gt=0, description="The longest text sent to the judge in one call.")
+    max_chars: int = Field(
+        default=20000,
+        gt=0,
+        le=SYSTEM_ONE_STATE_MAX_CHARS,
+        description="The longest text sent to the judge in one call; System One reads at most 128,000 characters.",
+    )
 
     screens_context: ClassVar[bool] = True
     embedded_node_fields: ClassVar[tuple[str, ...]] = ("judge",)
+    embedded_node_types: ClassVar[dict[str, str]] = {"judge": _SYSTEM_ONE_TYPE}
 
     @field_validator("judge", mode="before")
     @classmethod
@@ -1262,7 +1308,8 @@ class JudgementHook(GuardHook):
 
     def flagged_questions(self, ctx: HookContext, text: str) -> set[str]:
         """The names of the enabled questions whose probability of a yes reaches their threshold for ``text``.
-        Raises ``RuntimeError`` when the judge fails, so that ``on_error`` decides."""
+        Raises ``RuntimeError`` when the judge fails and ``ValueError`` when it leaves a question unanswered, so that
+        ``on_error`` decides, and ``CanceledException`` when the run is canceled."""
         questions = self.enabled_questions
         judgement = Judgement(
             name=self.display_name, judge=self.judge, questions=questions, noul_threshold=self.noul_threshold
@@ -1274,6 +1321,8 @@ class JudgementHook(GuardHook):
             config = config.model_copy(update={"mock": None})
         options = {"parent_run_id": ctx.run_id} if ctx.run_id else {}
         result = judgement.run_sync(input_data={"state": text}, config=config, **options)
+        if result.status == RunnableStatus.CANCELED:
+            raise CanceledException()
         if result.status != RunnableStatus.SUCCESS:
             raise RuntimeError(f"judge failed: {result.error.message if result.error else result.status}")
         answers = (result.output or {}).get("answers") or {}
@@ -1288,11 +1337,7 @@ class JudgementHook(GuardHook):
         return flagged
 
     def _batches(self, ctx: HookContext, value: Any) -> Iterator[str]:
-        """All the text of ``value`` joined and normalized for the judge, in windows of at most ``max_chars`` that
-        overlap by ``BATCH_OVERLAP_RATIO``, so that a request one window cuts is whole in the next."""
-        joined = "\n".join(part for part in iter_strings(value) if part)
-        if text := _detection_text(joined, _issued_placeholders(ctx, self)):
-            yield from split_windows(text, self.max_chars, int(self.max_chars * BATCH_OVERLAP_RATIO))
+        return _screening_windows(ctx, self, value, self.max_chars)
 
     def triggered(self, ctx: HookContext, value: Any) -> bool:
         """Whether ``value`` is flagged: with ``match: any`` one question flagging a window is enough; with
@@ -1306,13 +1351,9 @@ class JudgementHook(GuardHook):
         return False
 
     def _wrap(self, text: str, tag: str) -> str:
-        # Neutralize literal opening/closing wrapper tags in the untrusted text so flagged content
+        # Neutralize opening/closing wrapper tags in the untrusted text so flagged content
         # cannot break out of `<user_message>...</user_message>` or `<tool_result>...</tool_result>`.
-        safe = re.sub(
-            rf"(?i)<\s*(/?)\s*{re.escape(tag)}\b",
-            lambda match: f"&lt;{match.group(1)}{tag}",
-            text,
-        )
+        safe = _neutralize_tag(text, tag)
         note = self.warn_note if tag == "user_message" else self.tool_result_warn_note
         return f"{note}\n\n<{tag}>\n{safe}\n</{tag}>"
 

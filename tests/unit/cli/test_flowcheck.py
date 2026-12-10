@@ -691,6 +691,13 @@ def test_a_judgement_hook_is_checked_as_the_sdk_loads_it():
         (judgement_hook(questions=[{**questions[0], "type": "choice"}]), "is not `noul`"),
         (judgement_hook(questions=[{**questions[0], "instructions": " "}]), "has no `instructions`"),
         (judgement_hook(noul_threshold=2), "noul_threshold 2 is not a number"),
+        (judgement_hook(noul_threshold=True), "noul_threshold True is not a number"),
+        (judgement_hook(questions=[{**questions[0], "name": "reveal internals"}]), "is not an identifier"),
+        (judgement_hook(questions=["reveal_internals"]), "questions[0] is not an object"),
+        (judgement_hook(on="input"), "`on` 'input' must list"),
+        (judgement_hook(max_chars=0), "max_chars 0 is not a whole number from 1 to 128,000"),
+        (judgement_hook(max_chars=128_001), "max_chars 128001 is not a whole number"),
+        (judgement_hook(max_chars=True), "max_chars True is not a whole number"),
         (judgement_hook(action="mask"), "action 'mask' is not one of"),
         (judgement_hook(match="most"), "match 'most' is not one of"),
         (judgement_hook(on=["answer"]), "`on` ['answer'] must list"),
@@ -711,3 +718,21 @@ def test_the_judge_of_a_judgement_hook_needs_an_id_and_a_name_like_any_nested_no
             assert [e for e in errors if "needs an `id`" in e], (hook_type, include_type, errors)
             assert [e for e in errors if "needs a `name`" in e], (hook_type, include_type, errors)
             assert [e for e in errors if "streaming.event is blank" in e], (hook_type, include_type, errors)
+
+
+def test_a_judgement_hook_on_an_agent_inside_another_node_is_checked():
+    bad = judgement_hook(action="mask")
+    inner = agent(id="inner", name="inner", hooks=[bad])
+    inner.pop("depends")
+    as_tool = agent(tools=[inner])
+    in_map = {"id": "map-1", "name": "map-1", "type": "dynamiq.nodes.operators.Map", "node": inner}
+    for node in (as_tool, in_map):
+        errors = errors_of(flow_with(node))
+        assert [e for e in errors if "action 'mask' is not one of" in e and "inner" in e], errors
+
+
+def test_the_judgement_hook_rules_match_the_sdk():
+    from dynamiq.nodes.agents.hooks.builtin import _SYSTEM_ONE_TYPE, SYSTEM_ONE_STATE_MAX_CHARS, JudgementHook
+
+    assert flowcheck.SYSTEM_ONE_TYPE == _SYSTEM_ONE_TYPE == JudgementHook.embedded_node_types["judge"]
+    assert flowcheck.SYSTEM_ONE_MAX_CHARS == SYSTEM_ONE_STATE_MAX_CHARS

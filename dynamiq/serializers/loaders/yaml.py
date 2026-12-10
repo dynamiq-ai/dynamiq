@@ -8,6 +8,7 @@ from dynamiq.connections.managers import ConnectionManager
 from dynamiq.executors.context import ContextAwareThreadPoolExecutor
 from dynamiq.flows import Flow
 from dynamiq.nodes import Node
+from dynamiq.nodes.agents.hooks.core import Hook, hook_class_of
 from dynamiq.nodes.managers import NodeManager
 from dynamiq.nodes.node import ConnectionNode, NodeDependency
 from dynamiq.prompts import Prompt
@@ -16,9 +17,6 @@ from dynamiq.utils import generate_uuid
 from dynamiq.utils.jsonpath import filter_all as jsonpath_filter_all
 from dynamiq.utils.lazy_imports import OptionalDependencyError
 from dynamiq.utils.logger import logger
-
-HOOK_NODE_FIELDS = ("detector", "judge")
-DEFAULT_JUDGE_TYPE = "dynamiq.nodes.detectors.SystemOne"
 
 
 class WorkflowYAMLLoaderException(Exception):
@@ -587,21 +585,32 @@ class WorkflowYAMLLoader:
             node_depends.append(dependency)
         return node_depends
 
+    @staticmethod
+    def get_hook_class(hook_type: Any) -> type[Hook]:
+        """The hook class a hook config's ``type`` names; ``Hook`` when it names none, which the agent then
+        reports as it builds the hook."""
+        try:
+            return hook_class_of(str(hook_type))
+        except ValueError:
+            return Hook
+
     @classmethod
     def get_hooks_with_initialized_nodes(cls, hooks_data: Any, **kwargs) -> Any:
         """Pass agent hook configs through untouched (their ``type`` is a hook's, not a node's), except for the
-        nodes a hook embeds: a ``detector`` or ``judge`` node config (``type: dynamiq.nodes.detectors.SystemOne``) is
-        built like any nested node, and in the earlier ``kind`` form of a ``detector`` the ``connection`` reference is
-        resolved to the workflow connection."""
+        nodes a hook embeds, in the fields its class lists in ``embedded_node_fields``: a node config there is built
+        like any nested node, taking the type the class gives in ``embedded_node_types`` when it names none. In the
+        earlier ``kind`` form of a ``detector`` the ``connection`` reference is resolved to the workflow connection."""
         if not isinstance(hooks_data, list):
             return hooks_data
         resolved = []
         for hook_data in hooks_data:
             if isinstance(hook_data, dict):
-                for field_name in HOOK_NODE_FIELDS:
+                hook_class = cls.get_hook_class(hook_data.get("type"))
+                for field_name in hook_class.embedded_node_fields:
                     node_data = hook_data.get(field_name)
-                    if field_name == "judge" and isinstance(node_data, dict) and not node_data.get("type"):
-                        node_data = {"type": DEFAULT_JUDGE_TYPE, **node_data}
+                    default_type = hook_class.embedded_node_types.get(field_name)
+                    if default_type and isinstance(node_data, dict) and not node_data.get("type"):
+                        node_data = {"type": default_type, **node_data}
                     if isinstance(node_data, dict) and cls.is_node_type(node_data.get("type")):
                         node = cls.get_updated_node_init_data_with_initialized_nodes({field_name: node_data}, **kwargs)
                         hook_data = {**hook_data, field_name: node[field_name]}
