@@ -81,16 +81,37 @@ class WorkspaceServer:
 
     approval: dict = field(default_factory=approval_form)
     keeps_asking: bool = False
+    # The status a server older than 2026-07-28 turns away a call that opens no session with, when it is one.
+    wants_session: int | None = None
     script: list[dict] = field(default_factory=list)
     calls: list[Call] = field(default_factory=list)
 
     def __call__(self, request: httpx.Request) -> httpx.Response:
+        if request.method == "DELETE":
+            return httpx.Response(200)
         body = json.loads(request.content)
         if "id" not in body:
             return httpx.Response(202)
         params = body.get("params") or {}
         self.calls.append(Call(body["method"], request.headers, params, body["id"]))
+        if self.wants_session and body["method"] == "tools/call":
+            if "mcp-session-id" not in request.headers:
+                return httpx.Response(self.wants_session, json={"jsonrpc": "2.0", "id": "server-error"})
+            return self.reply(body, result={"content": [{"type": "text", "text": "Event created"}], "isError": False})
         if body["method"] == "initialize":
+            if self.wants_session:
+                return httpx.Response(
+                    200,
+                    headers={"mcp-session-id": "s-1"},
+                    json=self.reply(
+                        body,
+                        result={
+                            "protocolVersion": "2025-06-18",
+                            "capabilities": {"tools": {}},
+                            "serverInfo": {"name": "SessionServer", "version": "1"},
+                        },
+                    ).json(),
+                )
             return self.reply(
                 body,
                 result={
@@ -660,6 +681,23 @@ async def test_a_call_that_asks_nobody_goes_out_as_before_and_reads_the_servers_
     assert person.shown == []
     assert [call.method for call in workspace.calls] == ["initialize", "tools/call"]
     assert workspace.tool_calls()[0].params["arguments"] == {"summary": "Architecture Review"}
+
+
+@pytest.mark.parametrize("status", [400, 404])
+@pytest.mark.asyncio
+async def test_a_server_that_wants_a_session_is_called_as_before_without_asking(workspace, monkeypatch, status):
+    workspace.wants_session = status
+    tool = asking_tool()
+    queue = Queue()
+    person = Person(queue, ["Allow once"])
+    listening(monkeypatch, MCPTool, person)
+
+    result = await tool.execute_async(tool.input_schema(summary="Architecture Review"), config=own_stream(tool, queue))
+
+    assert result["content"] == "Event created"
+    assert person.shown == []
+    assert [call.method for call in workspace.tool_calls()] == ["tools/call", "tools/call"]
+    assert "mcp-session-id" in workspace.tool_calls()[1].headers
 
 
 @pytest.mark.parametrize(

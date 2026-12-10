@@ -683,6 +683,19 @@ def stop_unless_still_wanted(config: RunnableConfig) -> None:
         raise TimeoutError("The tool timed out while the person decided, so their answer was not acted on.")
 
 
+def refused_unread(error: BaseException) -> bool:
+    """Whether an MCP server turned a request away before reading it: an HTTP 4xx, or the SDK's ``Session
+    terminated`` for a 404. A server older than 2026-07-28 does so with a call that opens no session."""
+    import httpx  # deferred, as the MCP SDK is
+    from mcp.shared.exceptions import McpError  # deferred: the MCP SDK loads a web server stack
+
+    if isinstance(error, BaseExceptionGroup):
+        return bool(error.exceptions) and all(refused_unread(inner) for inner in error.exceptions)
+    if isinstance(error, httpx.HTTPStatusError):
+        return 400 <= error.response.status_code < 500
+    return isinstance(error, McpError) and error.error.message == "Session terminated"
+
+
 def mcp_client_info(client_name: str | None) -> Any:
     """The ``Implementation`` an MCP server is told this client is, or ``None`` for the MCP SDK's default."""
     if client_name is None:
@@ -995,7 +1008,19 @@ class MCPTool(ConnectionNode):
         asked = False
         try:
             for round_number in range(MAX_ELICITATION_ROUNDS + 1):
-                result = await self._call_stateless(arguments, headers, request_state, input_responses, round_number)
+                try:
+                    result = await self._call_stateless(
+                        arguments, headers, request_state, input_responses, round_number
+                    )
+                except Exception as error:
+                    if round_number or not refused_unread(error):
+                        raise
+                    # A server older than 2026-07-28 wants a session: call it as before, without asking.
+                    logger.warning(
+                        f"Tool {self.name} - {self.id}: the server refused a 2026-07-28 request; calling without "
+                        f"asking. Error: {format_exception(error)}"
+                    )
+                    return await self._call(arguments, headers), False
                 if result.resultType != INPUT_REQUIRED:
                     return result.call_tool_result(), asked
                 if round_number == MAX_ELICITATION_ROUNDS:
