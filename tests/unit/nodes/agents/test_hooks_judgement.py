@@ -569,6 +569,24 @@ def test_a_pii_subclass_overriding_on_output_still_runs_alongside_judgement(syst
     assert len(called) == 1
 
 
+def test_on_output_judgement_sees_regex_masked_secrets_regardless_of_hook_order(system_one):
+    from dynamiq.nodes.agents.hooks import RegexHook
+
+    fake = system_one({"override_rules": 0.0})
+    secret = "sk-proj-abcdefghijklmnopqrstuvwxyz123456"
+    regex_hook = RegexHook(presets=["secrets"], action="mask")
+    judgement = make_hook(action="block", on=["input", "output"])
+
+    for hooks in ([regex_hook, judgement], [judgement, regex_hook]):
+        fake.requests.clear()
+        runner = HookRunner(hooks)
+        ctx = HookContext(hooks=[(f"{i}:{h.display_name}", h) for i, h in enumerate(hooks)])
+        final = runner.run(HookPoint.ON_OUTPUT, ctx, f"Your key is {secret}").value
+        assert final == "Your key is [REDACTED]"
+        assert fake.states == ["Your key is [REDACTED]"]
+        assert secret not in fake.states[0]
+
+
 def test_a_custom_hook_with_a_detector_node_keeps_component_init_and_tracing_redaction():
     from dynamiq.nodes.agents.hooks.builtin import GuardHook
 

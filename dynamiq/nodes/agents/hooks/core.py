@@ -375,12 +375,6 @@ class Hook(BaseModel):
         at the ``after`` points). Detectors return 1 so that masking hooks always run before them."""
         return 0
 
-    @classmethod
-    def _output_phases(cls) -> tuple[str, str] | None:
-        """Optional ``(mask_method, restore_method)`` split used when an ``order < 0`` output hook runs between
-        masking and restoration."""
-        return None
-
     def refund(self, ctx: HookContext, call: ToolCall) -> None:
         """A call this hook let through did not run after all (another hook refused it, or the human declined):
         give back what ``before_tool`` took, e.g. a call count."""
@@ -554,30 +548,17 @@ class HookRunner:
         ask, asked_by = None, None
         if point in REVERSED_POINTS:
             indexed.reverse()
-        active = [
-            (pos, index, hook)
-            for pos, (index, hook) in enumerate(indexed)
-            if point in hook.points() and not (point in TOOL_POINTS and call is not None and not hook.applies_to(call))
-        ]
-        # When an output hook runs before PII restore (order < 0, e.g. JudgementHook), split PIIHook into
-        # masking (order -2, before the judge) and restore (order 0, at its normal list position so later
-        # order-0 output hooks like RegexHook still see restored values).
-        has_pre_restore = point == HookPoint.ON_OUTPUT and any(hook.order(point) < 0 for _, _, hook in active)
-        steps: list[tuple[int, int, int, Hook, str]] = []
-        for pos, index, hook in active:
-            if has_pre_restore and (phases := type(hook)._output_phases()) is not None:
-                mask_method, restore_method = phases
-                steps.append((hook.order(point) - 2, pos, index, hook, mask_method))
-                steps.append((hook.order(point), pos, index, hook, restore_method))
-            else:
-                steps.append((hook.order(point), pos, index, hook, point.value))
-        steps.sort(key=lambda item: (item[0], item[1]))
+        indexed.sort(key=lambda item: item[1].order(point))
         passed: list[tuple[int, Hook]] = []
 
-        for _, _, index, hook, method_name in steps:
+        for index, hook in indexed:
+            if point not in hook.points():
+                continue
+            if point in TOOL_POINTS and call is not None and not hook.applies_to(call):
+                continue
             hook_ctx = ctx.for_call(hook_key=self.keys[index])
             try:
-                decision = self._invoke(hook, point, hook_ctx, value, call, method_name=method_name)
+                decision = self._invoke(hook, point, hook_ctx, value, call)
             except (HookBlockedException, RecoverableAgentException):
                 self._refund(passed, point, ctx, call)
                 raise
@@ -635,15 +616,8 @@ class HookRunner:
         return block.as_
 
     @staticmethod
-    def _invoke(
-        hook: Hook,
-        point: HookPoint,
-        ctx: HookContext,
-        value: Any,
-        call: ToolCall | None,
-        method_name: str | None = None,
-    ):
-        method = getattr(hook, method_name or point.value)
+    def _invoke(hook: Hook, point: HookPoint, ctx: HookContext, value: Any, call: ToolCall | None):
+        method = getattr(hook, point.value)
         if point == HookPoint.AFTER_TOOL:
             args = (ctx, call, value)
         elif point == HookPoint.BEFORE_TOOL:
