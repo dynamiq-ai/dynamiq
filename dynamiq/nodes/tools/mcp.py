@@ -817,6 +817,16 @@ def elicitation_request_id(*parts: Any) -> str:
     return hashlib.sha256(json.dumps(parts, sort_keys=True, default=str).encode()).hexdigest()[:16]
 
 
+# The id of a form field's question: ``<elicitation_request_id>:<field name>``.
+_ELICITATION_QUESTION_ID = re.compile(r"[0-9a-f]{16}:")
+
+
+def answers_an_elicitation(answers: list[Answer]) -> bool:
+    """Whether the answers are to an MCP server's form, which only an elicitation wait takes from ``HeldAnswers``,
+    and not, say, to a human feedback tool's questions."""
+    return any(_ELICITATION_QUESTION_ID.match(answer.question_id) for answer in answers)
+
+
 def mcp_header_value(value: str) -> str:
     """The value as an MCP header carries it: as it is when it is plain visible ASCII, else Base64-encoded between the
     sentinel markers, as is a plain value that looks encoded."""
@@ -1394,8 +1404,8 @@ class MCPTool(ConnectionNode):
                 if not queue_turn:
                     return taken[0]
                 asker.run_on_node_execute_stream(config.callbacks, event=event, **kwargs)
-                # Replies to other calls, such as an approval or a human feedback tool's words, after a resume; put back
-                # on the stream for their calls once this one has its answer.
+                # Replies to other calls, such as an approval or a human feedback tool's answers, after a resume;
+                # put back on the stream for their calls once this one has its answer.
                 others: list[_Reply] = []
                 try:
                     while True:
@@ -1413,7 +1423,7 @@ class MCPTool(ConnectionNode):
                         answers = reply.data.answers or []
                         if any(answer.question_id in asked for answer in answers):
                             return answers
-                        if answers:
+                        if answers_an_elicitation(answers):
                             held.hold(answers)
                         else:
                             others.append(reply)

@@ -444,8 +444,12 @@ def test_an_answer_read_by_another_calls_wait_reaches_its_own_call(workspace, mo
 
 @pytest.mark.parametrize(
     "other_reply",
-    [{"is_approved": True, "request_id": "approval-1", "feedback": ""}, {"content": "use the staging calendar"}],
-    ids=["a hook approval", "a feedback reply"],
+    [
+        {"is_approved": True, "request_id": "approval-1", "feedback": ""},
+        {"content": "use the staging calendar"},
+        {"answers": [{"question_id": "0", "selected": ["Staging"]}]},
+    ],
+    ids=["a hook approval", "a feedback reply", "a feedback tool's answers to its questions"],
 )
 def test_another_calls_reply_on_the_stream_neither_cancels_the_form_nor_is_lost(workspace, monkeypatch, other_reply):
     tool = asking_tool()
