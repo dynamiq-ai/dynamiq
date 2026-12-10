@@ -700,6 +700,9 @@ def test_a_judgement_hook_is_checked_as_the_sdk_loads_it():
 
 
 def test_the_judge_of_a_judgement_hook_needs_an_id_and_a_name_like_any_nested_node():
-    errors = errors_of(flow_with(agent(hooks=[judgement_hook(judge=system_one_judge(id="", name=""))])))
-    assert [e for e in errors if "needs an `id`" in e], errors
-    assert [e for e in errors if "needs a `name`" in e], errors
+    for hook_type in ("dynamiq.nodes.agents.hooks.JudgementHook", "judgement"):
+        bad_judge = system_one_judge(id="", name="", streaming={"enabled": True, "event": "  "})
+        errors = errors_of(flow_with(agent(hooks=[judgement_hook(type=hook_type, judge=bad_judge)])))
+        assert [e for e in errors if "needs an `id`" in e], (hook_type, errors)
+        assert [e for e in errors if "needs a `name`" in e], (hook_type, errors)
+        assert [e for e in errors if "streaming.event is blank" in e], (hook_type, errors)

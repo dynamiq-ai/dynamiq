@@ -292,7 +292,7 @@ class Hook(BaseModel):
 
     hook_type: ClassVar[str | None] = None
     screens_context: ClassVar[bool] = False
-    embedded_node_fields: ClassVar[tuple[str, ...]] = ()
+    embedded_node_fields: ClassVar[tuple[str, ...]] = ("detector", "judge")
 
     @model_serializer(mode="wrap")
     def _serialize_with_type(self, handler):

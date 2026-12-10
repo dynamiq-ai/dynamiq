@@ -447,14 +447,20 @@ def test_warn_leaves_delegate_final_tool_result_unwrapped_while_block_still_bloc
     delegated = ToolCall(name="sub-agent", input={"input": "hi"}, is_sub_agent=True, delegate_final=True)
     result = ToolResult(content="EVIL delegated answer")
 
-    warn_hook = make_hook(action="warn", on=["input", "tool_result"])
+    warn_hook = make_hook(action="warn", on=["input", "tool_result"], warn_note="[screened]")
     assert warn_hook.after_tool(HookContext(), delegated, result) is ALLOW
     assert len(fake.requests) == 0
+
+    # A failed delegation returns its error to the parent LLM as an observation, so warn still screens it.
+    failed_decision = warn_hook.after_tool(HookContext(), delegated, ToolResult(error="EVIL sub-agent error"))
+    assert isinstance(failed_decision, Modify)
+    assert failed_decision.value.error == "[screened]\n\n<tool_result>\nEVIL sub-agent error\n</tool_result>"
+    assert len(fake.requests) == 1
 
     block_hook = make_hook(action="block", on=["input", "tool_result"], on_violation="answer")
     decision = block_hook.after_tool(HookContext(), delegated, result)
     assert isinstance(decision, Block) and decision.as_ == BlockAs.ANSWER
-    assert len(fake.requests) == 1
+    assert len(fake.requests) == 2
 
 
 def test_in_an_agent_run_delegate_final_sub_agent_answer_is_not_wrapped_by_warn(system_one):
@@ -517,3 +523,21 @@ def test_on_output_judgement_runs_before_pii_restore_regardless_of_hook_order(sy
         assert restored == "Sent to Contact alice@example.com"
         assert fake.states == ["Sent to Contact email"]
         assert all("alice@example.com" not in state for state in fake.states)
+
+
+def test_a_custom_hook_with_a_detector_node_keeps_component_init_and_tracing_redaction():
+    from dynamiq.nodes.agents.hooks.builtin import GuardHook
+
+    class CustomDetectorGuard(GuardHook):
+        detector: PromptInjectionDetector
+
+    postponed = PromptInjectionDetector(
+        connection=HuggingFace(api_key="hf-secret"),
+        is_postponed_component_init=True,
+    )
+    assert postponed.is_postponed_component_init
+    agent = build_agent([CustomDetectorGuard(detector=postponed)])
+    assert not postponed.is_postponed_component_init
+    traced = agent.to_dict(for_tracing=True)
+    assert "hf-secret" not in json.dumps(traced, default=str)
+    assert traced["hooks"][0]["detector"]["connection"]["type"] == "dynamiq.connections.HuggingFace"

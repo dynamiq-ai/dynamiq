@@ -1301,9 +1301,10 @@ class JudgementHook(GuardHook):
         return self.violation() if self.action == "block" else Modify(self._wrap(text, "user_message"))
 
     def after_tool(self, ctx: HookContext, call: ToolCall, result: ToolResult) -> Decision:
-        # A delegated sub-agent's result goes straight to the user as the final answer, with no parent
-        # model turn after it to read a screening note. Only block (or an on_output hook) applies there.
-        if self.action == "warn" and call.delegate_final:
+        # A successful delegated sub-agent's result goes straight to the user as the final answer,
+        # with no parent model turn after it to read a screening note. A recoverable error still
+        # returns to the parent model as an observation, so it is screened like any other tool error.
+        if self.action == "warn" and call.delegate_final and result.error is None:
             return ALLOW
         if not self.triggered(ctx, result):
             return ALLOW

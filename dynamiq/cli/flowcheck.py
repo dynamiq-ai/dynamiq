@@ -624,10 +624,18 @@ def nested_nodes(node: dict, label):
     """
     for key, value in node.items():
         for index, item in enumerate(value if isinstance(value, list) else [value]):
-            if isinstance(item, dict) and isinstance(item.get("type"), str) and "." in item["type"]:
+            if not isinstance(item, dict) or not isinstance(item.get("type"), str):
+                continue
+            if "." in item["type"]:
                 place = f"{key}[{index}]" if isinstance(value, list) else key
                 item_label = f"{label} > {item.get('id') or item.get('name') or place}"
                 yield item_label, item
+                yield from nested_nodes(item, item_label)
+            elif key == "hooks":
+                # Built-in hooks may be written with their short name (e.g. `type: judgement`).
+                # The hook itself is not a node, so only descend into any nodes inside it.
+                place = f"{key}[{index}]" if isinstance(value, list) else key
+                item_label = f"{label} > {item.get('name') or place}"
                 yield from nested_nodes(item, item_label)
 
 
