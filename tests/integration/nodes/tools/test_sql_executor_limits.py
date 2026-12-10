@@ -1675,6 +1675,34 @@ def test_clickhouse_leaves_readonly_to_a_profile_that_sets_it(mocker, fixed):
     assert settings["limit"] == 11 and settings["max_execution_time"] == 60
 
 
+def test_clickhouse_refuses_to_read_where_the_profile_fixes_readonly_at_zero(mocker):
+    """A user who may write, and may not set readonly, would run a read-only query with nothing to hold it to
+    reading."""
+    fake = FakeClickHouse(readonly="0", fixed=("readonly",))
+    mocker.patch("clickhouse_connect.get_client", return_value=fake)
+
+    with pytest.raises(ToolExecutionException, match="readonly = 0"):
+        run(CH, "SELECT 1")
+
+    assert fake.queries == []
+
+
+def test_clickhouse_refuses_a_profile_that_fixes_the_time_limit_to_break(mocker):
+    """With timeout_overflow_mode = 'break' the server stops a query at the time limit and returns the rows it read
+    so far, which the tool would take for all of them."""
+    fake = FakeClickHouse(
+        readonly="1",
+        fixed=FakeClickHouse.SETTINGS,
+        profile={"max_execution_time": "30", "timeout_overflow_mode": "break"},
+    )
+    mocker.patch("clickhouse_connect.get_client", return_value=fake)
+
+    with pytest.raises(ToolExecutionException, match="timeout_overflow_mode = 'break'"):
+        run(CH, "SELECT 1")
+
+    assert fake.queries == []
+
+
 def test_clickhouse_leaves_out_settings_the_server_does_not_know(mocker):
     fake = FakeClickHouse(unknown=("timeout_overflow_mode",))
     mocker.patch("clickhouse_connect.get_client", return_value=fake)

@@ -802,7 +802,8 @@ class SQLExecutor(ConnectionNode):
 
         Raises:
             ToolExecutionException: If the user may not set the time limit and its settings profile sets none: a
-                query could then run without end, and closing its response reads the rest of it first.
+                query could then run without end, and closing its response reads the rest of it first. Also if a
+                read-only query can't be held to reading, or the profile fixes timeout_overflow_mode = 'break'.
         """
         client = self._clickhouse_client()
         settings, time_limit = _clickhouse_settings(client, limits)
@@ -1413,6 +1414,29 @@ def _clickhouse_settings(client: Any, limits: _Limits) -> tuple[dict[str, Any], 
         for name, value in wanted.items()
         if (setting := profile.get(name)) is not None and setting.changeable and setting.takes(value)
     }
+    connected_readonly = client.server_settings.get("readonly")
+    if (
+        "readonly" in wanted
+        and "readonly" not in settings
+        and (connected_readonly is None or str(connected_readonly.value) == "0")
+    ):
+        raise ToolExecutionException(
+            "ClickHouse: the connection's user may write, and its settings profile holds readonly = 0, so a query "
+            "can't be held to reading. Give the user a settings profile with readonly = 1 or 2, or allow writes.",
+            recoverable=True,
+        )
+    if (
+        "timeout_overflow_mode" in wanted
+        and "timeout_overflow_mode" not in settings
+        and (overflow := profile.get("timeout_overflow_mode")) is not None
+        and overflow.value == "break"
+    ):
+        raise ToolExecutionException(
+            "ClickHouse: the connection's settings profile holds timeout_overflow_mode = 'break', so a query past "
+            "the time limit would return part of its rows as if they were all of them. Give the user a settings "
+            "profile with timeout_overflow_mode = 'throw', or one that lets them change it.",
+            recoverable=True,
+        )
     sent = settings.get("max_execution_time")
     return settings, profile_time_limit if sent is None else float(sent)
 
