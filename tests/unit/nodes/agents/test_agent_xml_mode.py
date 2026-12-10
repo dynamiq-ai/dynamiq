@@ -84,6 +84,29 @@ def test_answer_tags_inside_a_tool_input_reach_the_tool_intact(query):
     assert [(name, args["query"]) for name, args in TOOL_CALLS] == [("search", query)]
 
 
+@pytest.mark.parametrize(
+    "answer",
+    [
+        "Use `a < b && c > d`, see <https://example.com/r&d>.",
+        "Wrap it in <b>bold</b> & keep a < b.",
+        '```html\n<div class="x">a &amp; b</div>\n```',
+    ],
+    ids=["operators_and_autolink", "inline_html", "escaped_entity_in_code"],
+)
+def test_special_characters_written_without_escaping_reach_the_tool_and_the_answer_intact(answer):
+    # The XML instructions tell the model to write <, > and & as they are, in every tag.
+    query = "R&D where a < b && c > d"
+    action = (
+        "<output><thought>I look up R&D costs where a < b.</thought><action>search</action>"
+        f'<action_input>{{"query": "{query}"}}</action_input></output>'
+    )
+
+    result = run_xml([action, f"<output><thought>Done & checked: 1 < 2.</thought><answer>{answer}</answer></output>"])
+
+    assert [(name, args["query"]) for name, args in TOOL_CALLS] == [("search", query)]
+    assert result.output["content"] == answer
+
+
 def test_an_answer_written_after_an_action_is_never_streamed():
     agent = build_agent(
         tools=[SearchTool()],
