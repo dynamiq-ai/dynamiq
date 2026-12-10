@@ -384,6 +384,18 @@ def test_a_missing_judge_connection_names_the_connection(tmp_path):
             WorkflowYAMLLoader.load(file_path=path, connection_manager=cm, init_components=True)
 
 
+def test_a_yaml_judge_without_type_defaults_to_system_one(tmp_path):
+    no_type_yaml = JUDGEMENT_YAML.replace("          type: dynamiq.nodes.detectors.SystemOne\n", "")
+    path = os.path.join(tmp_path, "no_judge_type.yaml")
+    with open(path, "w") as f:
+        f.write(no_type_yaml)
+    workflow = Workflow.from_yaml_file(path, init_components=True)
+    hook = workflow.flow.nodes[0].hooks[0]
+    assert isinstance(hook, JudgementHook) and isinstance(hook.judge, SystemOne)
+    assert hook.judge.connection.api_key == "ts-key" and hook.judge.model == "jev-latest"
+    assert not hook.judge.is_postponed_component_init and hook.judge.client is not None
+
+
 def test_the_standalone_judgement_guardrail_example_round_trips(tmp_path, monkeypatch):
     monkeypatch.setenv("TYPESAFE_API_KEY", "ts-key")
     monkeypatch.setenv("OPENAI_API_KEY", "key")

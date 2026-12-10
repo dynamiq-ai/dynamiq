@@ -18,6 +18,7 @@ from dynamiq.utils.lazy_imports import OptionalDependencyError
 from dynamiq.utils.logger import logger
 
 HOOK_NODE_FIELDS = ("detector", "judge")
+DEFAULT_JUDGE_TYPE = "dynamiq.nodes.detectors.SystemOne"
 
 
 class WorkflowYAMLLoaderException(Exception):
@@ -599,6 +600,8 @@ class WorkflowYAMLLoader:
             if isinstance(hook_data, dict):
                 for field_name in HOOK_NODE_FIELDS:
                     node_data = hook_data.get(field_name)
+                    if field_name == "judge" and isinstance(node_data, dict) and not node_data.get("type"):
+                        node_data = {"type": DEFAULT_JUDGE_TYPE, **node_data}
                     if isinstance(node_data, dict) and cls.is_node_type(node_data.get("type")):
                         node = cls.get_updated_node_init_data_with_initialized_nodes({field_name: node_data}, **kwargs)
                         hook_data = {**hook_data, field_name: node[field_name]}

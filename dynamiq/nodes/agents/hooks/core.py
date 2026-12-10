@@ -375,6 +375,11 @@ class Hook(BaseModel):
         at the ``after`` points). Detectors return 1 so that masking hooks always run before them."""
         return 0
 
+    def on_output_restore(self, ctx: HookContext, answer: Any) -> Decision:
+        """Optional final pass at ``on_output``, run after detectors and judges (order 2) so masking runs before
+        external screening and restoration runs only after screening passes."""
+        return ALLOW
+
     def refund(self, ctx: HookContext, call: ToolCall) -> None:
         """A call this hook let through did not run after all (another hook refused it, or the human declined):
         give back what ``before_tool`` took, e.g. a call count."""
@@ -548,17 +553,24 @@ class HookRunner:
         ask, asked_by = None, None
         if point in REVERSED_POINTS:
             indexed.reverse()
-        indexed.sort(key=lambda item: item[1].order(point))
-        passed: list[tuple[int, Hook]] = []
-
-        for index, hook in indexed:
+        steps: list[tuple[int, int, int, Hook, str]] = []
+        for pos, (index, hook) in enumerate(indexed):
             if point not in hook.points():
                 continue
             if point in TOOL_POINTS and call is not None and not hook.applies_to(call):
                 continue
+            if point == HookPoint.ON_OUTPUT and type(hook).on_output_restore is not Hook.on_output_restore:
+                steps.append((hook.order(point), pos, index, hook, "_on_output_mask"))
+                steps.append((2, pos, index, hook, "on_output_restore"))
+            else:
+                steps.append((hook.order(point), pos, index, hook, point.value))
+        steps.sort(key=lambda item: (item[0], item[1]))
+        passed: list[tuple[int, Hook]] = []
+
+        for _, _, index, hook, method_name in steps:
             hook_ctx = ctx.for_call(hook_key=self.keys[index])
             try:
-                decision = self._invoke(hook, point, hook_ctx, value, call)
+                decision = self._invoke(hook, point, hook_ctx, value, call, method_name=method_name)
             except (HookBlockedException, RecoverableAgentException):
                 self._refund(passed, point, ctx, call)
                 raise
@@ -616,8 +628,15 @@ class HookRunner:
         return block.as_
 
     @staticmethod
-    def _invoke(hook: Hook, point: HookPoint, ctx: HookContext, value: Any, call: ToolCall | None):
-        method = getattr(hook, point.value)
+    def _invoke(
+        hook: Hook,
+        point: HookPoint,
+        ctx: HookContext,
+        value: Any,
+        call: ToolCall | None,
+        method_name: str | None = None,
+    ):
+        method = getattr(hook, method_name or point.value)
         if point == HookPoint.AFTER_TOOL:
             args = (ctx, call, value)
         elif point == HookPoint.BEFORE_TOOL:

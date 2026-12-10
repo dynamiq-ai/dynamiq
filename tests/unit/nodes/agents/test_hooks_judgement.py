@@ -507,9 +507,9 @@ def test_warn_summarizes_binary_bytes_tool_result_when_metadata_flags(system_one
     assert "b'" not in decision.value.content
 
 
-def test_on_output_judgement_runs_before_pii_restore_regardless_of_hook_order(system_one):
+def test_on_output_judgement_runs_after_pii_mask_and_before_pii_restore_regardless_of_hook_order(system_one):
     fake = system_one({"override_rules": 0.0})
-    pii = PIIHook(on=["input"], action="mask", restore_in_output=True)
+    pii = PIIHook(on=["input", "output"], action="mask", restore_in_output=True)
     judgement = make_hook(action="block", on=["output"])
 
     for hooks in ([pii, judgement], [judgement, pii]):
@@ -519,10 +519,16 @@ def test_on_output_judgement_runs_before_pii_restore_regardless_of_hook_order(sy
         masked = runner.run(HookPoint.ON_INPUT, ctx, "Contact alice@example.com").value
         assert "<EMAIL_1>" in masked and "alice@example.com" not in masked
 
-        restored = runner.run(HookPoint.ON_OUTPUT, ctx, f"Sent to {masked}").value
-        assert restored == "Sent to Contact alice@example.com"
-        assert fake.states == ["Sent to Contact email"]
-        assert all("alice@example.com" not in state for state in fake.states)
+        raw_answer = f"Sent to {masked}; cc bob@corp.com card 4111 1111 1111 1111"
+        final = runner.run(HookPoint.ON_OUTPUT, ctx, raw_answer).value
+        assert "alice@example.com" in final
+        assert "bob@corp.com" not in final and "4111 1111 1111 1111" not in final
+        assert "<EMAIL_2>" in final and "<CREDIT_CARD_1>" in final
+        assert len(fake.states) == 1
+        sent = fake.states[0]
+        assert "alice@example.com" not in sent
+        assert "bob@corp.com" not in sent
+        assert "4111 1111 1111 1111" not in sent
 
 
 def test_a_custom_hook_with_a_detector_node_keeps_component_init_and_tracing_redaction():
