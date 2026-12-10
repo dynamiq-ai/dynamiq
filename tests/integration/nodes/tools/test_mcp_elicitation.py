@@ -442,6 +442,28 @@ def test_an_answer_read_by_another_calls_wait_reaches_its_own_call(workspace, mo
     }
 
 
+@pytest.mark.parametrize(
+    "other_reply",
+    [{"is_approved": True, "request_id": "approval-1", "feedback": ""}, {"content": "use the staging calendar"}],
+    ids=["a hook approval", "a feedback reply"],
+)
+def test_another_calls_reply_on_the_stream_neither_cancels_the_form_nor_is_lost(workspace, monkeypatch, other_reply):
+    tool = asking_tool()
+    queue = Queue()
+    # After a resume the reply to another call (an approval, or a human feedback tool's words) waits on the stream.
+    other = json.dumps({"event": "streaming", "entity_id": "other-call", "data": other_reply})
+    queue.put(other)
+    person = Person(queue, ["Allow once"])
+    listening(monkeypatch, MCPTool, person)
+
+    asyncio.run(tool.execute_async(tool.input_schema(summary="Architecture Review"), config=own_stream(tool, queue)))
+
+    assert answers_taken(workspace) == {"Architecture Review": ALLOWED_ONCE}
+    # Put back on the stream, as it came, for the call it answers.
+    assert json.loads(queue.get_nowait()) == json.loads(other)
+    assert queue.empty()
+
+
 def wait_until(condition, timeout: float = 5) -> None:
     deadline = time.monotonic() + timeout
     while not condition() and time.monotonic() < deadline:

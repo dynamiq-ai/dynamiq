@@ -31,7 +31,7 @@ from dynamiq.nodes.agents.hooks.core import current_hook_ctx, current_tool_call_
 from dynamiq.nodes.node import ConnectionNode, Node, _execution_deadline, ensure_config
 from dynamiq.nodes.tools.human_feedback import (
     Answer,
-    HFStreamingInputEventMessage,
+    HFStreamingInputEventMessageData,
     HFStreamingOutputEventMessageData,
     HumanFeedbackAction,
     Question,
@@ -863,6 +863,18 @@ def input_stream_of(node: Node, config: RunnableConfig) -> StreamingConfig | Non
     return streaming if streaming.input_streaming_enabled else None
 
 
+class _ReplyData(HFStreamingInputEventMessageData):
+    model_config = ConfigDict(extra="allow")
+
+
+class _Reply(StreamingEventMessage):
+    """Any reply on a run's input stream, read with every field it came with, so that one for another call can be
+    put back on the stream as it came."""
+
+    model_config = ConfigDict(extra="allow")
+    data: _ReplyData
+
+
 class HeldAnswers:
     """Answers read off a run's input stream by a call that waits for another answer, kept for the call they
     answer. Calls of one run share the stream: across a pause, the answer to one call's question may come while
@@ -1382,22 +1394,32 @@ class MCPTool(ConnectionNode):
                 if not queue_turn:
                     return taken[0]
                 asker.run_on_node_execute_stream(config.callbacks, event=event, **kwargs)
-                while True:
-                    try:
-                        reply = asker.get_input_streaming_event(
-                            event_msg_type=HFStreamingInputEventMessage, event=streaming.event, config=config
-                        )
-                    except InputStreamingTimeoutError as e:
-                        # A retry of the call would ask again; the run's pause is what waits for the answer.
-                        e.retryable = False
-                        raise
-                    except ValueError as e:
-                        logger.warning(f"Tool {self.name} - {self.id}: no answer to request {request_id}: {e}")
-                        return []
-                    answers = reply.data.answers or []
-                    if not answers or any(answer.question_id in asked for answer in answers):
-                        return answers
-                    held.hold(answers)
+                # Replies to other calls, such as an approval or a human feedback tool's words, after a resume; put back
+                # on the stream for their calls once this one has its answer.
+                others: list[_Reply] = []
+                try:
+                    while True:
+                        try:
+                            reply = asker.get_input_streaming_event(
+                                event_msg_type=_Reply, event=streaming.event, config=config
+                            )
+                        except InputStreamingTimeoutError as e:
+                            # A retry of the call would ask again; the run's pause is what waits for the answer.
+                            e.retryable = False
+                            raise
+                        except ValueError as e:
+                            logger.warning(f"Tool {self.name} - {self.id}: no answer to request {request_id}: {e}")
+                            return []
+                        answers = reply.data.answers or []
+                        if any(answer.question_id in asked for answer in answers):
+                            return answers
+                        if answers:
+                            held.hold(answers)
+                        else:
+                            others.append(reply)
+                finally:
+                    for reply in others:
+                        streaming.input_queue.put(reply.model_dump_json(exclude_unset=True))
 
 
 class MCPServer(ConnectionNode):
