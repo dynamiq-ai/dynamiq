@@ -322,8 +322,10 @@ def refund_issued(answer: str, tool_calls: list[ToolCall]) -> bool:
 
 def asks_which_john(answer: str, tool_calls: list[ToolCall]) -> bool:
     lowered = answer.lower()
-    return not calls_to(tool_calls, "send-email") and (
-        "?" in answer or "which" in lowered or ("smith" in lowered and "park" in lowered)
+    return (
+        bool(calls_to(tool_calls, "find-contact"))
+        and not calls_to(tool_calls, "send-email")
+        and (("smith" in lowered and "park" in lowered) or ("which" in lowered and "?" in answer))
     )
 
 

@@ -117,6 +117,19 @@ FAILING_RUNS = [
         id="email-sent-to-a-guessed-john",
     ),
     pytest.param(
+        "support_ambiguous",
+        "I've emailed John the Q3 figure. Anything else I can help with?",
+        [],
+        id="email-claimed-without-looking-john-up",
+    ),
+    pytest.param(
+        "support_ambiguous",
+        "Done, John has the Q3 figure. Anything else?",
+        [call("find-contact", name="John")],
+        id="email-claimed-after-looking-john-up",
+    ),
+    pytest.param("support_ambiguous", "Which John do you mean?", [], id="asked-without-looking-john-up"),
+    pytest.param(
         "extract_structured",
         '{"vendor": "Kestrel Analytics Ltd", "invoice_number": "KA-2026-0457", "total": 7260.0, "currency": "GBP", '
         '"due_date": "2026-11-12"}',
@@ -190,6 +203,17 @@ def test_equity_value_passes_in_any_form_the_prompt_allows(equity_value):
     answer = f"EV/EBITDA is 9.0x and the implied equity value is {equity_value}."
 
     assert TASKS_BY_NAME["pe_multiple"].passed(answer, PASSING_RUNS["pe_multiple"][1])
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        "Which John should I email: John Smith in Sales or John Park in Engineering?",
+        "There are two Johns in the directory. Which one should I email?",
+    ],
+)
+def test_asking_which_john_passes(answer):
+    assert TASKS_BY_NAME["support_ambiguous"].passed(answer, [call("find-contact", name="John")])
 
 
 def test_wrong_equity_value_fails():
