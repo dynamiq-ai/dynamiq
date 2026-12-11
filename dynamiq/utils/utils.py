@@ -104,7 +104,8 @@ def truncate_text_for_embedding(
         return text[: max_chars - truncation_msg_len] + truncation_message
     else:
         half_length = (max_chars - truncation_msg_len) // 2
-        return text[:half_length] + truncation_message + text[-half_length:]
+        # `text[-0:]` is the whole text, so slice the tail from an explicit start.
+        return text[:half_length] + truncation_message + text[len(text) - half_length :]
 
 
 def generate_uuid() -> str:
