@@ -83,3 +83,14 @@ def test_backward_compatibility_with_strings():
     result_string = truncate_text_for_embedding(text, max_tokens=20, truncation_method="START")
 
     assert result_enum == result_string
+
+
+def test_middle_truncation_with_room_for_only_the_message():
+    """When the message leaves under two characters, no text may be appended after it."""
+    text = "A" * 1000
+    message = "...[truncated for embedding]..."
+    # 8 tokens is 32 characters: the 31-character message leaves no room for either half.
+    result = truncate_text_for_embedding(text, max_tokens=8, truncation_method=TruncationMethod.MIDDLE)
+
+    assert result == message
+    assert len(result) <= 32
