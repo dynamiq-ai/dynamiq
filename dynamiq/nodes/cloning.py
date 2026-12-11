@@ -10,10 +10,13 @@ id-keyed config field only has to be handled once.
 
 import re
 from collections.abc import Callable, Collection, Iterable, Iterator
+from functools import cache, partial
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
 from pydantic import BaseModel
+
+from dynamiq.connections import MCPStreamableHTTP
 
 if TYPE_CHECKING:
     from dynamiq.nodes.node import Node
@@ -230,33 +233,44 @@ def _models(obj: Any, seen: set[int] | None = None) -> Iterator[BaseModel]:
             yield from _models(item, seen)
 
 
-def reply_waiting_nodes(obj: Any) -> list["Node"]:
-    """The nodes in ``obj`` that wait for a human reply: asking feedback tools, approval-gated nodes and the
-    agents that hook approvals are asked under.
+def reply_waiting_nodes(obj: Any, run_input: Any = None) -> list["Node"]:
+    """The nodes in ``obj`` that wait for a human reply: asking feedback tools, approval-gated nodes, MCP tools and
+    servers that put what their server asks to the person, and the agents that hook approvals and those questions are
+    asked under.
 
     A reply finds its node by the id the node asked under, which is the id its caller registered the
     node's input queue for. A copy that renamed such a node would ask under an id nobody registered,
     and the reply would never reach it. A feedback tool fixed to send information never waits.
+
+    Args:
+        obj: The nodes to look through.
+        run_input: What the nodes run with, such as a Map's items. A call may turn an MCP tool's asking on for one
+            run (``mcp_elicitation_enabled``), as its own input or as the ``tool_params`` of the agent that runs it.
+            Reading it costs as much as it holds, so it is read only for a tool or server it could turn to ask.
     """
     # Imported here: the node and tool modules import this one.
     from dynamiq.nodes.node import Node
     from dynamiq.nodes.tools.human_feedback import HumanFeedbackAction, HumanFeedbackTool
 
+    turned_on = cache(partial(_turns_asking_on, run_input))
     nodes = [
         model
         for model in _models(obj)
         if (isinstance(model, HumanFeedbackTool) and model.action != HumanFeedbackAction.INFO)
         or (isinstance(model, Node) and model.approval.enabled)
+        or _elicits(model, turned_on)
     ]
-    return nodes + [agent for agent in _hook_approvers(obj) if all(agent is not node for node in nodes)]
+    return nodes + [agent for agent in _approvers(obj, turned_on) if all(agent is not node for node in nodes)]
 
 
-def _hook_approvers(obj: Any) -> list["Node"]:
-    """The agents in ``obj`` that a hook approval may be asked under.
+def _approvers(obj: Any, asking_turned_on: Callable[[], bool]) -> list["Node"]:
+    """The agents in ``obj`` that a hook approval or an MCP server's question may be asked under.
 
-    An agent asks under its own id, or, without an input stream of its own, under the id of the agent that runs it.
-    So these are the agents whose hooks can ask, every agent beneath one whose asking hook is inherited, and the
-    agents above them.
+    An agent asks under its own id, or, without an input stream of its own, under the id of the agent that runs it,
+    and an MCP tool without an input stream of its own asks as the agent that runs it would. So these are the agents
+    whose hooks can ask, every agent beneath one whose asking hook is inherited, the agents that hold an MCP tool or
+    server that asks, and the agents above them. A sub-agent that a factory builds at each call holds nothing until
+    then, so neither its hooks nor its tools are seen here.
     """
     # Imported here: the agent module imports this one.
     from dynamiq.nodes.agents.base import Agent
@@ -271,9 +285,13 @@ def _hook_approvers(obj: Any) -> list["Node"]:
             if isinstance(value, Agent):
                 asking = [hook for hook in value.hooks if _asks_over_stream(hook)]
                 chain = (*chain, value)
-                if inherited or asking:
+                # An agent keeps its servers off its fields, and the tools of one that lists them at each run too.
+                servers_ask = any(_elicits(server, asking_turned_on) for server in value._mcp_servers)
+                if inherited or asking or servers_ask:
                     approvers.update((id(agent), agent) for agent in chain)
                 inherited = inherited or any(hook.inherit for hook in asking)
+            elif _elicits(value, asking_turned_on):
+                approvers.update((id(agent), agent) for agent in chain)
             for field_name in type(value).model_fields:
                 walk(getattr(value, field_name, None), chain, inherited, seen)
         elif isinstance(value, (list, tuple)):
@@ -296,6 +314,40 @@ def _asks_over_stream(hook: Any) -> bool:
     if isinstance(hook, ToolPolicyHook):
         return hook.approval and hook.feedback_method == FeedbackMethod.STREAM
     return type(hook).__module__ != builtin.__name__ and HookPoint.BEFORE_TOOL in hook.points()
+
+
+def _elicits(node: Any, asking_turned_on: Callable[[], bool]) -> bool:
+    """Whether ``node`` is an MCP tool that may put what its server asks to the person (form elicitation), or a server
+    whose tools may: over streamable HTTP, the one transport a tool asks over, one set to ask, or any once the run's
+    input turns asking on."""
+    # Imported here: the tool module imports the agent module, which imports this one.
+    from dynamiq.nodes.tools.mcp import MCPServer, MCPTool
+
+    return (
+        isinstance(node, (MCPTool, MCPServer))
+        and isinstance(node.connection, MCPStreamableHTTP)
+        and (node.elicitation_enabled or asking_turned_on())
+    )
+
+
+def _turns_asking_on(value: Any, seen: set[int] | None = None) -> bool:
+    """Whether a run's input turns an MCP tool's asking on anywhere in it: as a tool's input carries the switch, or as
+    an agent's ``tool_params`` do for its tools, at whatever depth they nest."""
+    # Imported here: the tool module imports the agent module, which imports this one.
+    from dynamiq.nodes.tools.mcp import MCP_ELICITATION_FIELD
+
+    seen = set() if seen is None else seen
+    if isinstance(value, (BaseModel, dict, list, tuple)):
+        if id(value) in seen:
+            return False
+        seen.add(id(value))
+    if isinstance(value, BaseModel):
+        value = {name: getattr(value, name, None) for name in type(value).model_fields} | (value.model_extra or {})
+    if isinstance(value, dict):
+        return bool(value.get(MCP_ELICITATION_FIELD)) or any(_turns_asking_on(item, seen) for item in value.values())
+    if isinstance(value, (list, tuple)):
+        return any(_turns_asking_on(item, seen) for item in value)
+    return False
 
 
 def carry_mock_exclusions(config: "RunnableConfig", id_map: dict[str, set[str]]) -> "RunnableConfig":

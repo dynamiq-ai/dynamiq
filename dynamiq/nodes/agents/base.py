@@ -62,7 +62,7 @@ from dynamiq.nodes.agents.hooks import (
     resolve_hook,
 )
 from dynamiq.nodes.agents.hooks.builtin import map_strings
-from dynamiq.nodes.agents.hooks.core import sanitize_tool_name
+from dynamiq.nodes.agents.hooks.core import current_tool_call_id, sanitize_tool_name
 from dynamiq.nodes.agents.prompts.manager import AgentPromptManager
 from dynamiq.nodes.agents.prompts.templates import AGENT_PROMPT_TEMPLATE
 from dynamiq.nodes.agents.shared_session import (
@@ -89,9 +89,9 @@ from dynamiq.nodes.agents.utils import (
     told_file_names,
     tool_output_text,
 )
-from dynamiq.nodes.cloning import carry_mock_exclusions, regenerate_node_ids
+from dynamiq.nodes.cloning import carry_mock_exclusions, regenerate_node_ids, reply_waiting_nodes
 from dynamiq.nodes.llms import BaseLLM
-from dynamiq.nodes.node import NodeDependency, ensure_config
+from dynamiq.nodes.node import NodeDependency, ensure_config, share_input_queues
 from dynamiq.nodes.schema_utils import strip_inaccessible_fields
 from dynamiq.nodes.tools.context_manager import ContextManagerTool
 from dynamiq.nodes.tools.file_tools import (
@@ -1937,8 +1937,10 @@ class Agent(AgentIterativeCheckpointMixin, Node):
         clone: bool = True,
         override_source_ids: list[str] | None = None,
         target_id: str | None = None,
+        keep_ids: frozenset[str] = frozenset(),
     ) -> tuple[Node, RunnableConfig]:
-        """Prepare a tool for isolated execution: optionally clone, regenerate IDs, align config overrides."""
+        """Prepare a tool for isolated execution: optionally clone, regenerate IDs (except ``keep_ids``), align config
+        overrides."""
         base_config = ensure_config(config)
         if tool is None:
             logger.warning(f"Agent {self.name} - {self.id}: no tool to clone for execution.")
@@ -1947,7 +1949,7 @@ class Agent(AgentIterativeCheckpointMixin, Node):
         id_map: dict[str, set[str]] = {}
         if clone:
             try:
-                tool = regenerate_node_ids(tool.clone(), id_map)
+                tool = regenerate_node_ids(tool.clone(), id_map, keep_ids=keep_ids)
             except Exception as e:
                 logger.warning(f"Agent {self.name} - {self.id}: failed to clone tool {tool.name}: {e}")
                 return tool, base_config
@@ -2557,8 +2559,14 @@ class Agent(AgentIterativeCheckpointMixin, Node):
             # wrapper — which short-circuits, keeping the sub-agent's LLM and tools from running.
             tool_to_run = resolved_agent if resolved_agent is not None else tool
             tool_config = ensure_config(config)
+            waiting_nodes = []
             if is_parallel and not is_child_agent and tool_to_run.is_clone_safe_for_parallel():
-                tool_to_run, tool_config = self._clone_tool_for_execution(tool_to_run, tool_config)
+                # A node waiting for a human reply is found by the id it asks under, so the call's copy keeps that id,
+                # and the parallel calls take turns on the input queue they then share, as a Map's items do.
+                waiting_nodes = reply_waiting_nodes(tool_to_run, merged_input)
+                tool_to_run, tool_config = self._clone_tool_for_execution(
+                    tool_to_run, tool_config, keep_ids=frozenset(node.id for node in waiting_nodes)
+                )
             if is_child_agent and tool.is_factory_mode and not is_delegation_mocked:
                 tool_to_run, tool_config = self._clone_tool_for_execution(
                     resolved_agent,
@@ -2624,14 +2632,17 @@ class Agent(AgentIterativeCheckpointMixin, Node):
                 if run_ctx is not None:
                     with run_ctx.lock:
                         run_ctx.pending_calls[reservation_id] = (run_ctx, hook_call(merged_input))
+                call_token = current_tool_call_id.set(tool_run_id)
                 try:
-                    tool_result = tool_to_run.run(
-                        input_data=merged_input,
-                        config=tool_config,
-                        run_depends=deepcopy(self._run_depends),
-                        **child_kwargs,
-                    )
+                    with share_input_queues(waiting_nodes, tool_config):
+                        tool_result = tool_to_run.run(
+                            input_data=merged_input,
+                            config=tool_config,
+                            run_depends=deepcopy(self._run_depends),
+                            **child_kwargs,
+                        )
                 finally:
+                    current_tool_call_id.reset(call_token)
                     if run_ctx is not None:
                         with run_ctx.lock:
                             run_ctx.pending_calls.pop(reservation_id, None)

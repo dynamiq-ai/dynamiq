@@ -1592,7 +1592,7 @@ wheels = [
 
 [[package]]
 name = "dynamiq"
-version = "0.75.0"
+version = "0.76.0"
 source = { editable = "." }
 dependencies = [
     { name = "boto3", marker = "python_full_version >= '3.11.5'" },

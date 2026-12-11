@@ -1,29 +1,53 @@
 import asyncio
 import base64
 import binascii
+import hashlib
 import io
 import json
 import keyword
 import mimetypes
 import os
 import re
+import threading
+import time
+import weakref
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import field
+from enum import Enum
 from types import GenericAlias
 from typing import Any, ForwardRef, Literal, Union
-from urllib.parse import unquote, urlsplit
+from urllib.parse import unquote, urlparse, urlsplit
 
-from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, create_model
+from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, create_model, model_validator
 
+from dynamiq.checkpoints.types import RunPausedException
 from dynamiq.connections import MCPSse, MCPStdio, MCPStreamableHTTP
+from dynamiq.connections.connections import merge_mcp_http_headers
 from dynamiq.executors.context import ContextAwareThreadPoolExecutor
 from dynamiq.nodes import NodeGroup
 from dynamiq.nodes.agents.exceptions import ToolExecutionException
-from dynamiq.nodes.agents.hooks.core import sanitize_tool_name
-from dynamiq.nodes.node import ConnectionNode, ensure_config
+from dynamiq.nodes.agents.hooks.core import current_hook_ctx, current_tool_call_id, sanitize_tool_name
+from dynamiq.nodes.node import ConnectionNode, Node, _execution_deadline, ensure_config
+from dynamiq.nodes.tools.human_feedback import (
+    Answer,
+    HFStreamingInputEventMessageData,
+    HFStreamingOutputEventMessageData,
+    HumanFeedbackAction,
+    Question,
+    QuestionOption,
+    answers_an_elicitation,
+)
 from dynamiq.nodes.tools.utils import sanitize_filename
 from dynamiq.runnables import RunnableConfig
-from dynamiq.types.cancellation import check_cancellation
+from dynamiq.types.cancellation import CanceledException, check_cancellation
 from dynamiq.types.mocking import MockConfig
+from dynamiq.types.streaming import (
+    InputStreamingTimeoutError,
+    StreamingConfig,
+    StreamingEntitySource,
+    StreamingEventMessage,
+)
 from dynamiq.utils import is_called_from_async_context
 from dynamiq.utils.files import MAX_TOOL_RESULT_FILES
 from dynamiq.utils.logger import logger
@@ -555,6 +579,51 @@ def attach_mcp_http_headers_field(model: type[BaseModel]) -> type[BaseModel]:
     )
 
 
+MCP_ELICITATION_FIELD = "mcp_elicitation_enabled"
+MCP_ELICITATION_EXTRA_KEY = "is_mcp_elicitation_enabled"
+MCP_ELICITATION_SCHEMA_EXTRA = {"is_accessible_to_agent": False, MCP_ELICITATION_EXTRA_KEY: True}
+
+
+def is_mcp_elicitation_field(field: Any) -> bool:
+    """True when this is Dynamiq's hidden per-call elicitation switch, not a tool argument."""
+    extra = getattr(field, "json_schema_extra", None)
+    return isinstance(extra, dict) and extra.get(MCP_ELICITATION_EXTRA_KEY) is True
+
+
+def split_mcp_call_settings(input_data: BaseModel) -> tuple[dict[str, Any], dict[str, Any] | None, bool | None]:
+    """Split Dynamiq's per-call settings off the payload that will be sent as MCP tool arguments.
+
+    Returns the arguments, the HTTP headers, and whether this call may ask the person (``None`` when the
+    caller left it to the tool's ``elicitation_enabled``).
+    """
+    input_dict, headers = split_mcp_http_headers(input_data)
+    field = type(input_data).model_fields.get(MCP_ELICITATION_FIELD)
+    if field is None or not is_mcp_elicitation_field(field):
+        return input_dict, headers, None
+    return input_dict, headers, input_dict.pop(MCP_ELICITATION_FIELD, None)
+
+
+def attach_mcp_elicitation_field(model: type[BaseModel]) -> type[BaseModel]:
+    """Add a hidden ``mcp_elicitation_enabled`` field unless the MCP tool already declares that name."""
+    if MCP_ELICITATION_FIELD in model.model_fields:
+        return model
+    return create_model(
+        model.__name__,
+        __base__=model,
+        mcp_elicitation_enabled=(
+            bool | None,
+            Field(
+                default=None,
+                description=(
+                    "Whether this call may ask the person to answer what the MCP server asks (elicitation). "
+                    "Overrides the tool's elicitation_enabled for one call. Not forwarded as a tool argument."
+                ),
+                json_schema_extra=dict(MCP_ELICITATION_SCHEMA_EXTRA),
+            ),
+        ),
+    )
+
+
 def create_input_schema_from_json_schema(
     schema_dict: dict[str, Any], model_name: str = "MCPToolSchema", definitions: dict[str, Any] | None = None
 ) -> type[BaseModel]:
@@ -575,6 +644,294 @@ class ServerMetadata(BaseModel):
     model_config = ConfigDict(extra="allow")
 
 
+ELICITATION_ENABLED_DESCRIPTION = (
+    "Ask the person to answer what the MCP server asks before it acts (form elicitation), such as an approval. A call "
+    "then goes out as a 2026-07-28 request that declares form elicitation, which needs a streamable HTTP server of "
+    "that revision. Each form is put to the person on the run's input stream (the agent's, or the tool's own), and "
+    "the call is sent again with their answer. A run without an input stream calls as before."
+)
+CLIENT_NAME_DESCRIPTION = (
+    "The name this client gives the MCP server. A server may show it to the person, as Google Workspace's servers do "
+    "in an approval question. The MCP SDK's default when unset."
+)
+
+# The revision in which every request carries its client's capabilities. A stateless server forgets what an
+# initialize handshake declared, so only a call that declares form elicitation itself is asked to wait for a person.
+STATELESS_PROTOCOL_VERSION = "2026-07-28"
+# Rounds of answers one call may take before it is given up, so a server that keeps asking never holds a run.
+MAX_ELICITATION_ROUNDS = 3
+INPUT_REQUIRED = "input_required"
+ELICITATION_CREATE = "elicitation/create"
+# A header value MCP carries Base64-encoded between these markers, when it is not plain visible ASCII.
+HEADER_BASE64_PREFIX = "=?base64?"
+HEADER_BASE64_SUFFIX = "?="
+
+
+class ElicitationAction(str, Enum):
+    """How the client answers an elicitation: with the form's content, or without any."""
+
+    ACCEPT = "accept"
+    DECLINE = "decline"
+    CANCEL = "cancel"
+
+
+class StatelessCallResult(BaseModel):
+    """A ``tools/call`` result of the 2026-07-28 revision: the call's result, or a request for input first.
+
+    With ``input_required`` the server ran nothing: it asks for ``inputRequests`` and takes the call again with
+    the answers and ``requestState`` (multi round-trip requests). Other fields are those of ``CallToolResult``.
+    """
+
+    model_config = ConfigDict(extra="allow")
+
+    resultType: Literal["complete", "input_required"] = "complete"
+    inputRequests: dict[str, Any] | None = None
+    requestState: str | None = None
+
+    def call_tool_result(self) -> Any:
+        """The complete result as the SDK's ``CallToolResult``."""
+        from mcp.types import CallToolResult  # deferred: the MCP SDK loads a web server stack, which takes 0.3 s
+
+        return CallToolResult.model_validate(self.model_dump(exclude={"resultType", "inputRequests", "requestState"}))
+
+
+class MCPElicitationQuestion(Question):
+    """A question an MCP server asks through elicitation, put to the person as the server words it.
+
+    The server decides how many choices it offers, so the two to four of an agent's own questions do not apply.
+    """
+
+    @model_validator(mode="after")
+    def validate_options(self):
+        if not self.options:
+            raise ValueError("A question of an MCP server needs at least one choice.")
+        return self
+
+
+class MCPElicitationChoice(BaseModel):
+    """One choice the server offers: the value it takes back, and its label, shown to the person as it is."""
+
+    value: str
+    label: str
+
+
+class MCPElicitationServer(BaseModel):
+    """The MCP server that asks: the node that lists its tools, and the host it answers on."""
+
+    id: str | None = None
+    name: str | None = None
+    host: str | None = None
+
+
+class MCPElicitation(BaseModel):
+    """What a client needs to show a server's questions as the server's: who asks, for which tool, and the value
+    behind each label, by question id."""
+
+    server: MCPElicitationServer
+    tool: str
+    choices: dict[str, list[MCPElicitationChoice]]
+
+
+class MCPElicitationEventMessageData(HFStreamingOutputEventMessageData):
+    """A human-feedback question an MCP server asks. ``request_id`` stays the same for the same question of the same
+    call, also when the call runs again after a resume."""
+
+    questions: list[MCPElicitationQuestion]
+    request_id: str
+    elicitation: MCPElicitation
+
+
+class MCPElicitationEventMessage(StreamingEventMessage):
+    data: MCPElicitationEventMessageData
+
+
+class FormField(BaseModel):
+    """A single-select field of a form elicitation, with its choices as the server labels them."""
+
+    name: str
+    title: str | None = None
+    choices: list[MCPElicitationChoice]
+
+
+def read_form_fields(requested_schema: Any) -> list[FormField] | None:
+    """The fields of a form elicitation's ``requestedSchema``, each a single choice among labelled values.
+
+    Returns ``None`` when the form cannot be put to a person as choices: a field that takes text, a number, a
+    boolean or several values, a value that is not text, or two choices with one label.
+    """
+    properties = requested_schema.get("properties") if isinstance(requested_schema, dict) else None
+    if not isinstance(properties, dict) or not properties:
+        return None
+    fields = []
+    for name, schema in properties.items():
+        if not isinstance(schema, dict):
+            return None
+        if isinstance(schema.get("enum"), list):
+            values = schema["enum"]
+            names = schema.get("enumNames")
+            labels = names if isinstance(names, list) and len(names) == len(values) else values
+        elif isinstance(schema.get("oneOf"), list):
+            values = [option.get("const") if isinstance(option, dict) else None for option in schema["oneOf"]]
+            labels = [
+                option.get("title", option.get("const")) if isinstance(option, dict) else None
+                for option in schema["oneOf"]
+            ]
+        else:
+            return None
+        all_text = all(isinstance(item, str) for item in [*values, *labels])
+        if not values or not all_text or len(set(labels)) != len(labels):
+            return None
+        title = schema.get("title")
+        fields.append(
+            FormField(
+                name=name,
+                title=title if isinstance(title, str) else None,
+                choices=[MCPElicitationChoice(value=value, label=label) for value, label in zip(values, labels)],
+            )
+        )
+    return fields
+
+
+def form_answer(fields: list[tuple[str, FormField]], answers: list[Answer]) -> dict[str, Any]:
+    """The elicitation result for the person's answers to a form's questions, given as ``(question id, field)``.
+
+    Only one of the labels offered, picked for every field, accepts the form, with the value behind each label.
+    Anything else (no answer, words of their own, a label that was not offered) cancels it, which a server takes
+    as a refusal: an action nobody chose never runs.
+    """
+    by_question = {answer.question_id: answer for answer in answers}
+    content = {}
+    for question_id, form_field in fields:
+        answer = by_question.get(question_id)
+        if answer is None or answer.custom_text or len(answer.selected) != 1:
+            return {"action": ElicitationAction.CANCEL.value}
+        value = next((choice.value for choice in form_field.choices if choice.label == answer.selected[0]), None)
+        if value is None:
+            return {"action": ElicitationAction.CANCEL.value}
+        content[form_field.name] = value
+    return {"action": ElicitationAction.ACCEPT.value, "content": content}
+
+
+def elicitation_request_id(*parts: Any) -> str:
+    """An id that is the same for the same question of the same call, as when the call runs again after a resume,
+    and differs once anything the person is shown or the call would do differs."""
+    return hashlib.sha256(json.dumps(parts, sort_keys=True, default=str).encode()).hexdigest()[:16]
+
+
+def mcp_header_value(value: str) -> str:
+    """The value as an MCP header carries it: as it is when it is plain visible ASCII, else Base64-encoded between the
+    sentinel markers, as is a plain value that looks encoded."""
+    plain = value == value.strip() and all(" " <= char <= "~" for char in value)
+    if plain and not (value.startswith(HEADER_BASE64_PREFIX) and value.endswith(HEADER_BASE64_SUFFIX)):
+        return value
+    return f"{HEADER_BASE64_PREFIX}{base64.b64encode(value.encode()).decode()}{HEADER_BASE64_SUFFIX}"
+
+
+def stop_unless_still_wanted(config: RunnableConfig) -> None:
+    """Raise when the call should not act on the person's answer any more: the run was canceled, or the node running
+    the call timed out while the person decided and its run went on without it."""
+    check_cancellation(config)
+    deadline = _execution_deadline.get()
+    if deadline is not None and time.monotonic() >= deadline:
+        raise TimeoutError("The tool timed out while the person decided, so their answer was not acted on.")
+
+
+def refused_unread(error: BaseException) -> bool:
+    """Whether an MCP server turned a request away before reading it: an HTTP 4xx, or the SDK's ``Session
+    terminated`` for a 404. A server older than 2026-07-28 does so with a call that opens no session."""
+    import httpx  # deferred, as the MCP SDK is
+    from mcp.shared.exceptions import McpError  # deferred: the MCP SDK loads a web server stack
+
+    if isinstance(error, BaseExceptionGroup):
+        return bool(error.exceptions) and all(refused_unread(inner) for inner in error.exceptions)
+    if isinstance(error, httpx.HTTPStatusError):
+        return 400 <= error.response.status_code < 500
+    return isinstance(error, McpError) and error.error.message == "Session terminated"
+
+
+def mcp_client_info(client_name: str | None) -> Any:
+    """The ``Implementation`` an MCP server is told this client is, or ``None`` for the MCP SDK's default."""
+    if client_name is None:
+        return None
+    from mcp.client.session import DEFAULT_CLIENT_INFO  # deferred: the MCP SDK loads a web server stack
+
+    return DEFAULT_CLIENT_INFO.model_copy(update={"name": client_name})
+
+
+def input_stream_of(node: Node, config: RunnableConfig) -> StreamingConfig | None:
+    """The node's streaming config for this run when it takes input, else ``None``."""
+    streaming = getattr(config.nodes_override.get(node.id), "streaming", None) or node.streaming
+    return streaming if streaming.input_streaming_enabled else None
+
+
+class _ReplyData(HFStreamingInputEventMessageData):
+    model_config = ConfigDict(extra="allow")
+
+
+class _Reply(StreamingEventMessage):
+    """Any reply on a run's input stream, read with every field it came with, so that one for another call can be
+    put back on the stream as it came."""
+
+    model_config = ConfigDict(extra="allow")
+    data: _ReplyData
+
+
+class HeldAnswers:
+    """Answers read off a run's input stream by a call that waits for another answer, kept for the call they
+    answer. Calls of one run share the stream: across a pause, the answer to one call's question may come while
+    another call waits on it. Safe for concurrent use."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._answers: dict[str, list[Answer]] = {}
+
+    def hold(self, answers: list[Answer]) -> None:
+        with self._lock:
+            for answer in answers:
+                self._answers[answer.question_id] = answers
+
+    def take(self, question_ids: set[str]) -> list[Answer] | None:
+        """The answers held for any of these questions, which are then held no more; ``None`` when there are none."""
+        with self._lock:
+            answers = next((self._answers[key] for key in question_ids if key in self._answers), None)
+            for answer in answers or []:
+                self._answers.pop(answer.question_id, None)
+            return answers
+
+
+_held_answers: "weakref.WeakKeyDictionary[Any, HeldAnswers]" = weakref.WeakKeyDictionary()
+_held_answers_guard = threading.Lock()
+
+
+def held_answers_of(queue: Any) -> HeldAnswers:
+    """The answers held for the calls that wait on this input queue, which is one run's."""
+    with _held_answers_guard:
+        held = _held_answers.get(queue)
+        if held is None:
+            held = _held_answers[queue] = HeldAnswers()
+        return held
+
+
+@contextmanager
+def one_request_at_a_time(config: RunnableConfig, until: Callable[[], bool] | None = None) -> Iterator[bool]:
+    """Hold the run's approval lock, which the agent's hook approvals take too, so two calls never put their
+    questions to the person at once. Yields whether the turn came: waiting for it ends early, without it, once
+    ``until`` holds. A waiting call still notices cancellation."""
+    ctx = current_hook_ctx.get()
+    if ctx is None:
+        yield True
+        return
+    while not ctx.approval_lock.acquire(timeout=0.5):
+        check_cancellation(config)
+        if until is not None and until():
+            yield False
+            return
+    try:
+        yield True
+    finally:
+        ctx.approval_lock.release()
+
+
 class MCPTool(ConnectionNode):
     """
     A tool that interacts with the MCP server, enabling execution of specific server-side functions.
@@ -589,7 +946,8 @@ class MCPTool(ConnectionNode):
 
     Per-run HTTP headers can be passed via agent ``tool_params`` on the hidden
     ``mcp_http_headers`` field. They are sent on the HTTP connection and are not forwarded as
-    MCP tool arguments.
+    MCP tool arguments. The hidden ``mcp_elicitation_enabled`` field likewise turns
+    ``elicitation_enabled`` on or off for one run, such as one nobody watches.
     """
 
     group: Literal[NodeGroup.TOOLS] = NodeGroup.TOOLS
@@ -601,6 +959,8 @@ class MCPTool(ConnectionNode):
     json_input_schema: dict[str, Any]
     connection: MCPSse | MCPStdio | MCPStreamableHTTP
     server_metadata: ServerMetadata = field(default_factory=dict)
+    elicitation_enabled: bool = Field(default=False, description=ELICITATION_ENABLED_DESCRIPTION)
+    client_name: str | None = Field(default=None, description=CLIENT_NAME_DESCRIPTION)
 
     def __init__(self, json_input_schema: dict[str, Any], **kwargs):
         """
@@ -637,10 +997,12 @@ class MCPTool(ConnectionNode):
             schema_dict (dict[str, Any]): A JSON schema dictionary describing the tool's expected input.
         """
         schema_dict = rename_keys_recursive(schema_dict, {"type_": "type"})
-        return attach_mcp_http_headers_field(
-            create_input_schema_from_json_schema(
-                schema_dict,
-                "MCPToolSchema",
+        return attach_mcp_elicitation_field(
+            attach_mcp_http_headers_field(
+                create_input_schema_from_json_schema(
+                    schema_dict,
+                    "MCPToolSchema",
+                )
             )
         )
 
@@ -669,9 +1031,11 @@ class MCPTool(ConnectionNode):
         """Also answer to the owning server, so it can be excluded by the name on the canvas.
 
         Tool names are discovered at runtime; the server is the node the operator actually
-        configured, so `exclude_ids={server.id}` has to reach the tools it owns.
+        configured, so `exclude_ids={server.id}` has to reach the tools it owns. A tool that runs
+        in its server's place (``resolve_mcp_node``) also answers to the id it was listed under.
         """
         ids, names = super().mock_identity
+        ids = ids | {self.authored_id}
         if self._owner_server is not None:
             ids = ids | {self._owner_server.id}
             if self._owner_server.name:
@@ -704,36 +1068,49 @@ class MCPTool(ConnectionNode):
         Returns:
             dict[str, Any]: A dictionary containing the tool's output.
         """
-        from mcp import ClientSession  # deferred: the MCP SDK loads a web server stack, which takes 0.3 s
-
         config = ensure_config(config)
         self.run_on_node_execute_run(config.callbacks, **kwargs)
         check_cancellation(config)
 
-        input_dict, http_headers = split_mcp_http_headers(input_data)
+        input_dict, http_headers, elicitation_enabled = split_mcp_call_settings(input_data)
+        asker = self._elicitation_asker(config, elicitation_enabled)
 
+        asked = False
         try:
-            async with self.connection.connect(headers=http_headers) as result:
-                read, write = result[:2]
-                async with ClientSession(read, write) as session:
-                    await session.initialize()
-                    result = await session.call_tool(self.name, input_dict)
+            if asker is None:
+                result = await self._call(input_dict, http_headers)
+            else:
+                result, asked = await self._call_asking(input_dict, http_headers, asker, config, **kwargs)
+        except (ToolExecutionException, InputStreamingTimeoutError, CanceledException, RunPausedException):
+            # A wait for the person that runs out pauses the run, and the agent replays this call when it resumes.
+            raise
         except Exception as e:
             error = format_exception(e)
             logger.error(f"Tool {self.name} - {self.id}: failed to get results. Error: {error}")
-            raise ToolExecutionException(
+            sent_as = (
+                " The call went out as an MCP 2026-07-28 request, as elicitation_enabled asks, which a server that "
+                "does not speak that revision refuses."
+                if asker is not None
+                else ""
+            )
+            failure = ToolExecutionException(
                 f"Tool '{self.name}' failed to call tool from the MCP server."
-                f"Error: {error}. Please analyze the error and take appropriate action.",
+                f"Error: {error}.{sent_as} Please analyze the error and take appropriate action.",
                 recoverable=True,
             )
+            failure.retryable = getattr(e, "retryable", True)
+            raise failure
 
         if result.isError:
             error_text = extract_text_from_mcp_content(result.content)
-            raise ToolExecutionException(
+            failure = ToolExecutionException(
                 f"Tool '{self.name}' returned an error from the MCP server: "
                 f"{error_text or 'unknown error'}. Please analyze the error and take appropriate action.",
                 recoverable=True,
             )
+            # Trying again would ask the person again what they just answered.
+            failure.retryable = not asked
+            raise failure
 
         raw_response = result.model_dump(mode="json", exclude_none=True)
         if not self.is_optimized_for_agents:
@@ -745,6 +1122,305 @@ class MCPTool(ConnectionNode):
         if files:
             output["files"] = files
         return output
+
+    async def _call(self, arguments: dict[str, Any], headers: dict[str, Any] | None) -> Any:
+        """Call the tool on a session opened with the initialize handshake, as revisions before 2026-07-28 do."""
+        from mcp import ClientSession  # deferred: the MCP SDK loads a web server stack, which takes 0.3 s
+
+        async with self.connection.connect(headers=headers) as streams:
+            read, write = streams[:2]
+            async with ClientSession(read, write, client_info=mcp_client_info(self.client_name)) as session:
+                await session.initialize()
+                return await session.call_tool(self.name, arguments)
+
+    def _elicitation_asker(self, config: RunnableConfig, enabled_for_call: bool | None) -> Node | None:
+        """The node whose input stream carries this call's questions to the person: the tool's own, else the one the
+        agent's approvals go out on. ``None`` when the call asks nobody and goes out as before."""
+        if not (self.elicitation_enabled if enabled_for_call is None else enabled_for_call):
+            return None
+        if not isinstance(self.connection, MCPStreamableHTTP):
+            logger.warning(
+                f"Tool {self.name} - {self.id}: elicitation needs a streamable HTTP server; calling without."
+            )
+            return None
+        ctx = current_hook_ctx.get()
+        for node in (self, ctx.approver if ctx is not None else None):
+            if node is not None and input_stream_of(node, config) is not None:
+                return node
+        logger.warning(f"Tool {self.name} - {self.id}: no input stream to ask the person on; calling without asking.")
+        return None
+
+    async def _call_asking(
+        self,
+        arguments: dict[str, Any],
+        headers: dict[str, Any] | None,
+        asker: Node,
+        config: RunnableConfig,
+        **kwargs,
+    ) -> tuple[Any, bool]:
+        """Call the tool as a 2026-07-28 request that declares form elicitation. While the server asks for input
+        instead of answering, put its questions to the person and send the same call again with their answers and
+        the server's ``requestState`` (multi round-trip requests). Nothing is held open while the person decides.
+
+        Returns the result, and whether the person was asked. Once they were, nothing this raises is retried, as a
+        retry would ask them again.
+        """
+        request_state = None
+        input_responses = None
+        asked = False
+        try:
+            for round_number in range(MAX_ELICITATION_ROUNDS + 1):
+                try:
+                    result = await self._call_stateless(
+                        arguments, headers, request_state, input_responses, round_number
+                    )
+                except Exception as error:
+                    if round_number or not refused_unread(error):
+                        raise
+                    # A server older than 2026-07-28 wants a session: call it as before, without asking.
+                    logger.warning(
+                        f"Tool {self.name} - {self.id}: the server refused a 2026-07-28 request; calling without "
+                        f"asking. Error: {format_exception(error)}"
+                    )
+                    return await self._call(arguments, headers), False
+                if result.resultType != INPUT_REQUIRED:
+                    return result.call_tool_result(), asked
+                if round_number == MAX_ELICITATION_ROUNDS:
+                    break
+                requests = result.inputRequests or {}
+                self._refuse_input_not_given(requests)
+                input_responses, asked_now = await self._answer_input_requests(
+                    requests, arguments, round_number, asker, config, **kwargs
+                )
+                asked = asked or asked_now
+                if asked_now:
+                    stop_unless_still_wanted(config)
+                request_state = result.requestState
+                input_responses = input_responses or None
+            raise ToolExecutionException(
+                f"Tool '{self.name}': the MCP server kept asking for input after {MAX_ELICITATION_ROUNDS} answers, "
+                "so the call was given up.",
+                recoverable=True,
+            )
+        except Exception as error:
+            if asked:
+                error.retryable = False
+            raise
+
+    async def _call_stateless(
+        self,
+        arguments: dict[str, Any],
+        headers: dict[str, Any] | None,
+        request_state: str | None,
+        input_responses: dict[str, Any] | None,
+        round_number: int,
+    ) -> StatelessCallResult:
+        """One 2026-07-28 ``tools/call``: no handshake, the protocol version and the capabilities in the request's
+        ``_meta`` and headers. ``requestState`` goes back exactly as the server gave it, and only when it gave one."""
+        from mcp import ClientSession  # deferred: the MCP SDK loads a web server stack, which takes 0.3 s
+        from mcp import types as mcp_types  # deferred, as above
+        from mcp.client.session import DEFAULT_CLIENT_INFO  # deferred, as above
+
+        client_info = mcp_client_info(self.client_name) or DEFAULT_CLIENT_INFO
+        params: dict[str, Any] = {
+            "name": self.name,
+            "arguments": arguments,
+            "_meta": {
+                "io.modelcontextprotocol/protocolVersion": STATELESS_PROTOCOL_VERSION,
+                "io.modelcontextprotocol/clientInfo": client_info.model_dump(exclude_none=True),
+                "io.modelcontextprotocol/clientCapabilities": {"elicitation": {"form": {}}},
+            },
+        }
+        if request_state is not None:
+            params["requestState"] = request_state
+        if input_responses is not None:
+            params["inputResponses"] = input_responses
+        request = mcp_types.ClientRequest(
+            mcp_types.CallToolRequest(params=mcp_types.CallToolRequestParams.model_validate(params))
+        )
+        protocol_headers = {
+            "MCP-Protocol-Version": STATELESS_PROTOCOL_VERSION,
+            "Mcp-Method": "tools/call",
+            "Mcp-Name": mcp_header_value(self.name),
+        }
+        async with self.connection.connect(headers=merge_mcp_http_headers(headers, protocol_headers)) as streams:
+            read, write = streams[:2]
+            async with ClientSession(read, write) as session:
+                # A retry is a request of its own and must not reuse the id of the one before it, which a new
+                # session would give it again: mcp 1.x numbers a session's requests from its counter.
+                session._request_id = round_number
+                return await session.send_request(request, StatelessCallResult)
+
+    def _refuse_input_not_given(self, requests: dict[str, Any]) -> None:
+        """Refuse, before anyone is asked, a call whose server asks for anything but form elicitation: the call
+        declares form elicitation alone, so a server may not ask it for more."""
+        for request in requests.values():
+            method = request.get("method") if isinstance(request, dict) else None
+            if method != ELICITATION_CREATE:
+                raise ToolExecutionException(
+                    f"Tool '{self.name}': the MCP server asked for {method!r}, which this client does not give, "
+                    "so the call was not made.",
+                    recoverable=True,
+                )
+
+    async def _answer_input_requests(
+        self,
+        requests: dict[str, Any],
+        arguments: dict[str, Any],
+        round_number: int,
+        asker: Node,
+        config: RunnableConfig,
+        **kwargs,
+    ) -> tuple[dict[str, Any], bool]:
+        """This client's answers to what the server asks, under the server's keys, and whether the person was asked."""
+        answers = {}
+        asked = False
+        for key, request in requests.items():
+            answers[key], asked_now = await self._answer_input_request(
+                request, arguments, round_number, asker, config, **kwargs
+            )
+            asked = asked or asked_now
+        return answers, asked
+
+    async def _answer_input_request(
+        self,
+        request: dict[str, Any],
+        arguments: dict[str, Any],
+        round_number: int,
+        asker: Node,
+        config: RunnableConfig,
+        **kwargs,
+    ) -> tuple[dict[str, Any], bool]:
+        """Put one form the server asks to the person. Returns their answer as an elicitation result, and whether they
+        were asked: a form that is not a choice among labels is declined without asking anyone."""
+        params = request.get("params") if isinstance(request.get("params"), dict) else {}
+        schema = params.get("requestedSchema")
+        fields = read_form_fields(schema) if params.get("mode", "form") == "form" else None
+        if fields is None:
+            logger.warning(f"Tool {self.name} - {self.id}: declined what the MCP server asks: it is not a choice.")
+            return {"action": ElicitationAction.DECLINE.value}, False
+        message = params.get("message") if isinstance(params.get("message"), str) else ""
+        server = self._elicitation_server()
+        # The agent's id for this call is kept when it replays the call after a resume, so the question asked again
+        # takes the answer given meanwhile, and an answer to one call or round never answers another.
+        request_id = elicitation_request_id(
+            current_tool_call_id.get(), round_number, server.model_dump(), self.name, arguments, message, schema
+        )
+        fields_by_question = [(f"{request_id}:{form_field.name}", form_field) for form_field in fields]
+        questions = [
+            MCPElicitationQuestion(
+                id=question_id,
+                question=form_field.title or form_field.name,
+                options=[QuestionOption(label=choice.label) for choice in form_field.choices],
+                allow_custom_answer=False,
+            )
+            for question_id, form_field in fields_by_question
+        ]
+        elicitation = MCPElicitation(
+            server=server,
+            tool=self.name,
+            choices={question_id: form_field.choices for question_id, form_field in fields_by_question},
+        )
+        answers = await asyncio.to_thread(
+            self._ask_person, asker, config, message, questions, request_id, elicitation, **kwargs
+        )
+        answer = form_answer(fields_by_question, answers)
+        logger.info(
+            f"Tool {self.name} - {self.id}: request {request_id} of the MCP server answered: "
+            f"{answer['action']} {answer.get('content', {})}"
+        )
+        return answer, True
+
+    def _elicitation_server(self) -> MCPElicitationServer:
+        """The server that asks, as a client shows it: the node that listed this tool, and the host it answers on."""
+        owner = self._owner_server
+        metadata = self.server_metadata
+        if isinstance(metadata, dict):  # the field defaults to a plain dict
+            metadata = ServerMetadata(**metadata)
+        url = getattr(self.connection, "url", None)
+        return MCPElicitationServer(
+            id=owner.id if owner is not None else metadata.id,
+            name=owner.name if owner is not None else metadata.name,
+            host=urlparse(url).hostname if url else None,
+        )
+
+    def _ask_person(
+        self,
+        asker: Node,
+        config: RunnableConfig,
+        message: str,
+        questions: list[MCPElicitationQuestion],
+        request_id: str,
+        elicitation: MCPElicitation,
+        **kwargs,
+    ) -> list[Answer]:
+        """Put the server's questions to the person on the asker's input stream and wait for the answers to them.
+
+        An answer to another call's question is kept for that call (``HeldAnswers``). A wait that runs out raises
+        ``InputStreamingTimeoutError``, which pauses the run; on resume the agent replays the call, the server asks
+        the same again, and an answer given to it meanwhile is taken. A stream that ends gives no answers, which
+        cancels the form.
+        """
+        streaming = input_stream_of(asker, config)
+        event = MCPElicitationEventMessage(
+            wf_run_id=config.run_id,
+            entity_id=asker.id,
+            data=MCPElicitationEventMessageData(
+                prompt=message,
+                action=HumanFeedbackAction.ASK,
+                questions=questions,
+                request_id=request_id,
+                elicitation=elicitation,
+            ),
+            event=streaming.event,
+            source=StreamingEntitySource(id=self.id, name=self.name, group=self.group, type=self.type),
+        )
+        asked = {question.id for question in questions}
+        held = held_answers_of(streaming.input_queue)
+        taken: list[list[Answer]] = []
+
+        def answered_meanwhile() -> bool:
+            answers = held.take(asked)
+            if answers is not None:
+                taken.append(answers)
+            return answers is not None
+
+        with one_request_at_a_time(config, until=answered_meanwhile) as turn:
+            # The answer to a question asked before a pause may already have been read off the stream by another
+            # call's wait; it is not asked again.
+            if not turn or answered_meanwhile():
+                return taken[0]
+            with asker._input_queue_turn(config, until=answered_meanwhile) as queue_turn:
+                # A Map's items share the queue: the answer may have been read off it while this call waited its turn.
+                if not queue_turn:
+                    return taken[0]
+                asker.run_on_node_execute_stream(config.callbacks, event=event, **kwargs)
+                # Replies to other calls, such as an approval or a human feedback tool's answers, after a resume;
+                # put back on the stream for their calls once this one has its answer.
+                others: list[str] = []
+                try:
+                    while True:
+                        try:
+                            reply = asker.get_input_streaming_event(
+                                event_msg_type=_Reply, event=streaming.event, config=config, others=others
+                            )
+                        except InputStreamingTimeoutError as e:
+                            # A retry of the call would ask again; the run's pause is what waits for the answer.
+                            e.retryable = False
+                            raise
+                        except ValueError as e:
+                            logger.warning(f"Tool {self.name} - {self.id}: no answer to request {request_id}: {e}")
+                            return []
+                        answers = reply.data.answers or []
+                        if any(answer.question_id in asked for answer in answers):
+                            return answers
+                        if answers_an_elicitation(answers):
+                            held.hold(answers)
+                        else:
+                            others.append(reply.model_dump_json(exclude_unset=True))
+                finally:
+                    for reply in others:
+                        streaming.input_queue.put(reply)
 
 
 class MCPServer(ConnectionNode):
@@ -801,6 +1477,8 @@ Usage Strategy:
             "without them, instead of failing. A listing that neither fails nor answers is still waited for."
         ),
     )
+    elicitation_enabled: bool = Field(default=False, description=ELICITATION_ENABLED_DESCRIPTION)
+    client_name: str | None = Field(default=None, description=CLIENT_NAME_DESCRIPTION)
     _mcp_tools: dict[str, MCPTool] = PrivateAttr(default_factory=dict)
 
     async def initialize_tools(self, headers: dict[str, Any] | None = None):
@@ -826,7 +1504,7 @@ Usage Strategy:
             transport = self.connection.connect(headers=headers) if headers else self.connection.connect()
             async with transport as result:
                 read, write = result[:2]
-                async with ClientSession(read, write) as session:
+                async with ClientSession(read, write, client_info=mcp_client_info(self.client_name)) as session:
                     await session.initialize()
                     page = await session.list_tools()
                     tools = list(page.tools)
@@ -847,6 +1525,8 @@ Usage Strategy:
                             connection=self.connection,
                             server_metadata=ServerMetadata(id=self.id, name=self.name, description=self.description),
                             is_optimized_for_agents=self.is_optimized_for_agents,
+                            elicitation_enabled=self.elicitation_enabled,
+                            client_name=self.client_name,
                         )
                         mcp_tool._owner_server = self
                         discovered[tool.name] = mcp_tool
@@ -959,17 +1639,22 @@ Usage Strategy:
 
 
 def resolve_mcp_node(node):
-    """Resolve an MCPServer wrapper to its single runnable MCPTool.
+    """Resolve an MCPServer wrapper to its single runnable MCPTool, which runs in the server's place.
 
     An MCPServer is a discovery wrapper whose execute() is disabled, so operators that wrap and
-    run a single child node (e.g. Map) must resolve it to the individual tool first. Non-MCPServer
-    nodes pass through unchanged.
+    run a single child node (e.g. Map) must resolve it to the individual tool first. The tool is
+    listed under an id of its own, while the server is the node its caller configured, so the
+    tool runs under the server's id and on its streaming: an input stream given for the server,
+    which a question of the server goes out on and its reply comes back to, is the tool's. The
+    tool still answers to the id it was listed under where a run excludes nodes from mocks.
+    Non-MCPServer nodes pass through unchanged.
 
     Args:
         node: The wrapped node to resolve.
 
     Returns:
-        The runnable node: the single MCPTool for an MCPServer, or node itself otherwise.
+        The runnable node: a copy of the MCPServer's single MCPTool under the server's id and on its
+        streaming, or node itself otherwise.
 
     Raises:
         ValueError: If the MCPServer does not resolve to exactly one tool.
@@ -979,7 +1664,10 @@ def resolve_mcp_node(node):
 
     tools = node.get_mcp_tools()
     if len(tools) == 1:
-        return tools[0]
+        (listed,) = tools
+        tool = listed.model_copy(update={"id": node.id, "streaming": node.streaming})
+        tool._authored_id = listed.authored_id
+        return tool
 
     selected = ", ".join(tool.name for tool in tools) or "none"
     raise ValueError(

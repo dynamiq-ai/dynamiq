@@ -333,6 +333,7 @@ def test_get_input_schema_handles_reserved_and_invalid_field_names():
 
     dumped = instance.model_dump(by_alias=True)
     dumped.pop("mcp_http_headers", None)
+    dumped.pop("mcp_elicitation_enabled", None)
     assert dumped == {
         "model_config": "cfg",
         "schema": 5,

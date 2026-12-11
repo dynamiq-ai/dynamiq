@@ -230,6 +230,9 @@ class HookContext:
 
 
 current_hook_ctx: contextvars.ContextVar[HookContext | None] = contextvars.ContextVar("agent_hook_ctx", default=None)
+# The id of the tool call an agent is running, which the agent keeps when it replays the call after a resume. A tool
+# that asks the person names its question by it, so an answer to one call never answers another.
+current_tool_call_id: contextvars.ContextVar[str | None] = contextvars.ContextVar("agent_tool_call_id", default=None)
 
 HOOK_REGISTRY: dict[str, type["Hook"]] = {}
 
