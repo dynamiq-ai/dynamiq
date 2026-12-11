@@ -13,6 +13,7 @@ def _mock_response(content, finish_reason, tool_calls=None):
     choice = MagicMock()
     choice.message.content = content
     choice.message.tool_calls = tool_calls
+    choice.message.reasoning_content = choice.message.thinking_blocks = None
     choice.finish_reason = finish_reason
     response = MagicMock()
     response.choices = [choice]

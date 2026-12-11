@@ -740,6 +740,9 @@ class BaseLLM(ConnectionNode):
         """
         content = response.choices[0].message.content
         result = {"content": content}
+        for field in ("reasoning_content", "thinking_blocks"):
+            if (value := getattr(response.choices[0].message, field, None)) is not None:
+                result[field] = value
         if tool_calls := response.choices[0].message.tool_calls:
             tool_calls_parsed = []
             for tc in tool_calls:
