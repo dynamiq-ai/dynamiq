@@ -124,6 +124,8 @@ def _parse_logical_condition(condition: dict[str, Any]) -> tuple[str, list[Any]]
         sql_query = f"({' AND '.join(query_parts)})"
     elif operator == "OR":
         sql_query = f"({' OR '.join(query_parts)})"
+    elif operator == "NOT":
+        sql_query = f"(NOT ({' AND '.join(query_parts)}))"
     else:
         msg = f"Unknown logical operator '{operator}'"
         raise VectorStoreFilterException(msg)
@@ -478,7 +480,7 @@ def _contains_any(field: str, value: Any) -> tuple[str, list]:
     return query, [field_name, field_name, text_values]
 
 
-LOGICAL_OPERATORS = ["AND", "OR"]
+LOGICAL_OPERATORS = ["AND", "OR", "NOT"]
 
 COMPARISON_OPERATORS = {
     "==": _equal,
