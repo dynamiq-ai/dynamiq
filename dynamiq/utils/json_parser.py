@@ -125,16 +125,16 @@ def _remove_comments_outside_strings(source: str) -> str:
                 result.append(c)
                 i += 1
         else:
-            # Currently inside a string
-            if c == str_delim:
-                if i > 0 and source[i - 1] == "\\":
-                    result.append(c)
-                    i += 1
-                else:
-                    in_str = False
-                    str_delim = None
-                    result.append(c)
-                    i += 1
+            # Currently inside a string. A backslash escapes the next character,
+            # so a string that ends in an escaped backslash still closes at its quote.
+            if c == "\\" and i + 1 < n:
+                result.append(source[i : i + 2])
+                i += 2
+            elif c == str_delim:
+                in_str = False
+                str_delim = None
+                result.append(c)
+                i += 1
             else:
                 result.append(c)
                 i += 1
