@@ -215,3 +215,27 @@ def test_write_and_query_against_local_qdrant():
 
     assert store.count_documents() == 2
     assert [document.content for document in store._query_by_embedding([1.0, 0.1, 0.0], top_k=1)] == ["tea"]
+
+
+def test_write_after_delete_all_without_create_if_not_exist():
+    client = QdrantClient(location=":memory:")
+    client.create_collection("docs", vectors_config=rest.VectorParams(size=3, distance=rest.Distance.COSINE))
+    store = QdrantVectorStore(client=client, index_name="docs", dimension=3)
+    store.write_documents([Document(id="1", content="tea", embedding=[1.0, 0.0, 0.0])])
+
+    store.delete_documents(delete_all=True)
+
+    assert store.count_documents() == 0
+    assert store.write_documents([Document(id="2", content="chess", embedding=[0.0, 1.0, 0.0])]) == 1
+
+
+def test_delete_all_documents_restores_payload_indexes(mock_qdrant_client):
+    store = QdrantVectorStore(
+        client=mock_qdrant_client,
+        payload_fields_to_index=[{"field_name": "metadata.user_id", "field_schema": "keyword"}],
+    )
+
+    store.delete_documents(delete_all=True)
+
+    mock_qdrant_client.create_collection.assert_called_once()
+    mock_qdrant_client.create_payload_index.assert_called_once()
