@@ -46,6 +46,10 @@ EXPRESSION_TYPE = "dynamiq.nodes.operators.Expression"
 SUB_WORKFLOW_TYPE = "dynamiq.nodes.operators.SubWorkflow"
 JUDGEMENT_TYPE = "dynamiq.nodes.tools.Judgement"
 HOOK_TYPE_PREFIX = "dynamiq.nodes.agents.hooks."
+JUDGEMENT_HOOK_TYPES = ("dynamiq.nodes.agents.hooks.JudgementHook", "judgement")
+JUDGEMENT_HOOK_POINTS = ("input", "tool_result", "output")
+JUDGEMENT_HOOK_ACTIONS = ("warn", "block")
+JUDGEMENT_HOOK_MATCHES = ("any", "all")
 
 # The values the platform accepts for the settings every node shares.
 STREAMING_MODES = ("all", "final")
@@ -60,6 +64,8 @@ RULE_MISSING_POLICIES = ("not_evaluated", "fail", "not_applicable")
 QUESTION_TYPES = ("noul", "choice", "score")
 CONFIDENCE_MODES = ("verbalized", "sampling")
 SYSTEM_ONE_TYPE = "dynamiq.nodes.detectors.SystemOne"
+# The longest state System One reads, so the most a judgement hook's `max_chars` may be.
+SYSTEM_ONE_MAX_CHARS = 128_000
 JUDGE_TYPE_PREFIXES = ("dynamiq.nodes.llms.", "dynamiq.nodes.agents.")
 MAX_CHOICE_OPTIONS = 255
 MAX_SCORE_LEVELS = 10
@@ -556,6 +562,8 @@ def validate(flow, known_types: set | None = None):
                     "Run `dynamiq connection list`."
                 )
 
+        errors.extend(check_hooks(node, label))
+
         # The API reports these as `cannot be blank` with no node name.
         if node_type.startswith("dynamiq.nodes.llms."):
             errors.extend(llm_requirements(node, f"node {label!r}"))
@@ -589,6 +597,7 @@ def validate(flow, known_types: set | None = None):
         # Expression node there compiles its text as a top-level one does, and is checked the
         # same way, labelled with the path to it.
         for nested_label, nested in nested_nodes(node, label):
+            errors.extend(check_hooks(nested, nested_label))
             if nested.get("type") in (RULES_TYPE, EXPRESSION_TYPE):
                 errors.extend(check_operator(nested, nested_label))
                 expression_errors, expression_warnings = check_expressions(nested, nested_label)
@@ -616,10 +625,21 @@ def nested_nodes(node: dict, label):
     """
     for key, value in node.items():
         for index, item in enumerate(value if isinstance(value, list) else [value]):
-            if isinstance(item, dict) and isinstance(item.get("type"), str) and "." in item["type"]:
+            if not isinstance(item, dict):
+                continue
+            item_type = item.get("type")
+            if not isinstance(item_type, str):
+                continue
+            if "." in item_type:
                 place = f"{key}[{index}]" if isinstance(value, list) else key
                 item_label = f"{label} > {item.get('id') or item.get('name') or place}"
                 yield item_label, item
+                yield from nested_nodes(item, item_label)
+            elif key == "hooks":
+                # Built-in hooks may be written with their short name (e.g. `type: judgement`).
+                # The hook itself is not a node, so only descend into any nodes inside it.
+                place = f"{key}[{index}]" if isinstance(value, list) else key
+                item_label = f"{label} > {item.get('name') or place}"
                 yield from nested_nodes(item, item_label)
 
 
@@ -1329,6 +1349,9 @@ def check_judgement(node, label) -> list:
             errors.append(f"{where}: type {kind!r} is not one of {', '.join(QUESTION_TYPES)}.")
         if not str(question.get("instructions") or "").strip():
             errors.append(f"{where} has no `instructions`.")
+        threshold = question.get("threshold")
+        if threshold is not None and not (_is_number(threshold) and 0 <= threshold <= 1):
+            errors.append(f"{where}: threshold {threshold!r} is not a number between 0 and 1.")
         if kind in ("choice", "score"):
             limit, what = (MAX_CHOICE_OPTIONS, "option") if kind == "choice" else (MAX_SCORE_LEVELS, "level")
             a_what = f"{'an' if what == 'option' else 'a'} {what}"
@@ -1372,6 +1395,74 @@ def check_judgement(node, label) -> list:
                 f"judgement {label!r}: sampling needs at least 2 samples, "
                 f"and `samples` is {'unset, so it defaults to 1' if samples is None else effective!r}."
             )
+    return errors
+
+
+def check_hooks(node: dict, label) -> list:
+    """The hooks of `node`, an agent at the top of the flow or inside another node."""
+    errors = []
+    for index, hook in enumerate(node.get("hooks") or []):
+        if isinstance(hook, dict) and hook.get("type") in JUDGEMENT_HOOK_TYPES:
+            errors.extend(check_judgement_hook(hook, f"hook {hook.get('name') or index!r} on node {label!r}"))
+    return errors
+
+
+def check_judgement_hook(hook, where) -> list:
+    """A `judgement` hook as the SDK loads it: a System One `judge` with its TypeSafe connection, and unique yes/no
+    questions, at least one enabled. `nested_nodes` checks the judge's `id` and `name` like any nested node."""
+    errors = []
+    judge = hook.get("judge")
+    if not isinstance(judge, dict):
+        errors.append(f"{where}: `judge` must be a {SYSTEM_ONE_TYPE!r} node object.")
+    elif judge.get("type") != SYSTEM_ONE_TYPE:
+        errors.append(f"{where}: `judge` must be a {SYSTEM_ONE_TYPE!r} node, got {judge.get('type')!r}.")
+    else:
+        errors.extend(
+            connection_requirement(judge, f"{where}: judge", "A System One judge carries a TypeSafe `connection`.")
+        )
+    questions = hook.get("questions")
+    if not isinstance(questions, list) or not questions:
+        errors.append(f"{where} has no `questions`; it needs at least one yes/no question.")
+        questions = []
+    names = []
+    for index, question in enumerate(questions):
+        if not isinstance(question, dict):
+            errors.append(f"{where}: questions[{index}] is not an object.")
+            continue
+        name = str(question.get("name") or "")
+        label = f"{where}: question {name or index!r}"
+        if not IDENTIFIER_RE.match(name):
+            errors.append(f"{label} has a name that is not an identifier.")
+        names.append(name)
+        if (question.get("type") or "noul") != "noul":
+            errors.append(f"{label}: type {question.get('type')!r} is not `noul`; a judgement hook asks yes/no only.")
+        if not str(question.get("instructions") or "").strip():
+            errors.append(f"{label} has no `instructions`.")
+        threshold = question.get("threshold")
+        if threshold is not None and not (_is_number(threshold) and 0 <= threshold <= 1):
+            errors.append(f"{label}: threshold {threshold!r} is not a number between 0 and 1.")
+    if duplicates := sorted({n for n in names if n and names.count(n) > 1}):
+        errors.append(f"{where}: question names used more than once: {', '.join(duplicates)}.")
+    if questions and not any(isinstance(q, dict) and q.get("enabled", True) is not False for q in questions):
+        errors.append(f"{where}: every question is disabled; enable at least one.")
+    threshold = hook.get("noul_threshold")
+    if threshold is not None and not (_is_number(threshold) and 0 <= threshold <= 1):
+        errors.append(f"{where}: noul_threshold {threshold!r} is not a number between 0 and 1.")
+    max_chars = hook.get("max_chars")
+    if max_chars is not None and not (
+        isinstance(max_chars, int) and not isinstance(max_chars, bool) and 0 < max_chars <= SYSTEM_ONE_MAX_CHARS
+    ):
+        errors.append(f"{where}: max_chars {max_chars!r} is not a whole number from 1 to {SYSTEM_ONE_MAX_CHARS:,}.")
+    action = hook.get("action", "warn")
+    if action not in JUDGEMENT_HOOK_ACTIONS:
+        errors.append(f"{where}: action {action!r} is not one of {', '.join(JUDGEMENT_HOOK_ACTIONS)}.")
+    if hook.get("match", "any") not in JUDGEMENT_HOOK_MATCHES:
+        errors.append(f"{where}: match {hook.get('match')!r} is not one of {', '.join(JUDGEMENT_HOOK_MATCHES)}.")
+    on = hook.get("on", ["input", "tool_result"])
+    if not isinstance(on, list) or not on or any(point not in JUDGEMENT_HOOK_POINTS for point in on):
+        errors.append(f"{where}: `on` {on!r} must list some of {', '.join(JUDGEMENT_HOOK_POINTS)}.")
+    elif action == "warn" and "output" in on:
+        errors.append(f"{where}: `action: warn` cannot apply to `output`; use `action: block` to screen the answer.")
     return errors
 
 

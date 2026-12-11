@@ -196,6 +196,19 @@ def test_system_one_answers_become_decisions_confidence_and_usage(system_one, po
     ]
 
 
+def test_a_yes_no_question_decides_on_its_own_threshold_or_the_nodes(system_one, post):
+    system_one.questions[0].threshold = 0.95  # the answer's 0.92 is a no for it, though a yes for the node's 0.5
+    output = system_one.run(input_data={"ticket": "Charged twice"}).output
+    assert output["decisions"]["is_urgent"] is False and output["answers"]["is_urgent"]["decision"] is False
+
+    system_one.questions[0].threshold = None
+    system_one.noul_threshold = 0.95
+    assert system_one.run(input_data={"ticket": "Charged twice"}).output["decisions"]["is_urgent"] is False
+
+    system_one.questions[0].threshold = 0.9
+    assert system_one.run(input_data={"ticket": "Charged twice"}).output["decisions"]["is_urgent"] is True
+
+
 def test_call_time_questions_replace_configured_ones_by_name_and_disabled_ones_are_not_asked(system_one, post):
     system_one.questions[2].enabled = False
     post.return_value = http(

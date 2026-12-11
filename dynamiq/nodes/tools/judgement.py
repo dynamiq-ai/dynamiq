@@ -98,7 +98,9 @@ class JudgementQuestion(Authored):
 
     `name` keys the answer and must be an identifier, so downstream nodes read it by path. A choice question
     lists its `options`; a score question lists its levels as `options` from lowest to highest. A yes/no
-    question may say what counts as a yes (`yes_when`) and as a no (`no_when`) where the boundary is not obvious.
+    question may say what counts as a yes (`yes_when`) and as a no (`no_when`) where the boundary is not obvious,
+    and the probability of a yes at or above which its decision is a yes (`threshold`); unset, the node's
+    `noul_threshold` applies.
     """
 
     id: str = Field(default_factory=generate_uuid)
@@ -108,6 +110,13 @@ class JudgementQuestion(Authored):
     options: list[JudgementOption] = []
     yes_when: str | None = None
     no_when: str | None = None
+    threshold: float | None = Field(
+        default=None,
+        ge=0.0,
+        le=1.0,
+        description="For a yes/no question, the probability of a yes at or above which it is a yes; unset, the "
+        "node's `noul_threshold` applies.",
+    )
     enabled: bool = True
 
     @field_validator("instructions")
@@ -152,8 +161,8 @@ class JudgementInputSchema(BaseModel):
         description=(
             "Questions to ask, by name: one replaces the configured question with the same name and the others "
             "are added. Each is {name, type: noul|choice|score, instructions, options: [{name, description}], "
-            "yes_when, no_when}; options are the choices of a choice question or the levels of a score question, "
-            "low to high."
+            "yes_when, no_when, threshold}; options are the choices of a choice question or the levels of a score "
+            "question, low to high."
         ),
     )
 
@@ -254,8 +263,8 @@ class Judgement(Node):
 
     Every answer carries a probability distribution and a `confidence` in it, computed the same way for every
     judge (see `confidence_of`). `decisions` holds one value per question ready for a Choice or a Decision
-    Table: a boolean for a yes/no question, decided by `noul_threshold`, the option or the level name
-    otherwise. `min_confidence` names the answers whose confidence falls below it under `low_confidence` and
+    Table: a boolean for a yes/no question, decided by its `threshold` or else `noul_threshold`, the option or the
+    level name otherwise. `min_confidence` names the answers whose confidence falls below it under `low_confidence` and
     sets `needs_review`, so uncertain records reach a person instead of a default branch. An LLM or agent
     judge can also explain itself: `include_rationale` adds one per answer, and an agent's tool calls are
     returned as `evidence`.
@@ -697,7 +706,8 @@ class Judgement(Node):
             answer: dict[str, Any] = {"type": question.type.value}
             if question.type == QuestionType.NOUL:
                 probability = verdict.distribution["yes"]
-                decisions[question.name] = probability >= self.noul_threshold
+                threshold = question.threshold if question.threshold is not None else self.noul_threshold
+                decisions[question.name] = probability >= threshold
                 answer |= {"probability": probability, "decision": decisions[question.name]}
             elif question.type == QuestionType.CHOICE:
                 decisions[question.name] = _top(verdict.distribution)
