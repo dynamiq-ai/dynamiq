@@ -241,3 +241,19 @@ def test_multiple_issues_single_quotes_trailing_comma_python_literals():
 def test_empty_json_object_and_array():
     assert parse_llm_json_output("{}") == {}
     assert parse_llm_json_output("[]") == []
+
+
+@pytest.mark.parametrize(
+    "response",
+    [
+        '[Answer]: {"score": 1.0}',
+        'See [the docs](https://example.com) for details.\n{"score": 1.0}',
+        'Step 1] done. Result: {"score": 1.0}',
+    ],
+)
+def test_bracketed_prose_before_json_is_skipped(response):
+    assert parse_llm_json_output(response) == {"score": 1.0}
+
+
+def test_json_nested_inside_bracketed_prose():
+    assert parse_llm_json_output('(result: [final {"score": 1.0}])') == {"score": 1.0}

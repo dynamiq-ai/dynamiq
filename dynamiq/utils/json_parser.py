@@ -3,7 +3,7 @@ import re
 from typing import Any, Match
 
 
-def extract_json_string(s: str) -> str | None:
+def extract_json_string(s: str, start: int = 0) -> str | None:
     """
     Extract the first JSON object or array from the string by balancing brackets.
     The function looks for '{' or '[' and keeps track of nested brackets until
@@ -11,16 +11,24 @@ def extract_json_string(s: str) -> str | None:
 
     Args:
         s: The input string potentially containing a JSON object or array.
+        start: Index in ``s`` to start scanning from.
 
     Returns:
         The extracted JSON string if found and balanced, otherwise None.
     """
+    span = _find_json_span(s, start)
+    return s[span[0] : span[1]] if span else None
+
+
+def _find_json_span(s: str, start: int = 0) -> tuple[int, int] | None:
+    """Return the ``(start, end)`` slice of the first balanced bracket group at or after ``start``."""
     bracket_stack: list[str] = []
     start_index: int | None = None
     in_string = False
     escape = False
 
-    for i, char in enumerate(s):
+    for i in range(start, len(s)):
+        char = s[i]
         if char == '"' and not escape:
             in_string = not in_string
         elif char == "\\" and not escape:
@@ -38,9 +46,8 @@ def extract_json_string(s: str) -> str | None:
                     if (opening_bracket == "{" and char != "}") or (opening_bracket == "[" and char != "]"):
                         return None
                     if not bracket_stack and start_index is not None:
-                        return s[start_index : i + 1]
-                else:
-                    return None
+                        return start_index, i + 1
+                # A closing bracket with nothing open is prose, not JSON; skip it.
         escape = False
 
     return None
@@ -50,7 +57,8 @@ def parse_llm_json_output(response: str) -> dict[str, Any] | list[Any]:
     """
     Attempt to parse the received LLM output into a JSON object or array.
     If direct parsing fails, looks for the first balanced JSON substring,
-    then tries corrections.
+    then tries corrections. A bracketed group that is not JSON (such as
+    ``[Answer]`` before the payload) is skipped and the search moves on.
 
     Args:
         response: The raw output from the LLM.
@@ -66,20 +74,26 @@ def parse_llm_json_output(response: str) -> dict[str, Any] | list[Any]:
     except json.JSONDecodeError:
         pass
 
-    json_str = extract_json_string(response)
-    if not json_str:
+    span = _find_json_span(response)
+    if not span:
         raise ValueError(f"Response from LLM is not valid JSON: {response}")
 
-    try:
-        return json.loads(json_str)
-    except json.JSONDecodeError:
-        pass
+    first_error: json.JSONDecodeError | None = None
+    while span:
+        json_str = response[span[0] : span[1]]
+        try:
+            return json.loads(json_str)
+        except json.JSONDecodeError:
+            pass
 
-    cleaned_json_str = clean_json_string(json_str)
-    try:
-        return json.loads(cleaned_json_str)
-    except json.JSONDecodeError as e:
-        raise ValueError(f"Failed to parse JSON after corrections: {e}")
+        try:
+            return json.loads(clean_json_string(json_str))
+        except json.JSONDecodeError as e:
+            first_error = first_error or e
+
+        span = _find_json_span(response, span[0] + 1)
+
+    raise ValueError(f"Failed to parse JSON after corrections: {first_error}")
 
 
 def _remove_comments_outside_strings(source: str) -> str:
