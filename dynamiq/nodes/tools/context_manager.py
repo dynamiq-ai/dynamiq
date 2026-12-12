@@ -1,3 +1,4 @@
+import json
 import re
 from typing import Any, ClassVar, Literal
 
@@ -8,6 +9,7 @@ from dynamiq.connections.managers import ConnectionManager
 from dynamiq.nodes import ErrorHandling, Node, NodeGroup
 from dynamiq.nodes.agents.prompts.react.instructions import HISTORY_SUMMARIZATION_PROMPT_REPLACE
 from dynamiq.nodes.node import NodeDependency, ensure_config
+from dynamiq.nodes.tools.parallel_tool_calls import PARALLEL_TOOL_NAME
 from dynamiq.prompts import Message, MessageRole
 from dynamiq.prompts.prompts import (
     Prompt,
@@ -23,14 +25,59 @@ from dynamiq.utils.logger import logger
 
 # The summarizer tells messages apart by these elements, so no content may open or close one.
 _MESSAGE_TAG = re.compile(r"<(/?message)", re.IGNORECASE)
+# The "thought" each inference mode asks of the agent: in the text and XML formats, and at the head of a
+# STRUCTURED_OUTPUT reply cut short to fit the summarizer's budget, which no longer parses as JSON.
+_TEXT_THOUGHT = re.compile(r"\A\s*Thought:.*?(?=(?:Action|Output Files|Answer)\s*:|\Z)", re.DOTALL)
+# Only the tag that opens the reply or its first <output> block: models often write a sentence before <output>, and a
+# <thought> tag anywhere else is the content of an answer or a tool input.
+_XML_THOUGHT = re.compile(r"\A((?:(?!<output>).)*<output>\s*|\s*)<thought>.*?</thought>\s*", re.DOTALL | re.IGNORECASE)
+_JSON_THOUGHT = re.compile(r'\A\s*\{\s*"thought"\s*:\s*"(?:[^"\\]|\\.)*"\s*,?\s*')
 # Marks the user-role messages that carry a tool's result in the text protocols.
 TOOL_OUTPUT_METADATA_KEY = "tool_output"
 
 MERGE_SUMMARIES_PROMPT = (
-    "The following are summaries of consecutive parts of a conversation. "
-    "Merge them into a single cohesive summary, preserving all key decisions, "
-    "important information, tool outputs, and unresolved tasks."
+    "The following are summaries of consecutive parts of one conversation, oldest first. Merge them into one summary "
+    "with the same sections. Keep every exact value, and where a later part changes an earlier one, keep the later "
+    "state."
 )
+
+
+# The summarizer gets the agent's calls, results and answers, but not its thoughts: Claude 5-family models refuse (stop
+# reason `refusal`) to summarize a transcript that carries the agent's step explanations, as a request that reads as
+# extracting the model's reasoning.
+def _without_thought(arguments: dict) -> dict:
+    return {key: value for key, value in arguments.items() if key != "thought"}
+
+
+def _arguments_without_thought(name: str, arguments: Any) -> str:
+    """A function call's arguments without the "thought" the agent's tool schemas add to every call, and to each call
+    that a parallel call batches."""
+    parsed = arguments
+    if isinstance(arguments, str):
+        try:
+            parsed = json.loads(arguments)
+        except json.JSONDecodeError:
+            return arguments
+    if not isinstance(parsed, dict):
+        return str(arguments)
+    kept = _without_thought(parsed)
+    if name == PARALLEL_TOOL_NAME and isinstance(kept.get("tools"), list):
+        kept["tools"] = [_without_thought(call) if isinstance(call, dict) else call for call in kept["tools"]]
+    return json.dumps(kept, ensure_ascii=False)
+
+
+def _reply_without_thought(content: str) -> str:
+    """An agent reply without its thought, in the text, XML and structured-output formats."""
+    if not content.lstrip().startswith("{"):
+        return _XML_THOUGHT.sub(r"\1", _TEXT_THOUGHT.sub("", content), count=1).strip()
+    try:
+        parsed = json.loads(content)
+    except json.JSONDecodeError:
+        return _JSON_THOUGHT.sub("{", content, count=1)
+    # A final answer in the caller's response format can have fields of these names too.
+    if not isinstance(parsed, dict) or not {"action", "action_input"} <= parsed.keys():
+        return content
+    return json.dumps(_without_thought(parsed), ensure_ascii=False)
 
 
 class ContextManagerInputSchema(BaseModel):
@@ -42,10 +89,7 @@ class ContextManagerInputSchema(BaseModel):
 
     notes: str | None = Field(
         default=None,
-        description=(
-            "Optional notes to preserve verbatim (e.g., IDs, filenames, critical details). "
-            "This will be prepended to the automatic summary."
-        ),
+        description="Exact values to keep verbatim with the summary, such as IDs, file paths, URLs and figures.",
     )
 
     messages: list[Message | VisionMessage] = Field(
@@ -85,9 +129,8 @@ class ContextManagerTool(Node):
     is_mockable: ClassVar[bool] = False
     name: str = "context-manager"
     description: str = (
-        "Generates a conversation summary to help manage context.\n\n"
-        "WARNING: This tool will trigger context compression. Before calling it,\n"
-        "save any necessary information because previous messages will be removed.\n"
+        "Replaces the older messages of the conversation with a summary to free up context, keeping the most recent "
+        "messages as they are."
     )
 
     error_handling: ErrorHandling = Field(default_factory=lambda: ErrorHandling(timeout_seconds=3600))
@@ -153,15 +196,16 @@ class ContextManagerTool(Node):
 
         Some providers (e.g. MiniMax via Together) return empty content when
         sent multi-turn assistant/tool histories without proper tool_call_id
-        threading. Flattening to a single user message with role-tagged blocks
+        threading. Flattening to a single message with role-tagged blocks
         avoids that failure mode for summarization, where strict turn structure
         isn't needed.
 
         For FUNCTION_CALLING assistant turns the structured ``tool_calls``
-        payload (function name + arguments + the model's chain-of-thought
-        emitted inside the arguments) lives outside ``content``. Inline it so
-        the summarizer can see what each tool was asked to do and what the
-        agent decided in the final-answer call.
+        payload (function name and arguments) lives outside ``content``. Inline
+        it so the summarizer can see what each tool was asked to do and what
+        the agent answered in the final-answer call. The agent's thoughts are
+        left out: the ``thought`` arguments of function calls, and the thought
+        that opens a reply in the text, XML and structured-output formats.
         """
         parts: list[str] = []
         for m in messages:
@@ -178,10 +222,12 @@ class ContextManagerTool(Node):
                 for tc in tool_calls:
                     fn = tc.get("function", {})
                     name = fn.get("name", "<unknown>")
-                    args = fn.get("arguments", "")
+                    args = _arguments_without_thought(name, fn.get("arguments", ""))
                     block_lines.append(f"  {name}({args})")
 
             if isinstance(content, str):
+                if role_str == MessageRole.ASSISTANT.value:
+                    content = _reply_without_thought(content)
                 if content:
                     block_lines.append(content)
             else:

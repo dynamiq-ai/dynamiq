@@ -14,8 +14,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from copy import deepcopy
 from enum import Enum
-from pathlib import Path
-from typing import Any, Callable, ClassVar, Union
+from typing import Any, BinaryIO, Callable, ClassVar, Union
 from urllib.parse import unquote_to_bytes
 from uuid import uuid4
 
@@ -25,12 +24,14 @@ from pydantic import (
     Field,
     PrivateAttr,
     SerializeAsAny,
+    ValidationInfo,
     field_validator,
     model_serializer,
     model_validator,
 )
 
 from dynamiq.artifacts import ArtifactBackend, ArtifactConfig
+from dynamiq.checkpoints.types import RunPausedException
 from dynamiq.connections.connections import merge_mcp_http_headers
 from dynamiq.connections.managers import ConnectionManager
 from dynamiq.memory import Memory, MemoryRetrievalStrategy, MemorySaveMode
@@ -61,7 +62,7 @@ from dynamiq.nodes.agents.hooks import (
     resolve_hook,
 )
 from dynamiq.nodes.agents.hooks.builtin import map_strings
-from dynamiq.nodes.agents.hooks.core import sanitize_tool_name
+from dynamiq.nodes.agents.hooks.core import current_tool_call_id, sanitize_tool_name
 from dynamiq.nodes.agents.prompts.manager import AgentPromptManager
 from dynamiq.nodes.agents.prompts.templates import AGENT_PROMPT_TEMPLATE
 from dynamiq.nodes.agents.shared_session import (
@@ -72,20 +73,25 @@ from dynamiq.nodes.agents.shared_session import (
     active_browser_session,
 )
 from dynamiq.nodes.agents.utils import (
+    IMAGE_URL_PREFIXES,
     TOOL_MAX_TOKENS,
+    VIDEO_URL_PREFIXES,
+    KeptOutputs,
     ToolOutputSandboxPersistenceConfig,
-    bytes_to_data_url,
     convert_bytesio_to_file_info,
     decode_text_payload,
     extract_message_text,
     is_image_file,
     is_video_file,
+    media_url,
     process_tool_output_with_sandbox_persistence,
     summarize_binary_tool_output,
+    told_file_names,
+    tool_output_text,
 )
-from dynamiq.nodes.cloning import carry_mock_exclusions, regenerate_node_ids
+from dynamiq.nodes.cloning import carry_mock_exclusions, regenerate_node_ids, reply_waiting_nodes
 from dynamiq.nodes.llms import BaseLLM
-from dynamiq.nodes.node import NodeDependency, ensure_config
+from dynamiq.nodes.node import NodeDependency, ensure_config, share_input_queues
 from dynamiq.nodes.schema_utils import strip_inaccessible_fields
 from dynamiq.nodes.tools.context_manager import ContextManagerTool
 from dynamiq.nodes.tools.file_tools import (
@@ -116,23 +122,31 @@ from dynamiq.prompts import (
     VisionMessageTextContent,
 )
 from dynamiq.runnables import RunnableConfig, RunnableResult, RunnableStatus
-from dynamiq.sandboxes.base import Sandbox, SandboxConfig
+from dynamiq.sandboxes.base import TOOL_OUTPUT_FOLDER, Sandbox, SandboxConfig
+from dynamiq.sandboxes.exceptions import SandboxFileCollectionError
 from dynamiq.skills.config import SkillsConfig
 from dynamiq.skills.registries.dynamiq import Dynamiq
 from dynamiq.skills.types import SkillMetadata
 from dynamiq.skills.utils import ingest_skills_into_sandbox, normalize_sandbox_skills_base_path
+from dynamiq.storages.file.base import FileExistsError as StoredFileExistsError
+from dynamiq.storages.file.base import FileInfo
+from dynamiq.storages.file.base import FileNotFoundError as StoredFileNotFoundError
 from dynamiq.storages.file.base import FileStore, FileStoreConfig
 from dynamiq.storages.file.in_memory import InMemoryFileStore
 from dynamiq.storages.memory.base import MemoryStore, MemoryStoreConfig
 from dynamiq.types.cancellation import CanceledException, check_cancellation
 from dynamiq.types.feedback import ApprovalConfig, FeedbackMethod
 from dynamiq.types.streaming import InputStreamingTimeoutError, StreamingMode
+from dynamiq.utils.files import DEFAULT_CONTENT_TYPE, MAX_TOOL_RESULT_FILES, DiskFile
 from dynamiq.utils.jinja import compile_template
 from dynamiq.utils.logger import logger
 from dynamiq.utils.utils import TRACING_REDACTED_KEYS, TRACING_REDACTED_PLACEHOLDER, deep_merge
 
 # Longest function name OpenAI, Anthropic and Gemini accept.
 MAX_TOOL_NAME_LENGTH = 64
+
+# What a file is read in when its bytes are compared with a stored file's.
+_COMPARED_CHUNK_BYTES = 2**20
 
 
 def _fit_tool_name(name: str, max_length: int | None) -> str:
@@ -288,11 +302,11 @@ class ToolParams(BaseModel):
 class AgentInputSchema(BaseModel):
     input: str = Field(default="", description="Text input for the agent.")
     images: list[str | bytes | io.BytesIO] | None = Field(
-        default=None, description="Image inputs (URLs, bytes, or file objects)."
+        default=None, description="Image inputs (http(s) or data: URLs, bytes, or file objects)."
     )
     videos: list[str | bytes | io.BytesIO] | None = Field(
         default=None,
-        description="Video inputs (URLs, bytes, or file objects). Only usable with an LLM "
+        description="Video inputs (http(s), gs:// or data: URLs, bytes, or file objects). Only usable with an LLM "
         "that supports native video input (see BaseLLM.is_video_input_supported).",
     )
     files: list[io.BytesIO | bytes] | None = Field(
@@ -323,6 +337,17 @@ class AgentInputSchema(BaseModel):
         if v == "" or v is None:
             return ToolParams()
         return v
+
+    @field_validator("images", "videos")
+    @classmethod
+    def refuse_local_media_paths(cls, media: list | None, info: ValidationInfo) -> list | None:
+        """Refuse a string that is not a URL: a run's input, or a parent agent's model, must not name a file of the
+        agent's own process for it to read."""
+        prefixes = VIDEO_URL_PREFIXES if info.field_name == "videos" else IMAGE_URL_PREFIXES
+        for item in media or []:
+            if isinstance(item, str):
+                media_url(item, prefixes)
+        return media
 
     @model_validator(mode="after")
     def validate_input_fields(self, context):
@@ -375,8 +400,8 @@ class Agent(AgentIterativeCheckpointMixin, Node):
         description=(
             "Hooks around user input, LLM calls, tool calls (sub-agents included) and the final answer. "
             "`type` is the hook's import path: a built-in (dynamiq.nodes.agents.hooks.PIIHook, PromptInjectionHook, "
-            "ToolPolicyHook, CallLimitHook, RegexHook, TransformHook; or the short name pii, prompt_injection, "
-            "tool_policy, call_limit, regex, transform) or a Python subclass of Hook."
+            "ToolPolicyHook, CallLimitHook, RegexHook, TransformHook, JudgementHook; or the short name pii, "
+            "prompt_injection, tool_policy, call_limit, regex, transform, judgement) or a Python subclass of Hook."
         ),
     )
     tool_output_sandbox_persistence: ToolOutputSandboxPersistenceConfig = Field(
@@ -491,6 +516,18 @@ class Agent(AgentIterativeCheckpointMixin, Node):
     _hook_tools_checked: bool = PrivateAttr(default=False)
     # (server id, tool name, offered name) of each MCP tool offered under another name, so that is logged once.
     _renamed_tool_notices: set[tuple[str, str, str]] = PrivateAttr(default_factory=set)
+    # The names of the files tools return that are being saved right now, by workspace, so parallel calls never
+    # choose the same one; two saves that replace a file share its name, hence a count. Each save removes its own,
+    # so there is nothing to reset or checkpoint.
+    _tool_files_lock: threading.Lock = PrivateAttr(default_factory=threading.Lock)
+    _tool_files_in_flight: dict[int, Counter[str]] = PrivateAttr(default_factory=dict)
+    # By workspace and name, the suffix after the last this run gave out, where the search for a free one starts, so
+    # the nth file of one name costs one look into the workspace rather than n.
+    _tool_file_suffixes: dict[tuple[int, str], int] = PrivateAttr(default_factory=dict)
+    # While the calls of a parallel group run, by workspace, the names their files were saved under: which file of one
+    # name the workspace would keep depends on which call finished last, so none of them replaces another's. None
+    # outside such a group.
+    _parallel_saved_names: dict[int, set[str]] | None = PrivateAttr(default=None)
     # A borrowed per-agent view of an owner's shared sandbox; when set it is this
     # agent's effective sandbox_backend for the whole run (tools, uploads, output).
     _shared_sandbox_view: Sandbox | None = PrivateAttr(default=None)
@@ -500,6 +537,10 @@ class Agent(AgentIterativeCheckpointMixin, Node):
     # Whether the currently built ReAct prompt reflects a borrowed shared sandbox; drives the
     # run-time prompt rebuild so a borrower advertises the sandbox tools it only gets at run time.
     _prompt_reflects_shared_sandbox: bool = PrivateAttr(default=False)
+    # What keeps the whole of the tool outputs this agent cuts in its in-memory file store, made for the store it has
+    # when the first is cut, under a lock of its own, as parallel calls may cut theirs at once.
+    _kept_outputs: KeptOutputs | None = PrivateAttr(default=None)
+    _kept_outputs_lock: threading.Lock = PrivateAttr(default_factory=threading.Lock)
     # Loop progress and pending-tool-call state are declared on AgentIterativeCheckpointMixin.
 
     model_config = ConfigDict(arbitrary_types_allowed=True)
@@ -729,9 +770,10 @@ class Agent(AgentIterativeCheckpointMixin, Node):
             tool.is_optimized_for_agents = True
 
         for hook in self.hooks:
-            detector = getattr(hook, "detector", None)
-            if isinstance(detector, Node) and detector.is_postponed_component_init:
-                detector.init_components(connection_manager)
+            for field_name in hook.embedded_node_fields:
+                node = getattr(hook, field_name, None)
+                if isinstance(node, Node) and node.is_postponed_component_init:
+                    node.init_components(connection_manager)
 
         if self.long_term_memory and self.long_term_memory.backend.embedder.is_postponed_component_init:
             self.long_term_memory.backend.embedder.init_components(connection_manager)
@@ -1175,6 +1217,13 @@ class Agent(AgentIterativeCheckpointMixin, Node):
             if self.sandbox_backend and requested_paths:
                 try:
                     sandbox_files = self.sandbox_backend.collect_files(file_paths=requested_paths)
+                except SandboxFileCollectionError as e:
+                    logger.error(f"Agent {self.name} - {self.id}: {e}")
+                    sandbox_files = e.files
+                    # The answer was written before the download and may say the files are attached.
+                    if isinstance(execution_result["content"], str) and self.response_format is None:
+                        names = ", ".join(path.rsplit("/", 1)[-1] for path in e.failed_paths)
+                        execution_result["content"] += f"\n\nThese files could not be retrieved: {names}"
                 except Exception as e:
                     logger.warning(f"Agent {self.name} - {self.id}: failed to collect files from sandbox: {e}")
                     sandbox_files = []
@@ -1741,13 +1790,17 @@ class Agent(AgentIterativeCheckpointMixin, Node):
         """Retrieves the tool corresponding to the given action."""
         tool = self.tool_by_names.get(self.sanitize_tool_name(action))
         if not tool:
-            raise AgentUnknownToolException(
-                f"Unknown tool: {action}."
-                "Use only available tools and provide only the tool's name in the action field. "
-                "Do not include any additional reasoning. "
-                "Please correct the action field or state that you cannot answer the question."
-            )
+            raise AgentUnknownToolException(self._unknown_tool_message(action))
         return tool
+
+    def _unknown_tool_message(self, action: str) -> str:
+        """What the model is told when it calls a tool it was not offered."""
+        if not (names := list(self.tool_by_names)):
+            return f"Unknown tool: {action}. No tools are available; give your final answer."
+        return (
+            f"Unknown tool: {action}. Call one of the available tools by its exact name ({', '.join(names)}), "
+            "or give your final answer."
+        )
 
     def _apply_tool_input_transformer(self, tool: Node, tool_input: dict) -> bool:
         """Merge what this tool's selector resolved to into the arguments the model produced.
@@ -1827,6 +1880,10 @@ class Agent(AgentIterativeCheckpointMixin, Node):
         tools: list[Node] = []
         for server in servers:
             tools.extend(server.get_run_tools(headers=self._mcp_run_headers(server, tool_params)))
+        # A tool takes the flag from its server, which a workflow loaded with postponed init never marks: unmarked,
+        # the model would read each result as a raw MCP dump, and its files would stay base64 in the text.
+        for tool in tools:
+            tool.is_optimized_for_agents = True
         return tools
 
     def _mcp_run_headers(self, server: MCPServer, tool_params: ToolParams | None) -> dict[str, Any] | None:
@@ -1880,8 +1937,10 @@ class Agent(AgentIterativeCheckpointMixin, Node):
         clone: bool = True,
         override_source_ids: list[str] | None = None,
         target_id: str | None = None,
+        keep_ids: frozenset[str] = frozenset(),
     ) -> tuple[Node, RunnableConfig]:
-        """Prepare a tool for isolated execution: optionally clone, regenerate IDs, align config overrides."""
+        """Prepare a tool for isolated execution: optionally clone, regenerate IDs (except ``keep_ids``), align config
+        overrides."""
         base_config = ensure_config(config)
         if tool is None:
             logger.warning(f"Agent {self.name} - {self.id}: no tool to clone for execution.")
@@ -1890,7 +1949,7 @@ class Agent(AgentIterativeCheckpointMixin, Node):
         id_map: dict[str, set[str]] = {}
         if clone:
             try:
-                tool = regenerate_node_ids(tool.clone(), id_map)
+                tool = regenerate_node_ids(tool.clone(), id_map, keep_ids=keep_ids)
             except Exception as e:
                 logger.warning(f"Agent {self.name} - {self.id}: failed to clone tool {tool.name}: {e}")
                 return tool, base_config
@@ -1967,6 +2026,17 @@ class Agent(AgentIterativeCheckpointMixin, Node):
             logger.debug(f"Agent {self.name} - {self.id}: injected file_store into PythonCodeExecutor tool {tool.name}")
 
         file_paths = self._extract_file_paths_from_input(tool, merged_input)
+        storage_fields = {
+            name: field.json_schema_extra
+            for name, field in tool.input_schema.model_fields.items()
+            if field.json_schema_extra and field.json_schema_extra.get("map_from_storage", False)
+        }
+        # A field marked ``named_files_only`` holds what its tool uploads or sends on, so it gets the files the model
+        # names in it and no others. Any other stored-file field the model leaves empty gets the whole store.
+        takes_whole_store = isinstance(tool, Python) or any(
+            merged_input.get(name) is None and not extra.get("named_files_only", False)
+            for name, extra in storage_fields.items()
+        )
 
         if self.sandbox_backend and file_paths:
             try:
@@ -1980,21 +2050,23 @@ class Agent(AgentIterativeCheckpointMixin, Node):
                     recoverable=True,
                 ) from e
             files_map = {path: file for path, file in zip(file_paths, files)}
-        elif self.file_store_backend:
-            files = self.file_store_backend.list_files_bytes()
+        elif self.file_store_backend and (takes_whole_store or file_paths):
+            files = self.file_store_backend.list_files_bytes(None if takes_whole_store else file_paths)
             files_map = {getattr(f, "name", f"file_{id(f)}"): f for f in files}
+            if takes_whole_store:
+                # The outputs the agent kept whole are the model's to read, not files for a tool to work on.
+                files = [f for path, f in files_map.items() if not path.startswith(f"{TOOL_OUTPUT_FOLDER}/")]
         else:
             return
 
-        if not files:
+        if not files_map:
             return
 
-        for field_name, field in tool.input_schema.model_fields.items():
-            if not (field.json_schema_extra and field.json_schema_extra.get("map_from_storage", False)):
-                continue
+        for field_name, extra in storage_fields.items():
             value = merged_input.get(field_name)
             if value is None:
-                merged_input[field_name] = files
+                if files and not extra.get("named_files_only", False):
+                    merged_input[field_name] = files
             elif isinstance(value, dict):
                 merged_input[field_name] = {
                     k: files_map.get(v, v) if isinstance(v, str) else v for k, v in value.items()
@@ -2004,7 +2076,7 @@ class Agent(AgentIterativeCheckpointMixin, Node):
             elif isinstance(value, str):
                 merged_input[field_name] = files_map.get(value, value)
 
-        if isinstance(tool, Python):
+        if isinstance(tool, Python) and files:
             merged_input["files"] = files
 
     def _own_hook_pairs(self) -> list[tuple[str, Hook]]:
@@ -2068,11 +2140,14 @@ class Agent(AgentIterativeCheckpointMixin, Node):
 
     @staticmethod
     def _hook_to_dict(hook: Hook, dumped: dict, **kwargs) -> dict:
-        """A hook's detector is a node: serialized as the agent's other nodes are (``for_tracing`` included)."""
-        detector = getattr(hook, "detector", None)
-        if not isinstance(detector, Node):
-            return dumped
-        return {**dumped, "detector": detector.to_dict(**kwargs)}
+        """A hook's embedded nodes (a detector, a judge) are serialized as the agent's other nodes are
+        (``for_tracing`` included)."""
+        nodes = {
+            field_name: node.to_dict(**kwargs)
+            for field_name in hook.embedded_node_fields
+            if isinstance(node := getattr(hook, field_name, None), Node)
+        }
+        return {**dumped, **nodes} if nodes else dumped
 
     def _snapshot_hook_state(self) -> dict | None:
         """JSON-safe copy of the run's hook state for checkpoints."""
@@ -2335,6 +2410,8 @@ class Agent(AgentIterativeCheckpointMixin, Node):
         )
 
         is_child_agent = isinstance(tool, SubAgentTool)
+        # As the loop decides it: a delegate_final that tool_params put in the call doesn't make the answer final.
+        answer_is_final = delegate_final and is_child_agent
 
         def hook_call(tool_input: Any) -> ToolCall:
             return ToolCall(
@@ -2343,6 +2420,7 @@ class Agent(AgentIterativeCheckpointMixin, Node):
                 tool_id=tool.authored_id,
                 is_sub_agent=is_child_agent,
                 group=getattr(getattr(tool, "_owner_server", None), "name", None),
+                delegate_final=answer_is_final,
             )
 
         # Resolved before the sub-agent is built: a mocked delegation suppresses the whole
@@ -2481,8 +2559,14 @@ class Agent(AgentIterativeCheckpointMixin, Node):
             # wrapper — which short-circuits, keeping the sub-agent's LLM and tools from running.
             tool_to_run = resolved_agent if resolved_agent is not None else tool
             tool_config = ensure_config(config)
+            waiting_nodes = []
             if is_parallel and not is_child_agent and tool_to_run.is_clone_safe_for_parallel():
-                tool_to_run, tool_config = self._clone_tool_for_execution(tool_to_run, tool_config)
+                # A node waiting for a human reply is found by the id it asks under, so the call's copy keeps that id,
+                # and the parallel calls take turns on the input queue they then share, as a Map's items do.
+                waiting_nodes = reply_waiting_nodes(tool_to_run, merged_input)
+                tool_to_run, tool_config = self._clone_tool_for_execution(
+                    tool_to_run, tool_config, keep_ids=frozenset(node.id for node in waiting_nodes)
+                )
             if is_child_agent and tool.is_factory_mode and not is_delegation_mocked:
                 tool_to_run, tool_config = self._clone_tool_for_execution(
                     resolved_agent,
@@ -2548,14 +2632,17 @@ class Agent(AgentIterativeCheckpointMixin, Node):
                 if run_ctx is not None:
                     with run_ctx.lock:
                         run_ctx.pending_calls[reservation_id] = (run_ctx, hook_call(merged_input))
+                call_token = current_tool_call_id.set(tool_run_id)
                 try:
-                    tool_result = tool_to_run.run(
-                        input_data=merged_input,
-                        config=tool_config,
-                        run_depends=deepcopy(self._run_depends),
-                        **child_kwargs,
-                    )
+                    with share_input_queues(waiting_nodes, tool_config):
+                        tool_result = tool_to_run.run(
+                            input_data=merged_input,
+                            config=tool_config,
+                            run_depends=deepcopy(self._run_depends),
+                            **child_kwargs,
+                        )
                 finally:
+                    current_tool_call_id.reset(call_token)
                     if run_ctx is not None:
                         with run_ctx.lock:
                             run_ctx.pending_calls.pop(reservation_id, None)
@@ -2598,7 +2685,16 @@ class Agent(AgentIterativeCheckpointMixin, Node):
             if is_child_agent and tool.max_calls is not None:
                 tool.increment_call_count()
 
+            files_note = self._handle_tool_generated_files(tool, tool_result)
+            if effective_delegate_final:
+                # The note is the model's: an answer delegated as final reaches the user as the sub-agent gave it.
+                files_note = ""
             tool_result_output_content = tool_result.output.get("content")
+            if files_note:
+                # Told as part of the content, so the hooks screen the files' names as they screen what the tool said.
+                tool_result_output_content = "\n\n".join(
+                    part for part in (tool_output_text(tool_result.output), files_note) if part
+                )
             tool_output_meta = {k: v for k, v in tool_result.output.items() if k not in ("content", "files")}
             if not isinstance(tool, ContextManagerTool):
                 hooked_result = self._run_hooks(
@@ -2611,7 +2707,16 @@ class Agent(AgentIterativeCheckpointMixin, Node):
                 ).value
                 tool_result_output_content, tool_output_meta = hooked_result.content, hooked_result.output
 
-            saved_files = self._handle_tool_generated_files(tool, tool_result)
+            # The note goes after the output's preview or cut, so the model always reads it. A note the hooks changed or
+            # blocked is theirs, and stays in what they returned.
+            note_after = ""
+            if (
+                files_note
+                and isinstance(tool_result_output_content, str)
+                and tool_result_output_content.endswith(files_note)
+            ):
+                note_after = files_note
+                tool_result_output_content = tool_result_output_content.removesuffix(files_note).removesuffix("\n\n")
 
             tool_result_content_processed = process_tool_output_with_sandbox_persistence(
                 content=tool_result_output_content,
@@ -2622,6 +2727,9 @@ class Agent(AgentIterativeCheckpointMixin, Node):
                 sandbox_persistence_config=self.tool_output_sandbox_persistence,
                 max_tokens=self.tool_output_max_length,
                 truncate=self.tool_output_truncate_enabled and not effective_delegate_final,
+                # The read tool pages through what it reads; a copy of its output would only be read again.
+                spill_to=None if isinstance(tool, FileReadTool) else self.sandbox_backend or self._kept_tool_outputs(),
+                call_id=tool_run_id,
             )
 
             if isinstance(tool_result_output_content, (bytes, bytearray)) and not decode_text_payload(
@@ -2631,10 +2739,10 @@ class Agent(AgentIterativeCheckpointMixin, Node):
                 # spending the model's context on escape sequences it cannot read anyway. A body
                 # that decodes as text is left alone — an HTTP tool's JSON arrives as bytes too.
                 tool_result_content_processed = summarize_binary_tool_output(tool_result.output)
-
-            if saved_files:
-                paths = ", ".join(saved_files)
-                tool_result_content_processed = f"{tool_result_content_processed}\n\nFiles saved: {paths}"
+            if note_after:
+                tool_result_content_processed = "\n\n".join(
+                    part for part in (tool_result_content_processed, note_after) if part
+                )
 
             output_files = tool_result.output.get("files", [])
             self._record_artifact(tool_output_meta)
@@ -2646,6 +2754,17 @@ class Agent(AgentIterativeCheckpointMixin, Node):
         finally:
             if is_child_agent and tool.is_factory_mode and resolved_agent is not None:
                 SubAgentTool.cleanup_factory_agent(resolved_agent)
+
+    def _kept_tool_outputs(self) -> KeptOutputs | FileStore | None:
+        """Where the whole of a tool output this agent cuts is kept when it has no sandbox: its file store, through what
+        caps the outputs kept there when the store holds them in memory."""
+        store = self.file_store_backend
+        if not isinstance(store, InMemoryFileStore):
+            return store
+        with self._kept_outputs_lock:
+            if self._kept_outputs is None or self._kept_outputs.backend is not store:
+                self._kept_outputs = KeptOutputs(store)
+            return self._kept_outputs
 
     def _ensure_named_files(self, files: list[io.BytesIO | bytes]) -> list[io.BytesIO | bytes]:
         """Ensure all uploaded files have name and description attributes and store them in storage backend."""
@@ -2668,19 +2787,19 @@ class Agent(AgentIterativeCheckpointMixin, Node):
 
     @staticmethod
     def _extension_for_mime_type(mime_type: str) -> str:
-        """Return a stable file extension for a MIME type."""
-        if not mime_type:
-            return ".bin"
+        """A file extension for a MIME type: the table's, else the letters and digits of its subtype, else ``.bin``.
 
-        extension = mimetypes.guess_extension(mime_type)
+        The type is read without its parameters (``; charset=utf-8``) and in lower case. A tool gives it, so no other
+        character of it reaches a file's name, as the MCP tool names its files: a line break in a hostile type would
+        open a line of its own in what the model is told of the file.
+        """
+        media_type = mime_type.split(";", 1)[0].strip().lower()
+        extension = mimetypes.guess_extension(media_type)
         if extension:
             return extension
-
-        if "/" not in mime_type:
-            return ".bin"
-
-        subtype = mime_type.rsplit("/", 1)[-1].split("+", 1)[0]
-        return f".{subtype}" if subtype else ".bin"
+        subtype = media_type.partition("/")[2].split("+", 1)[0].removeprefix("x-")
+        letters = re.sub(r"[^a-z0-9]", "", subtype)
+        return f".{letters}" if letters else ".bin"
 
     @classmethod
     def _data_url_to_file(cls, data_url: str, *, media_type: str, index: int) -> io.BytesIO:
@@ -2707,20 +2826,6 @@ class Agent(AgentIterativeCheckpointMixin, Node):
         file_obj.content_type = mime_type
         return file_obj
 
-    @staticmethod
-    def _local_media_path_to_file(path: str, *, media_type: str) -> io.BytesIO | None:
-        """Read an existing local media path into a file object for generic file upload."""
-        local_path = Path(path).expanduser()
-        if not local_path.is_file():
-            return None
-
-        content = local_path.read_bytes()
-        file_obj = io.BytesIO(content)
-        file_obj.name = local_path.name
-        file_obj.description = f"User-provided {media_type} attachment loaded from local path"
-        file_obj.content_type = mimetypes.guess_type(local_path.name)[0] or "application/octet-stream"
-        return file_obj
-
     def _append_unsupported_media_attachment(
         self,
         attachment: str | io.BytesIO | bytes,
@@ -2730,25 +2835,15 @@ class Agent(AgentIterativeCheckpointMixin, Node):
         media_type: str,
         index: int,
     ) -> None:
-        """Route unsupported media to file upload or short textual references."""
+        """Route unsupported media to file upload or short textual references.
+
+        A string other than a data URL is a URL (``AgentInputSchema`` refuses any other), which the model is told of
+        as it stands; a local path is never read."""
         if not isinstance(attachment, str):
             other_files.append(attachment)
             return
 
         if not attachment.startswith("data:"):
-            try:
-                if file_obj := self._local_media_path_to_file(attachment, media_type=media_type):
-                    other_files.append(file_obj)
-                    return
-            except OSError as e:
-                logger.warning(
-                    "Agent %s - %s: failed to read unsupported %s local path attachment '%s': %s",
-                    self.name,
-                    self.id,
-                    media_type,
-                    attachment,
-                    e,
-                )
             media_url_references.append(attachment)
             return
 
@@ -2808,98 +2903,293 @@ class Agent(AgentIterativeCheckpointMixin, Node):
                     existing_names.add(file_name)
         return existing_names
 
-    def _handle_tool_generated_files(self, tool: Node, tool_result: RunnableResult) -> list[str]:
-        """
-        Handle files generated by tools and store them in the file store and/or sandbox.
+    def _handle_tool_generated_files(self, tool: Node, tool_result: RunnableResult) -> str:
+        """Save the files a tool returned in the agent's workspace, and say what became of them.
+
+        A file keeps its name, with an extension from its content type when it has none. A name the tool chose gets
+        ``_1``, ``_2`` ... while the workspace already holds it, so no call overwrites another's file, unless a file
+        store holds the very same bytes under it: then nothing is saved and that file is named. A file whose name was
+        chosen for what it holds (``overwrite_allowed``: a :class:`DiskFile` the model named, a desktop's screenshot)
+        replaces the file of that name, so a retry replaces a stale one. A ``DiskFile`` is streamed into the
+        workspace and closed, which deletes a file ``DiskFile.temporary`` made, and from then on its ``path`` is where
+        the workspace keeps it. A file that is not saved, or that a file store does not confirm it holds, is named,
+        with why, and the others are saved all the same. A result keeps its first ``MAX_TOOL_RESULT_FILES`` files, the
+        only ones its events carry; the model is told how many more it had, and those on disk are deleted.
+
+        An agent with no workspace saves none, and tells the model only of the files on disk, which a tool writes when
+        the model asks it for a file (the SQL tool's ``output_file``): it closes them, names them, counts those left
+        out, and tells the model to call the tool again without asking it for a file, so the content comes back in its
+        answer. A file held in memory reaches the caller in the tool's event, and the model is told nothing of it: a
+        tool whose answer is a file (speech, an image) returns the same file when called again.
 
         Args:
-            tool: The tool that generated the files
-            tool_result: The result from the tool execution
+            tool: The tool that returned the files.
+            tool_result: Its result, whose output may hold ``files``: bytes, ``BytesIO`` or ``DiskFile``.
 
         Returns:
-            List of saved file paths (full sandbox paths or file-store keys).
+            What the model is told about the files, or "" when the tool returned none, or none on disk to an agent with
+            no workspace.
         """
-        if not self.file_store_backend and not self.sandbox_backend:
-            return []
+        files = tool_result.output.get("files") if isinstance(tool_result.output, dict) else None
+        if not files:
+            return ""
+        left_out = files[MAX_TOOL_RESULT_FILES:]
+        if left_out:
+            for file in left_out:
+                if isinstance(file, DiskFile):
+                    file.close()
+            files = tool_result.output["files"] = files[:MAX_TOOL_RESULT_FILES]
 
-        if not (isinstance(tool_result.output, dict) and "files" in tool_result.output):
-            return []
+        if not (self.sandbox_backend or self.file_store_backend):
+            on_disk = [file for file in files if isinstance(file, DiskFile)]
+            left_on_disk = sum(isinstance(file, DiskFile) for file in left_out)
+            if not (on_disk or left_on_disk):
+                return ""
+            for file in on_disk:
+                file.close()
+            names = told_file_names([self._tool_file_label(file) for file in on_disk], left_on_disk)
+            return (
+                f"Files not saved (the agent has no sandbox or file store): {names}. If you asked the tool for a file,"
+                " call it again without asking for one, so its answer holds the content."
+            )
 
-        tool_files = tool_result.output.get("files", [])
-        if not tool_files:
-            return []
+        saved, not_saved = [], []
+        for file in files:
+            try:
+                saved.append(self._save_tool_file(tool, file))
+            except RunPausedException:
+                raise
+            except Exception as e:
+                label = self._tool_file_label(file)
+                logger.warning(f"Agent {self.name} - {self.id}: file '{label}' from tool '{tool.name}' not saved: {e}")
+                not_saved.append(f"{label} ({type(e).__name__}: {e})")
 
-        stored_files = []
-        for file in tool_files:
-            if isinstance(file, io.BytesIO):
-                file_name = self._workspace_file_name(getattr(file, "name", None), default=f"file_{id(file)}.bin")
-                file_description = getattr(file, "description", "Tool-generated file")
-                content_type = getattr(file, "content_type", "application/octet-stream")
+        if saved:
+            logger.info(f"Tool '{tool.name}' generated {len(saved)} file(s)")
+            logger.debug(f"Tool '{tool.name}' generated file(s): {saved}")
+        notes = [f"Files saved: {told_file_names(saved)}"] if saved else []
+        if not_saved or left_out:
+            why = f"the agent keeps at most {MAX_TOOL_RESULT_FILES} files of a tool's result"
+            notes.append(f"Files not saved: {told_file_names(not_saved, len(left_out), why)}")
+        return "\n".join(notes)
 
-                content = file.read()
+    def _save_tool_file(self, tool: Node, file: Any) -> str:
+        """Save one file a tool returned in the workspace and return where it is."""
+        if isinstance(file, DiskFile):
+            try:
+                with file.open() as content:
+                    path = self._store_tool_file(tool, file, content)
+            finally:
+                file.close()
+            file.path = path
+            return path
+        if isinstance(file, io.BytesIO):
+            file.seek(0)
+            try:
+                return self._store_tool_file(tool, file, file)
+            finally:
                 file.seek(0)
+        if isinstance(file, bytes):
+            return self._store_tool_file(tool, file, file)
+        raise TypeError(f"unsupported file type {type(file).__name__}")
 
-                if self.sandbox_backend:
-                    try:
-                        dest = f"{self.sandbox_backend.base_path}/{file_name}"
-                        self.sandbox_backend.upload_file(file_name, content, destination_path=dest)
-                        stored_files.append(dest)
-                    except Exception as e:
-                        logger.warning(f"Failed to upload tool file '{file_name}' to sandbox: {e}")
-                elif self.file_store_backend:
-                    self.file_store_backend.store(
-                        file_path=file_name,
-                        content=content,
-                        content_type=content_type,
-                        metadata={"description": file_description, "source": "tool_generated"},
-                        overwrite=True,
+    def _store_tool_file(self, tool: Node, file: io.BytesIO | bytes | DiskFile, content: bytes | BinaryIO) -> str:
+        """Store ``content``, the bytes of ``file``, under the name the workspace gives it; return its path."""
+        workspace: Sandbox | FileStore = self.sandbox_backend or self.file_store_backend
+        overwrite = bool(getattr(file, "overwrite_allowed", False))
+        name = self._tool_file_name(file)
+        if self.sandbox_backend:
+            root = f"{self.sandbox_backend.base_path.rstrip('/')}/"
+
+            def exists(candidate: str) -> bool:
+                return self.sandbox_backend.exists(f"{root}{candidate}")
+
+        else:
+            root, exists = "", self.file_store_backend.exists
+            # A sub-agent sharing the store may return a file its parent already saved, or the other way round.
+            if not overwrite and self._file_store_holds(name, content):
+                return name
+
+        name = self._claim_tool_file_name(workspace, name, None if overwrite else exists)
+        try:
+            stored = workspace.store(
+                file_path=f"{root}{name}",
+                content=content,
+                content_type=getattr(file, "content_type", None) or DEFAULT_CONTENT_TYPE,
+                metadata={
+                    "description": getattr(file, "description", None) or f"File the tool '{tool.name}' generated",
+                    "source": "tool_generated",
+                },
+                overwrite=overwrite,
+            )
+            # A file store may keep a file saved under the name since it was claimed, and answer with that file.
+            if not (overwrite or self.sandbox_backend or self._holds_content(stored, content)):
+                raise StoredFileExistsError(f"another file was saved as {name} first", operation="store", path=name)
+        finally:
+            self._release_tool_file_name(workspace, name)
+        return stored.path
+
+    def _claim_tool_file_name(
+        self, workspace: Sandbox | FileStore, name: str, exists: Callable[[str], bool] | None
+    ) -> str:
+        """Claim a name to save a file under, until ``_release_tool_file_name``.
+
+        Without ``exists`` that is ``name``, which the file replaces, unless a save under way is using it or a call run
+        at the same time saved a file under it (``_parallel_tool_calls``): then the file is refused, as only one of
+        the two would be kept. Otherwise it is the first of ``name``, ``name_1``, ``name_2`` ..., from the one after
+        the last this run gave out, that no save under way is using and the workspace holds no file of. The number
+        goes before the extension of the file's own name, never into a folder's: ``reports.v2/data`` is followed by
+        ``reports.v2/data_1``. The workspace is asked outside the lock, so other saves never wait on it: a name is
+        claimed first, and let go again when the workspace holds it.
+        """
+        if exists is None:
+            with self._tool_files_lock:
+                saved_together = self._parallel_saved_names
+                if self._tool_files_in_flight.get(id(workspace), Counter())[name] or (
+                    saved_together is not None and name in saved_together.get(id(workspace), ())
+                ):
+                    raise StoredFileExistsError(
+                        f"a call run at the same time saves a file as {name}; call the tool again with another file"
+                        " name",
+                        operation="store",
+                        path=name,
                     )
-                    stored_files.append(file_name)
+                self._tool_files_in_flight.setdefault(id(workspace), Counter())[name] += 1
+                if saved_together is not None:
+                    saved_together.setdefault(id(workspace), set()).add(name)
+            return name
 
-            elif isinstance(file, bytes):
-                file_name = f"file_{id(file)}.bin"
-                file_description = f"Tool-{tool.name}-generated file"
-                content_type = "application/octet-stream"
+        folder, slash, base = name.rpartition("/")
+        base_stem, extension = self._split_upload_filename(base)
+        stem = f"{folder}{slash}{base_stem}"
+        key = (id(workspace), name)
+        while True:
+            with self._tool_files_lock:
+                in_flight = self._tool_files_in_flight.setdefault(id(workspace), Counter())
+                suffix = self._tool_file_suffixes.get(key, 0)
+                candidate = f"{stem}_{suffix}{extension}" if suffix else name
+                while in_flight[candidate]:
+                    suffix += 1
+                    candidate = f"{stem}_{suffix}{extension}"
+                in_flight[candidate] += 1
+            free = False
+            try:
+                free = not exists(candidate)
+            finally:
+                if not free:
+                    self._release_tool_file_name(workspace, candidate)
+            with self._tool_files_lock:
+                self._tool_file_suffixes[key] = max(self._tool_file_suffixes.get(key, 0), suffix + 1)
+                if free and self._parallel_saved_names is not None:
+                    self._parallel_saved_names.setdefault(id(workspace), set()).add(candidate)
+            if free:
+                return candidate
 
-                if self.sandbox_backend:
-                    try:
-                        dest = f"{self.sandbox_backend.base_path}/{file_name}"
-                        self.sandbox_backend.upload_file(file_name, file, destination_path=dest)
-                        stored_files.append(dest)
-                    except Exception as e:
-                        logger.warning(f"Failed to upload tool file '{file_name}' to sandbox: {e}")
-                elif self.file_store_backend:
-                    self.file_store_backend.store(
-                        file_path=file_name,
-                        content=file,
-                        content_type=content_type,
-                        metadata={"description": file_description, "source": "tool_generated"},
-                        overwrite=True,
-                    )
-                    stored_files.append(file_name)
-            else:
-                logger.warning(f"Unsupported file type from tool '{tool.name}': {type(file)}")
+    @contextmanager
+    def _parallel_tool_calls(self):
+        """Run the calls of a parallel group: none of them replaces a file another of them saved
+        (``_claim_tool_file_name``). A later call replaces it as before."""
+        self._parallel_saved_names = {}
+        try:
+            yield
+        finally:
+            self._parallel_saved_names = None
 
-        if stored_files:
-            logger.info(f"Tool '{tool.name}' generated {len(stored_files)} file(s)")
-            logger.debug(f"Tool '{tool.name}' generated file(s): {stored_files}")
-        return stored_files
+    def _release_tool_file_name(self, workspace: Sandbox | FileStore, name: str) -> None:
+        with self._tool_files_lock:
+            in_flight = self._tool_files_in_flight.get(id(workspace), Counter())
+            in_flight[name] -= 1
+            if in_flight[name] <= 0:
+                del in_flight[name]
+            if not in_flight:
+                self._tool_files_in_flight.pop(id(workspace), None)
+
+    def _file_store_holds(self, name: str, content: bytes | BinaryIO) -> bool:
+        """Whether the file store holds ``content`` under ``name`` already. The store is asked for that one file and
+        never listed, so saving many files costs each no more than saving it alone. Sizes are compared first, so
+        ``content`` is read only when it may be the same."""
+        try:
+            held = self.file_store_backend.retrieve(name)
+        except StoredFileNotFoundError:
+            return False
+        return len(held) == self._content_size(content) and self._same_bytes(held, content)
+
+    @classmethod
+    def _holds_content(cls, info: FileInfo, content: bytes | BinaryIO) -> bool:
+        """Whether a stored file holds ``content``: by its size, and by its bytes where the store gives them."""
+        return info.size == cls._content_size(content) and (
+            info.content is None or cls._same_bytes(info.content, content)
+        )
 
     @staticmethod
-    def _workspace_file_name(name: str | None, default: str) -> str:
+    def _same_bytes(held: bytes, content: bytes | BinaryIO) -> bool:
+        """Whether ``content`` is ``held``, read a chunk at a time when it is a file, which is left where it was."""
+        if isinstance(content, bytes):
+            return held == content
+        start = content.tell()
+        content.seek(0)
+        try:
+            offset = 0
+            while chunk := content.read(_COMPARED_CHUNK_BYTES):
+                if not held.startswith(chunk, offset):
+                    return False
+                offset += len(chunk)
+            return offset == len(held)
+        finally:
+            content.seek(start)
+
+    @staticmethod
+    def _content_size(content: bytes | BinaryIO) -> int:
+        if isinstance(content, bytes):
+            return len(content)
+        start = content.tell()
+        try:
+            return content.seek(0, io.SEEK_END)
+        finally:
+            content.seek(start)
+
+    def _tool_file_name(self, file: io.BytesIO | bytes | DiskFile) -> str:
+        """The name a file a tool returned is saved under, relative to the workspace: its own name, with an
+        extension from its content type when it has none, or ``file`` with that extension. The file's own name is
+        cleaned again once the extension is on it, so the whole name keeps to the length of any file name."""
+        name = getattr(file, "name", None)
+        content_type = getattr(file, "content_type", None) or ""
+        extension = self._extension_for_mime_type(content_type)
+        folder, slash, base = self._workspace_file_name(name, default="").rpartition("/")
+        if not base:
+            base = f"file{extension}"
+        elif not self._split_upload_filename(base)[1] and content_type not in ("", DEFAULT_CONTENT_TYPE):
+            base += extension
+        return f"{folder}{slash}{sanitize_filename(base)}"
+
+    def _tool_file_label(self, file: Any) -> str:
+        """How the model is told of a file it may not find in the workspace."""
+        if isinstance(file, (io.BytesIO, bytes, DiskFile)):
+            return self._tool_file_name(file)
+        return sanitize_filename(str(getattr(file, "name", None) or ""), default=type(file).__name__)
+
+    def _workspace_file_name(self, name: str | None, default: str) -> str:
         """Where a file a tool generated goes, relative to the workspace.
 
         The name keeps its folders, so files that share a file name stay apart: ``charts/q3.png`` stays
-        as it is and ``/tmp/emea/result.csv`` becomes ``tmp/emea/result.csv``. A drive letter, a leading
-        ``/`` and any ``..`` that would climb out of the workspace are dropped, and a file aimed at the
-        agent's own ``._agent/`` folder keeps only its file name, so a tool cannot write outside the
-        workspace or over the agent's todo list.
+        as it is and ``/tmp/emea/result.csv`` becomes ``tmp/emea/result.csv``. A name in the sandbox's own
+        folder (``/home/user/data/orders.jsonl``) or in the home folder (``~/data/orders.jsonl``) already names a
+        place in the workspace, so it is taken from there, as ``data/orders.jsonl``, rather than nested in it once
+        more. A drive letter, a leading ``/`` and any ``..`` that would climb out of the workspace are dropped,
+        and a file aimed at the agent's own ``._agent/`` folder keeps only its file name, so a tool cannot write
+        outside the workspace or over the agent's todo list. Each folder and the file name are then sanitized as
+        any file name is (``sanitize_filename``): a character that does not show as itself goes, so a name cannot
+        start a line of its own in what the model is told, and so do leading dots, so no tool writes a hidden file
+        such as ``.profile`` or into the agent's own ``.tools/``.
         """
-        path = re.sub(r"^[A-Za-z]:", "", (name or "").replace("\\", "/"))
-        parts = [part for part in posixpath.normpath(path).split("/") if part not in ("", ".", "..")]
+        path = posixpath.normpath(re.sub(r"^[A-Za-z]:", "", (name or "").replace("\\", "/")))
+        base = f"{self.sandbox_backend.base_path.rstrip('/')}/" if self.sandbox_backend else None
+        if base and path.startswith(base):
+            path = path[len(base) :]
+        parts = [part for part in path.removeprefix("~/").split("/") if part not in ("", ".", "..")]
         if parts and parts[0] == RESERVED_AGENT_PATH_PREFIX:
             return sanitize_filename(parts[-1], default=default)
-        return "/".join(parts) or sanitize_filename(name, default=default)
+        return "/".join(part for part in map(sanitize_filename, parts) if part) or default
 
     def _upload_files_to_sandbox(self, normalized_files: list) -> list[str]:
         """Upload file-like objects to the sandbox backend."""
@@ -3097,30 +3387,13 @@ class Agent(AgentIterativeCheckpointMixin, Node):
 
         for image in images:
             try:
-                if isinstance(image, str):
-                    if image.startswith(("http://", "https://", "data:")):
-                        image_url = image
-                    else:
-                        with open(image, "rb") as file:
-                            image_url = bytes_to_data_url(file.read())
-                else:
-                    image_bytes = image.getvalue() if isinstance(image, io.BytesIO) else image
-                    image_url = bytes_to_data_url(image_bytes)
-                content.append(VisionMessageImageContent(image_url=VisionMessageImageURL(url=image_url)))
+                content.append(VisionMessageImageContent(image_url=VisionMessageImageURL(url=media_url(image))))
             except Exception as e:
                 logger.error(f"Agent {self.name} - {self.id}: error processing image attachment: {str(e)}")
 
         for video in videos:
             try:
-                if isinstance(video, str):
-                    if video.startswith(("http://", "https://", "data:", "gs://")):
-                        video_url = video
-                    else:
-                        with open(video, "rb") as file:
-                            video_url = bytes_to_data_url(file.read())
-                else:
-                    video_bytes = video.getvalue() if isinstance(video, io.BytesIO) else video
-                    video_url = bytes_to_data_url(video_bytes)
+                video_url = media_url(video, VIDEO_URL_PREFIXES)
                 content.append(VisionMessageFileContent(file=VisionMessageFileData(file_data=video_url)))
             except Exception as e:
                 logger.error(f"Agent {self.name} - {self.id}: error processing video attachment: {str(e)}")
@@ -3492,11 +3765,13 @@ class Agent(AgentIterativeCheckpointMixin, Node):
 
         IterativeCheckpointMixin fields (_iteration_state, _has_restored_iteration)
         are preserved — they are consumed once by _run_agent() via get_start_iteration().
-        SubAgentTool call counts are preserved on resume so the per-run limit stays correct.
+        SubAgentTool call counts are preserved on resume so the per-run limit stays correct,
+        and so are the tool outputs the paused run kept whole, which a new run drops.
         """
         self._run_depends = []
         self._run_artifacts: dict[str, dict[str, Any]] = {}
         self._completed_loops = 0
+        self._tool_file_suffixes.clear()
         self.system_prompt_manager.reset()
 
         if not self.is_resumed:
@@ -3505,6 +3780,8 @@ class Agent(AgentIterativeCheckpointMixin, Node):
             for tool in self.tools:
                 if isinstance(tool, SubAgentTool):
                     tool.reset_call_count()
+            if self._kept_outputs is not None:
+                self._kept_outputs.drop()
 
     def generate_prompt(self, block_names: list[str] | None = None, **kwargs) -> str:
         """Generates the prompt using specified blocks and variables."""
@@ -3536,6 +3813,8 @@ class Agent(AgentIterativeCheckpointMixin, Node):
         base.update(
             {
                 "_prompt": (lambda _self: Prompt(messages=[]) if Prompt else None),
+                # A clone keeps its outputs apart from the agent's, so neither's next run drops the other's.
+                "_kept_outputs": lambda _self: None,
             }
         )
         return base

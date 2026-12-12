@@ -21,7 +21,7 @@ from dynamiq.nodes import NodeGroup
 from dynamiq.nodes.agents.exceptions import ToolExecutionException
 from dynamiq.nodes.agents.shared_session import SharedSession, _current_agent_run, active_browser_session
 from dynamiq.nodes.node import ConnectionNode, ensure_config
-from dynamiq.nodes.tools.utils import guess_mime_type_from_bytes, sanitize_filename
+from dynamiq.nodes.tools.utils import guess_mime_type_from_bytes, refuse_missing_files, sanitize_filename
 from dynamiq.runnables import RunnableConfig
 from dynamiq.types.cancellation import CanceledException, check_cancellation
 from dynamiq.utils.logger import logger
@@ -229,18 +229,14 @@ class StagehandInputSchema(BaseModel):
     files: str | io.BytesIO | None = Field(
         default=None,
         description="Name of a file to upload in opened dialog window.",
-        json_schema_extra={"map_from_storage": True},
+        json_schema_extra={"map_from_storage": True, "named_files_only": True},
     )
 
     @field_validator("files", mode="before")
     @classmethod
     def files_validator(cls, input_data: str | io.BytesIO) -> io.BytesIO:
-        """Validate and process files."""
-        if isinstance(input_data, str):
-            raise ToolExecutionException(
-                "File path provided for upload action. Please provide a file to upload.", recoverable=True
-            )
-        return input_data
+        """Refuse a name no stored file has."""
+        return refuse_missing_files(input_data)
 
 
 class Stagehand(ConnectionNode):

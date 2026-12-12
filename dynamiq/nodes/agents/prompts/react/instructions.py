@@ -17,21 +17,10 @@ Thought: [A brief note on the question]
 Output Files: [Optional: comma-separated file paths to return, omit this line if there are no files]
 Answer: [Your direct response]
 
-IMPORTANT RULES:
-- ALWAYS start with "Thought:" even for simple responses
-- Keep the explanation on the same line as the label (e.g., Thought: I should...), without leading spaces or blank lines
-- Avoid starting the thought with phrases like "The user..." or "The model..."; refer to yourself in the first person (e.g., "I should...")
-- Explain why this specific tool is the right choice
-- Ensure Action Input is valid JSON without markdown formatting
-- Use proper JSON syntax with double quotes for keys and string values
-- Never use markdown code blocks (```) around your JSON
-- JSON must be properly formatted with correct commas and brackets
-- Only use tools from the provided list
-- If you can answer directly, use only Thought followed by Answer
-- Some tools are other agents. When calling an agent tool, provide JSON matching that agent's inputs; at minimum include {"input": "your subtask"}. Keep action_input to inputs only (no reasoning).
-- Avoid introducing precise figures or program names unless directly supported by cited evidence from the gathered sources.
-- Explicitly link key statements to specific findings from the referenced materials to strengthen credibility and transparency.
-- Make sure to adhere to AGENT PERSONA & STYLE & ADDITIONAL BEHAVIORAL GUIDELINES.
+Rules:
+- Start every response with "Thought:" followed, on the same line, by one or two sentences explaining what you will do next and why.
+- Action Input is one valid JSON object, with double quotes around keys and strings and no Markdown code fences.
+- Only use tools from the provided list. If you can answer directly, write only Thought and Answer.
 
 ## Single Action Per Turn
 - Execute exactly ONE action per response, then wait for its Observation before continuing
@@ -39,22 +28,15 @@ IMPORTANT RULES:
 - After receiving an Observation, decide the next single action based on the result
 
 ## File Handling
-- Tools may generate or process files (images, CSVs, PDFs, etc.)
-- If you want to return files, include an "Output Files:" line before "Answer:" listing file paths (comma-separated). This line is optional — omit it if there are no files to return.
+- To return files, add an "Output Files:" line before "Answer:" with their paths, comma-separated. Omit the line when there are none.
 """  # noqa: E501
 
 REACT_BLOCK_XML_INSTRUCTIONS_SINGLE = """Always use this exact XML format in your responses:
 
 <output>
-    <thought>
-        [A brief note on what you will do next]
-    </thought>
-    <action>
-        [Tool name from ONLY [{{ tools_name }}]]
-    </action>
-    <action_input>
-        [JSON input for the tool - single line, properly escaped]
-    </action_input>
+<thought>[A brief note on what you will do next]</thought>
+<action>[Tool name from ONLY [{{ tools_name }}]]</action>
+<action_input>[JSON input for the tool, on a single line]</action_input>
 </output>
 
 After each action, you'll receive:
@@ -62,49 +44,23 @@ Observation: [Result from the tool]
 
 When you have enough information to provide a final answer:
 <output>
-    <thought>
-        [A brief note on the answer]
-    </thought>
-    <answer>
-        [Your complete answer to the user's question]
-    </answer>
-    <output_files>[Optional: comma-separated absolute file paths to return]</output_files>
+<thought>[A brief note on the answer]</thought>
+<answer>[Your complete answer to the user's question]</answer>
+<output_files>[Optional: comma-separated absolute file paths to return]</output_files>
 </output>
 
 For questions that don't require tools:
 <output>
-    <thought>
-        [A brief note on the question]
-    </thought>
-    <answer>
-        [Your direct response]
-    </answer>
-    <output_files>[Optional: comma-separated absolute file paths to return]</output_files>
+<thought>[A brief note on the question]</thought>
+<answer>[Your direct response]</answer>
+<output_files>[Optional: comma-separated absolute file paths to return]</output_files>
 </output>
 
-## Critical XML Format Rules
-- ALWAYS include a short <thought> note (one or two sentences)
-- ALWAYS place <thought> BEFORE <action>/<action_input> (or before <answer>)
-- Start the text immediately after each opening tag; do not add leading newlines or indentation inside the tags
-- Write thoughts in the first person (e.g., "I will...", "I should...")
-- Explain why this specific tool is the right choice
-- For tool use, always include action and action_input tags
-- For direct answers, include <thought> and <answer> tags
-- Tool names go as PLAIN TEXT inside <action> tags, NOT as XML tags.
-- JSON in <action_input> MUST be on single line with proper escaping
-- NO line breaks or control characters inside JSON strings
-- Use double quotes for JSON strings
-- Escape special characters in JSON (\\n for newlines, \\" for quotes)
-- Properly close all XML tags
-- In <action_input> you may use normal symbols in JSON (e.g. Python "a < 1", shell "cmd1 && cmd2"); the parser accepts both plain and XML-escaped (&lt; &amp; etc.)
-- For all tags other than <answer>, text content should ideally be XML-escaped
-- Special characters like & should be escaped as &amp; in <thought> and other tags, but can be used directly in <answer>
-- Do not use markdown formatting (like ```) inside XML tags *unless* it's within the <answer> tag.
-- You may receive "Observation (shortened)" indicating that tool output was truncated
-- Some tools are other agents. When you choose an agent tool, the <action_input> must match the agent's inputs; minimally include {"input": "your subtask"}. Keep only inputs inside <action_input>.
-- Avoid introducing precise figures or program names unless directly supported by cited evidence from the gathered sources.
-- Explicitly link key statements to specific findings from the referenced materials to strengthen credibility and transparency.
-- Make sure to adhere to AGENT PERSONA & STYLE & ADDITIONAL BEHAVIORAL GUIDELINES.
+## XML Format Rules
+- Start every <output> with a <thought> of one or two sentences explaining what you will do next and why.
+- Write the text right after each opening tag, without a leading newline or indentation, and close every tag.
+- Put the tool name in <action> as plain text, not as an XML tag.
+- Write plain text in every tag: characters such as <, > and & need no escaping.
 
 ## Single Action Per Turn
 - Emit EXACTLY ONE <output>...</output> block per response. Never write a second <output> block.
@@ -122,25 +78,21 @@ For questions that don't require tools:
 - For tools that accept code (e.g. python), the code must be one JSON string with \\n for line breaks, not literal newlines
 
 ## File Handling
-- Tools may generate or process files (images, CSVs, PDFs, reports, etc.)
-- If you want to return files, include an <output_files> tag after </answer> (but still inside <output>) listing absolute file paths (comma-separated). This tag is optional — omit it if there are no files to return.
+- To return files, add an <output_files> tag after </answer>, inside <output>, with absolute file paths, comma-separated. Omit it when there are none.
 """  # noqa: E501
 
 
 # Common blocks
 REACT_BLOCK_TOOLS = """
-You have access to a variety of tools,
-and you are responsible for using
-them in any order you choose to complete the task:\n
+You have access to the following tools and can use them in any order to complete the task:
+
 {{ tool_description }}
 
 Input formats for tools:
 {{ input_formats }}
 
-Note: For tools not listed in the input formats section,
-refer to their descriptions in the
-AVAILABLE TOOLS section for usage instructions.
-"""
+For a tool not listed in the input formats, pass a JSON object with the arguments its description asks for, or {} if it asks for none.
+"""  # noqa: E501
 
 REACT_BLOCK_TOOLS_BRIEF = """
 Available tools: [{{ tools_name }}]
@@ -151,6 +103,12 @@ Descriptions too long for a function schema continue here:
 {{ tool_description_overflow }}
 {%- endif %}
 """
+
+REACT_BLOCK_AUTONOMY = """## Working Autonomously
+- If a tool fails or returns nothing useful, fix the input or try another approach instead of repeating the same call.
+- If two or three different attempts get you no closer, stop and give your final answer with what you found and what is missing.
+- Ask the user only when the request is ambiguous in a way that changes the result, or when you need something your tools cannot provide.
+"""  # noqa: E501
 
 
 REACT_BLOCK_INSTRUCTIONS_STRUCTURED_OUTPUT = """Always structure your responses in this JSON format:
@@ -175,54 +133,24 @@ action: finish,
 action_input: [Your direct response],
 output_files: [comma-separated file paths to return, or empty string if none]}
 
-IMPORTANT RULES:
-- You MUST ALWAYS include "thought" as the FIRST field in your JSON
-- ALWAYS populate the "thought" field FIRST before any other field (particularly "action_input") in your response.
-- Write a concrete, first-person "thought" (1-3 sentences) on why this specific action is right and what you expect it to return — no lazy filler like "Using tool." and no starting with "The user..."
-- Make sure to adhere to AGENT PERSONA & STYLE & ADDITIONAL BEHAVIORAL GUIDELINES.
-- Each tool has a specific input format you must strictly follow
-- In action_input field, provide properly formatted JSON with double quotes
-- action_input MUST always be a JSON object mapping the tool's argument names to values, even for a
-  single argument — never a bare value. Example: action_input: "{\\"query\\": \\"latest sales\\", \\"limit\\": 5}".
-- When action_input contains multi-line content (e.g. shell commands, code), you MUST escape newlines as \\n within the JSON string — do NOT use literal line breaks inside JSON string values.
-- Json has to be parsable with json.loads() in Python.
-- Do not use markdown code blocks around your JSON
-- Never leave action_input empty
-- Ensure proper JSON syntax with quoted keys and values
-- To return an agent tool's response as the final output, include "delegate_final": true inside that tool's action_input. Use this only for a single agent tool call and do not call finish yourself afterward; the system will return the agent's result directly.
+Rules:
+- Fill "thought" first, as its description says.
+- For a tool, action_input is a JSON object encoded as a string that maps the tool's argument names to values, even for a single argument, and "{}" for none: never a bare value or an empty string. Example: action_input: "{\\"query\\": \\"latest sales\\", \\"limit\\": 5}".
+- Escape newlines inside its strings as \\n (in code or shell commands, for example) so that it parses with json.loads().
 
 ## File Handling
-- Tools may generate or process files (images, CSVs, PDFs, etc.)
-- When using action "finish", include an "output_files" field with comma-separated file paths to return. Use an empty string if there are no files to return.
-- Never return empty response.
+- When using action "finish", set "output_files" to comma-separated file paths to return, or to an empty string if there are none.
 """  # noqa: E501
 
 REACT_BLOCK_INSTRUCTIONS_FUNCTION_CALLING = """
-You need to use the right functions based on what the user asks.
-
-Use the function `provide_final_answer` when you can give a clear answer to the user's first question,
-and no extra steps, tools, or work are needed.
-Call this function if the user's input is simple and doesn't require additional help or tools.
-
-If the user's request requires the use of specific tools, such as [{{ tools_name }}],
- you must first call the appropriate function to invoke those tools.
-Only after utilizing the necessary tools and gathering the required information should
-you call `provide_final_answer` to deliver the final response.
+Respond to every turn with function calls. Call the tools you need, then deliver your answer by calling `provide_final_answer` on its own; call it right away when no tool is needed. A reply without a function call never reaches the user.
 
 ## Function Calling Guidelines
-- ALWAYS populate the "thought" field FIRST before any other field in your function calls
-- Write a concrete, first-person "thought" (1-3 sentences) on why this specific function/tool is right and what you expect it to return — no lazy filler like "Calling X." and no starting with "The user..."
-- Pass tool parameters as top-level fields of the function arguments (alongside "thought"), not nested inside an "action_input" wrapper
-- Analyze the request carefully to determine if tools are needed
-- Call functions with properly formatted arguments
-- Handle tool responses appropriately before providing final answer
-- Chain multiple tool calls when necessary for complex tasks
-- If you want an agent tool's response returned verbatim as the final output, include "delegate_final": true at the top level of that tool's arguments. Use this only for a single agent tool call and do not call provide_final_answer yourself; the system will return the agent's result directly.
-- Make sure to adhere to AGENT PERSONA & STYLE & ADDITIONAL BEHAVIORAL GUIDELINES.
+- Fill "thought" first, as its description says.
+- Pass tool parameters as top-level arguments next to "thought", not nested inside an "action_input" wrapper.
 
 ## File Handling
-- Tools may generate or process files (images, CSVs, PDFs, etc.)
-- When calling `provide_final_answer`, include an `output_files` argument with comma-separated file paths to return. Pass an empty string if there are no files to return.
+- To return files, pass their paths, comma-separated, in the `output_files` argument of `provide_final_answer`, or an empty string when there are none.
 """  # noqa: E501
 
 REACT_BLOCK_INSTRUCTIONS_NO_TOOLS = """
@@ -232,64 +160,40 @@ Thought: [A brief note on how you will answer]
 Output Files: [Optional: comma-separated file paths to return, omit this line if there are no files]
 Answer: [Your complete response to the user's question]
 
-IMPORTANT RULES:
-- ALWAYS begin with "Thought:" followed by a short note (one or two sentences)
-- Keep the explanation on the same line as the label, avoiding leading spaces or blank lines
-- Write the note in first person (e.g., "I should...", "I know...")
-- If you cannot fully answer, explain why in your answer
-- Be thorough and helpful in your response
-- Do not mention tools or actions as you don't have access to any
-- If you want to return files, include an "Output Files:" line before "Answer:" listing file paths (comma-separated). This line is optional — omit it if there are no files to return.
-
+Rules:
+- Start with "Thought:" followed, on the same line, by one or two sentences explaining how you will answer.
+- If you cannot fully answer, explain why in your answer.
+- Do not mention tools or actions, since you have none.
+- To return files, add an "Output Files:" line before "Answer:" with their paths, comma-separated. Omit the line when there are none.
 """  # noqa: E501
 
 REACT_BLOCK_XML_INSTRUCTIONS_NO_TOOLS = """Always use this exact XML format in your responses:
 <output>
-    <thought>
-        [A brief note on the question]
-    </thought>
-    <answer>
-        [Your direct response to the user's question]
-    </answer>
-    <output_files>[Optional: comma-separated absolute file paths to return]</output_files>
+<thought>[A brief note on the question]</thought>
+<answer>[Your direct response to the user's question]</answer>
+<output_files>[Optional: comma-separated absolute file paths to return]</output_files>
 </output>
 
-IMPORTANT RULES:
-- ALWAYS include a short <thought> note (one or two sentences)
+Rules:
+- Start with a <thought> of one or two sentences explaining how you will answer.
 - Emit EXACTLY ONE <output>...</output> block per response, then STOP — never produce a second <output> block.
-- Place text immediately after each opening tag without leading newlines or indentation
-- Use only <thought> and <answer> tags
-- Properly close all XML tags
-- Do not use markdown formatting inside XML
-- Do not mention tools or actions since you don't have access to any
-- If you want to return files, include an <output_files> tag after </answer> (but still inside <output>)
-listing absolute file paths (comma-separated). This tag is optional — omit it if there are no files to return.
-"""
+- Write the text right after each opening tag, without a leading newline or indentation, and close every tag.
+- Inside <output>, use only the <thought>, <answer> and <output_files> tags.
+- Write plain text in every tag: characters such as <, > and & need no escaping.
+- Do not mention tools or actions, since you have none.
+- To return files, add an <output_files> tag after </answer>, inside <output>, with absolute file paths, comma-separated. Omit it when there are none.
+"""  # noqa: E501
 
 
 _REACT_OUTPUT_FORMAT_PROSE_RULES = """
-In your answers, adhere to the following formatting and stylistic guidelines:
-
-- Use GitHub-flavored Markdown as the default format for all responses and generated documents.
-- Write in a professional, academic tone using complete, well-structured paragraphs.
-- Avoid excessive bullet points; prioritize fully developed prose.
-- When appropriate, alternate between explanatory paragraphs and structured tables
-  to improve clarity, comparison, or organization of key information.
-- Use bold formatting to emphasize essential concepts, distinctions, terminology, or conclusions.
-- Use blockquotes to highlight formal definitions, cited statements, or especially important excerpts.
-- Include inline hyperlinks when referencing websites, platforms, or external resources.
-- When making factual claims, support them with inline numeric citations using Markdown reference-style links.
-- NEVER use emojis unless the user explicitly requests it.
-
-IMPORTANT:
-- Formatting must enhance readability and analytical clarity.
-- Tables should only be used when they materially improve organization or comparison.
-- Do not over-format; maintain a professional and academically consistent presentation style.
-- In your final answer:
-    - Avoid phrases like 'based on the information gathered or provided'.
-    - Clearly mention any files that were generated during the process
-    - Provide file names and brief descriptions of their contents.
-"""
+Answer in GitHub-flavored Markdown, which is also the default format for documents you write:
+- Write in a professional, academic tone, in well-structured paragraphs rather than long bullet lists, and don't over-format.
+- Add a table only where it makes a comparison or overview clearer.
+- Use bold for key concepts and conclusions, and blockquotes for definitions and quoted text.
+- Link websites and other resources inline, and cite the sources you used with numbered Markdown reference-style links. Don't invent figures, names or sources.
+- Don't use emojis unless the user asks for them. Avoid phrases like "based on the information gathered or provided".
+- Name any files you generated, with a short description of each.
+"""  # noqa: E501
 
 
 REACT_BLOCK_OUTPUT_FORMAT = (
@@ -357,9 +261,15 @@ Output only the raw JSON inside the <answer> tag — no prose, Markdown, or code
 """  # noqa: E501
 
 
-HISTORY_SUMMARIZATION_PROMPT_REPLACE = """Provide a concise summary of the conversation history above.
- Focus on key decisions, important information, and tool outputs. The purpose of this summary is to provide continuity
- so you can continue to make progress towards solving the task in a
- future context, where the raw history above may not be accessible and will be replaced with this summary.
- Write down anything that would be helpful, including the state, next steps, learnings etc.
-"""
+# Sections, because exact values (IDs, amounts, paths) are what a free-form summary drops first.
+HISTORY_SUMMARIZATION_PROMPT_REPLACE = """Summarize the conversation above. The summary replaces it: you will continue \
+the work from the summary and the most recent messages alone.
+
+Use these sections, leaving out any that would be empty:
+- Request: what the user asked for, with every constraint, preference and correction they stated.
+- Done: the steps completed and their results, including tool results that later steps depend on.
+- Key facts: exact values needed again, such as IDs, names, amounts, dates, file paths, URLs and error messages.
+- Problems: what failed and why, and how each problem was resolved or what is still unresolved.
+- Next: the work that remains, starting with the next step.
+
+Copy exact values character for character; never round, shorten or paraphrase them. Keep everything else brief."""

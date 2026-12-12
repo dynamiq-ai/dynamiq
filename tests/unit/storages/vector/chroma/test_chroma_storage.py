@@ -72,3 +72,47 @@ def test_documents_without_metadata_and_numpy_embeddings_are_read(store_and_coll
     assert found.embedding == fetched.embedding == [0.1, 0.2]
     # Python floats, which every JSON encoder accepts, rather than NumPy ones.
     assert {type(value) for value in found.embedding + fetched.embedding} == {float}
+
+
+def test_old_format_filters_are_not_mutated_across_calls(store_and_collection):
+    store, collection = store_and_collection
+    collection.get.return_value = {
+        "ids": [],
+        "documents": [],
+        "metadatas": [],
+    }
+
+    filters = {
+        "id": "doc-1",
+        "content": "tea",
+        "tag": ["green", "oolong"],
+        "category": "drinks",
+    }
+    expected_filters = dict(filters)
+
+    store.search_embeddings(query_embeddings=[[0.1, 0.2]], top_k=1, filters=filters)
+    store.search_embeddings(query_embeddings=[[0.1, 0.2]], top_k=1, filters=filters)
+
+    assert filters == expected_filters
+    first_query_kwargs = collection.query.call_args_list[0].kwargs
+    second_query_kwargs = collection.query.call_args_list[1].kwargs
+    assert first_query_kwargs["where"] == second_query_kwargs["where"] == {
+        "category": "drinks",
+        "$or": [{"tag": "green"}, {"tag": "oolong"}],
+    }
+    assert first_query_kwargs["where_document"] == second_query_kwargs["where_document"] == {"$contains": "tea"}
+
+    store.filter_documents(filters=filters)
+    store.filter_documents(filters=filters)
+
+    assert filters == expected_filters
+    first_get_kwargs = collection.get.call_args_list[0].kwargs
+    second_get_kwargs = collection.get.call_args_list[1].kwargs
+    assert first_get_kwargs == second_get_kwargs == {
+        "ids": ["doc-1"],
+        "where": {
+            "category": "drinks",
+            "$or": [{"tag": "green"}, {"tag": "oolong"}],
+        },
+        "where_document": {"$contains": "tea"},
+    }

@@ -45,6 +45,7 @@ from dynamiq.nodes.agents.exceptions import (
     ToolBlockedException,
 )
 from dynamiq.runnables import RunnableConfig
+from dynamiq.types.cancellation import CanceledException
 from dynamiq.types.feedback import FeedbackMethod
 from dynamiq.utils.lazy_imports import import_type
 from dynamiq.utils.logger import logger
@@ -153,6 +154,7 @@ class ToolCall:
     tool_id: str | None = None
     is_sub_agent: bool = False
     group: str | None = None  # the MCP server the tool belongs to
+    delegate_final: bool = False  # result goes straight to the user as the final answer
 
 
 @dataclass
@@ -228,6 +230,9 @@ class HookContext:
 
 
 current_hook_ctx: contextvars.ContextVar[HookContext | None] = contextvars.ContextVar("agent_hook_ctx", default=None)
+# The id of the tool call an agent is running, which the agent keeps when it replays the call after a resume. A tool
+# that asks the person names its question by it, so an answer to one call never answers another.
+current_tool_call_id: contextvars.ContextVar[str | None] = contextvars.ContextVar("agent_tool_call_id", default=None)
 
 HOOK_REGISTRY: dict[str, type["Hook"]] = {}
 
@@ -277,6 +282,9 @@ class Hook(BaseModel):
         screens_context: Class attribute. ``on_input`` also runs on each text of the run input's ``context``, dict
             keys included, which the system prompt shows the model, so the hook cannot tell it from the message.
             Off unless a hook class opts in, as the built-in text guards do.
+        embedded_node_fields: Class attribute. The fields that hold a node (a detector, a judge): the agent sets
+            them up with its own components and serializes them as nodes. ``detector`` unless a hook class says
+            otherwise.
     """
 
     model_config = ConfigDict(extra="forbid")
@@ -289,6 +297,7 @@ class Hook(BaseModel):
 
     hook_type: ClassVar[str | None] = None
     screens_context: ClassVar[bool] = False
+    embedded_node_fields: ClassVar[tuple[str, ...]] = ("detector",)
 
     @model_serializer(mode="wrap")
     def _serialize_with_type(self, handler):
@@ -395,19 +404,22 @@ def resolve_hook(item: Any) -> Hook:
     fields = {key: value for key, value in item.items() if key != "type"}
     if True in fields and "on" not in fields:
         fields["on"] = fields.pop(True)
+    return hook_class_of(hook_type).model_validate(fields)
 
+
+def hook_class_of(hook_type: str) -> type[Hook]:
+    """The hook class a ``type`` names: a built-in's short name or import path, or a ``Hook`` subclass's path."""
     if hook_type in HOOK_REGISTRY:
-        hook_class = HOOK_REGISTRY[hook_type]
-    elif "." in hook_type:
-        try:
-            hook_class = import_type(hook_type)
-        except (ImportError, AttributeError, ValueError) as e:
-            raise ValueError(f"Hook type {hook_type!r} could not be imported: {e}") from e
-        if not (isinstance(hook_class, type) and issubclass(hook_class, Hook)):
-            raise ValueError(f"Hook type {hook_type!r} is not a Hook subclass")
-    else:
+        return HOOK_REGISTRY[hook_type]
+    if "." not in hook_type:
         raise ValueError(f"Unknown hook type {hook_type!r}. Built-in types: {builtin_hook_types()}")
-    return hook_class.model_validate(fields)
+    try:
+        hook_class = import_type(hook_type)
+    except (ImportError, AttributeError, ValueError) as e:
+        raise ValueError(f"Hook type {hook_type!r} could not be imported: {e}") from e
+    if not (isinstance(hook_class, type) and issubclass(hook_class, Hook)):
+        raise ValueError(f"Hook type {hook_type!r} is not a Hook subclass")
+    return hook_class
 
 
 def size_of(value: Any) -> int:
@@ -555,7 +567,7 @@ class HookRunner:
             hook_ctx = ctx.for_call(hook_key=self.keys[index])
             try:
                 decision = self._invoke(hook, point, hook_ctx, value, call)
-            except (HookBlockedException, RecoverableAgentException):
+            except (HookBlockedException, RecoverableAgentException, CanceledException):
                 self._refund(passed, point, ctx, call)
                 raise
             except Exception as e:

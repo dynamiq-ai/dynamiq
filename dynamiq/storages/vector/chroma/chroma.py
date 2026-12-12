@@ -406,6 +406,7 @@ class ChromaVectorStore(BaseVectorStore, DryRunMixin):
         """
         Process filters in the old format.
         """
+        filters = dict(filters)
         ids = []
         where = defaultdict(list)
         where_document = defaultdict(list)

@@ -4,6 +4,7 @@ from unittest.mock import MagicMock, patch
 import httpx
 import openai
 import pytest
+from psycopg.conninfo import conninfo_to_dict
 
 from dynamiq.connections.connections import AWS as AWSConnection
 from dynamiq.connections.connections import Dynamiq as DynamiqConnection
@@ -14,6 +15,7 @@ from dynamiq.connections.connections import Milvus as MilvusConnection
 from dynamiq.connections.connections import MilvusDeploymentType
 from dynamiq.connections.connections import Ollama as OllamaConnection
 from dynamiq.connections.connections import OpenAI as OpenAIConnection
+from dynamiq.connections.connections import PostgreSQL as PostgreSQLConnection
 from dynamiq.connections.connections import Qdrant as QdrantConnection
 from dynamiq.connections.connections import _shared_ssl_context
 from dynamiq.utils.user_agent import USER_AGENT
@@ -398,3 +400,19 @@ def test_ollama_empty_env_falls_back_to_default(monkeypatch):
     conn = OllamaConnection()
     assert conn.url == "http://localhost:11434"
 
+
+@pytest.mark.parametrize("value", ["plain", "p#ss", "p/ss", "p?ss", "p@ss", "p:ss", "p%41ss", "p ss"])
+def test_postgresql_conn_params_keeps_reserved_characters(value):
+    connection = PostgreSQLConnection(
+        host="db.example.test", port=5433, database=f"db-{value}", user=f"user-{value}", password=value
+    )
+
+    params = conninfo_to_dict(connection.conn_params)
+
+    assert params == {
+        "host": "db.example.test",
+        "port": "5433",
+        "dbname": f"db-{value}",
+        "user": f"user-{value}",
+        "password": value,
+    }

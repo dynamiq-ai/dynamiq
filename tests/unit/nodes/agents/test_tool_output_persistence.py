@@ -1,12 +1,16 @@
 import io
 import re
+import tracemalloc
 
 from dynamiq.nodes.agents.utils import (
+    KeptOutputs,
     ToolOutputSandboxPersistenceConfig,
     process_tool_output_for_agent,
     process_tool_output_with_sandbox_persistence,
     summarize_binary_tool_output,
 )
+from dynamiq.storages.file.base import StorageError
+from dynamiq.storages.file.in_memory import InMemoryFileStore
 
 
 class DummySandbox:
@@ -225,3 +229,94 @@ def test_a_text_body_that_happens_to_be_bytes_is_still_readable():
 def test_genuine_binary_is_still_summarized():
     assert process_tool_output_for_agent(b"\xff\xfb\x90\x64" * 10) == "<40 bytes of binary data>"
     assert process_tool_output_for_agent(b"RIFF\x24\x00\x00\x00WAVE") == "<12 bytes of binary data>"
+
+
+# 1000 characters, 0000 0001 ... 0249, cut to the 200 that 50 tokens allow.
+NUMBERS = "".join(f"{i:04d}" for i in range(250))
+CUT_AS_BEFORE = NUMBERS[:50] + "\n...[Content truncated]...\n" + NUMBERS[-50:]
+
+
+def cut(**kwargs) -> str:
+    return process_tool_output_with_sandbox_persistence(
+        content=NUMBERS, tool_name="sql", tool_input={}, max_tokens=50, call_id="call-7", **kwargs
+    )
+
+
+def test_an_output_past_the_limit_is_kept_whole_and_shown_by_its_head_and_tail():
+    store = InMemoryFileStore()
+
+    shown = cut(spill_to=store)
+
+    assert shown == (
+        "0000000100020003000400050006000700080009001000110012"
+        "0013\n...[Showing 112 of 1000 characters; the whole output is in .tools/sql/call-7.txt]...\n"
+        "02360237023802390240024102420243024402450246024702480249"
+    )
+    assert store.retrieve(".tools/sql/call-7.txt") == NUMBERS.encode()
+
+
+def test_an_output_at_the_limit_is_shown_whole_and_not_kept():
+    store = InMemoryFileStore()
+
+    shown = process_tool_output_with_sandbox_persistence(
+        content=NUMBERS, tool_name="sql", tool_input={}, max_tokens=250, call_id="call-7", spill_to=store
+    )
+
+    assert shown == NUMBERS
+    assert store.list_files(recursive=True) == []
+
+
+def test_an_output_a_character_past_the_limit_is_kept_whole_and_shown_by_its_head_and_tail():
+    store = InMemoryFileStore()
+
+    shown = process_tool_output_with_sandbox_persistence(
+        content=NUMBERS[:201], tool_name="sql", tool_input={}, max_tokens=50, call_id="call-7", spill_to=store
+    )
+
+    assert shown == (
+        "000000010002000300040005000600070008000900100011001200130"
+        "\n...[Showing 114 of 201 characters; the whole output is in .tools/sql/call-7.txt]...\n"
+        "003600370038003900400041004200430044004500460047004800490"
+    )
+    assert store.retrieve(".tools/sql/call-7.txt") == NUMBERS[:201].encode()
+
+
+def test_an_output_is_cut_as_before_when_persistence_is_off():
+    store = InMemoryFileStore()
+
+    shown = cut(spill_to=store, sandbox_persistence_config=ToolOutputSandboxPersistenceConfig(enabled=False))
+
+    assert shown == CUT_AS_BEFORE
+    assert store.list_files(recursive=True) == []
+
+
+def test_an_output_is_shown_whole_and_not_kept_when_truncation_is_off():
+    store = InMemoryFileStore()
+
+    assert cut(spill_to=store, truncate=False) == NUMBERS
+    assert store.list_files(recursive=True) == []
+
+
+class RefusingStore(InMemoryFileStore):
+    def store(self, file_path, content, content_type=None, metadata=None, overwrite=False):
+        raise StorageError("quota exceeded", operation="store", path=str(file_path))
+
+
+def test_an_output_the_workspace_refuses_is_cut_as_before():
+    assert cut(spill_to=RefusingStore()) == CUT_AS_BEFORE
+
+
+def test_an_output_refused_for_its_size_is_not_held_by_the_warning_about_it(caplog):
+    output = "x" * (8 * 1024 * 1024 + 1)
+    tracemalloc.start()
+    try:
+        shown = process_tool_output_with_sandbox_persistence(
+            content=output, tool_name="sql", tool_input={}, call_id="call-7", spill_to=KeptOutputs(InMemoryFileStore())
+        )
+        held, _ = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+
+    assert "\n...[Content truncated]...\n" in shown
+    assert "Failed to keep the whole output of tool sql at .tools/sql/call-7.txt" in caplog.text
+    assert held < 1024 * 1024
