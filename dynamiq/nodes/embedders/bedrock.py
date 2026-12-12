@@ -79,6 +79,7 @@ class BedrockDocumentEmbedder(DocumentEmbedder):
                 input_type=self.input_type,
                 truncate=self.truncate,
                 dimensions=self.dimensions,
+                **self.document_text_params,
             )
 
 

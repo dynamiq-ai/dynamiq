@@ -1,3 +1,4 @@
+import asyncio
 from typing import Any, Callable
 
 from pydantic import BaseModel, Field, PrivateAttr
@@ -7,6 +8,7 @@ from dynamiq.types import Document
 from dynamiq.utils import TruncationMethod, truncate_text_for_embedding
 from dynamiq.utils.litellm import get_litellm
 from dynamiq.utils.logger import logger
+from dynamiq.utils.utils import EMBEDDING_MAX_INPUT_TOKENS
 
 
 class InvalidEmbeddingError(ValueError):
@@ -47,8 +49,9 @@ class BaseEmbedder(BaseModel):
             Only supported in OpenAI/Azure text-embedding-3 and later models.
         truncation_enabled(bool): Whether to enable automatic text truncation for long inputs that exceed
             the embedding model's token limits. Defaults to True.
-        max_input_tokens(int): Maximum number of tokens allowed for input text. If text exceeds this limit
-            and truncation_enabled is True, the text will be truncated. Defaults to 8192.
+        max_input_tokens(int): Maximum number of tokens allowed for input text, counted with cl100k_base. If text
+            exceeds this limit and truncation_enabled is True, the text will be truncated. Defaults to 8191, the input
+            limit of OpenAI's embedding models.
         truncation_method(TruncationMethod): Method to use for truncation when text exceeds max_input_tokens.
             Options: TruncationMethod.START, TruncationMethod.END, TruncationMethod.MIDDLE.
             Defaults to TruncationMethod.MIDDLE.
@@ -111,7 +114,7 @@ class BaseEmbedder(BaseModel):
     input_type: str | None = None
     dimensions: int | None = None
     truncation_enabled: bool = True
-    max_input_tokens: int = 8192
+    max_input_tokens: int = EMBEDDING_MAX_INPUT_TOKENS
     truncation_method: TruncationMethod = TruncationMethod.MIDDLE
     client: Any | None = None
 
@@ -225,7 +228,8 @@ class BaseEmbedder(BaseModel):
 
         text_to_embed = self.prefix + text + self.suffix
         text_to_embed = text_to_embed.replace("\n", " ")
-        text_to_embed = self._apply_text_truncation(text_to_embed)
+        # Tokenizing a long text takes milliseconds of CPU, which would hold up every other task on the event loop.
+        text_to_embed = await asyncio.to_thread(self._apply_text_truncation, text_to_embed)
 
         response = await self._aembedding(model=self.model, input=[text_to_embed], **self.embed_params_async)
 
@@ -240,6 +244,17 @@ class BaseEmbedder(BaseModel):
 
         return {"embedding": embedding, "meta": meta}
 
+    @staticmethod
+    def _is_embeddable(value: Any) -> bool:
+        # A missing or empty value would only add a stray separator to the text.
+        if value is None:
+            return False
+        if isinstance(value, str):
+            return bool(value.strip())
+        if isinstance(value, (list, tuple, set, dict)):
+            return bool(value)
+        return True
+
     def _prepare_documents_to_embed(self, documents: list[Document]) -> list[str]:
         """
         Prepare the texts to embed by concatenating the Document text with the metadata fields to embed.
@@ -252,10 +267,9 @@ class BaseEmbedder(BaseModel):
         """
         texts_to_embed: list[str] = []
         for doc in documents:
+            metadata = doc.metadata or {}
             meta_values_to_embed = [
-                str((doc.metadata or {})[key])
-                for key in self.meta_fields_to_embed
-                if (doc.metadata or {}).get(key) is not None
+                str(metadata[key]) for key in self.meta_fields_to_embed or [] if self._is_embeddable(metadata.get(key))
             ]
 
             document_text = self.prefix + doc.content + self.suffix
@@ -321,7 +335,7 @@ class BaseEmbedder(BaseModel):
 
         Returns:
             dict: A dictionary containing:
-                - 'documents' (list[Document]): The input documents with their embeddings populated.
+                - 'documents' (list[Document]): Copies of the input documents with their embeddings populated.
                 - 'meta' (dict): Metadata information about the embedding process.
 
         Raises:
@@ -350,16 +364,16 @@ class BaseEmbedder(BaseModel):
 
         self._validate_embedding_batch(embeddings, expected_count=len(documents))
 
-        for doc, emb in zip(documents, embeddings):
-            doc.embedding = emb
+        # Copies, not the caller's documents: embedders fed the same documents would overwrite each other's vectors.
+        embedded_documents = [doc.model_copy(update={"embedding": emb}) for doc, emb in zip(documents, embeddings)]
 
         try:
-            self.validate_document_embeddings(documents)
+            self.validate_document_embeddings(embedded_documents)
         except DocumentEmbeddingValidationError as e:
             logger.error(f"Invalid document embeddings returned by model {self.model}: {str(e)}")
             raise ValueError(f"Invalid document embeddings: {str(e)}")
 
-        return {"documents": documents, "meta": meta}
+        return {"documents": embedded_documents, "meta": meta}
 
     async def embed_documents_async(self, documents: list[Document]) -> dict:
         """Async mirror of :meth:`embed_documents`.
@@ -388,7 +402,8 @@ class BaseEmbedder(BaseModel):
         if empty_index is not None:
             raise ValueError(f"DocumentEmbedder requires non-empty content at index {empty_index}.")
 
-        texts_to_embed = self._prepare_documents_to_embed(documents=documents)
+        # Truncation tokenizes long texts, which would hold up every other task on the event loop.
+        texts_to_embed = await asyncio.to_thread(self._prepare_documents_to_embed, documents=documents)
 
         embeddings, meta = await self._embed_texts_batch_async(
             texts_to_embed=texts_to_embed, batch_size=self.batch_size
@@ -396,16 +411,16 @@ class BaseEmbedder(BaseModel):
 
         self._validate_embedding_batch(embeddings, expected_count=len(documents))
 
-        for doc, emb in zip(documents, embeddings):
-            doc.embedding = emb
+        # Copies, not the caller's documents: embedders fed the same documents would overwrite each other's vectors.
+        embedded_documents = [doc.model_copy(update={"embedding": emb}) for doc, emb in zip(documents, embeddings)]
 
         try:
-            self.validate_document_embeddings(documents)
+            self.validate_document_embeddings(embedded_documents)
         except DocumentEmbeddingValidationError as e:
             logger.error(f"Invalid document embeddings returned by model {self.model}: {str(e)}")
             raise ValueError(f"Invalid document embeddings: {str(e)}")
 
-        return {"documents": documents, "meta": meta}
+        return {"documents": embedded_documents, "meta": meta}
 
     def _validate_embedding_batch(self, embeddings: list[Any], expected_count: int) -> None:
         if len(embeddings) != expected_count:

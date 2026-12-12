@@ -11,10 +11,13 @@ import sys
 import threading
 from collections.abc import Callable
 from types import ModuleType
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from dynamiq.utils.lazy_imports import eager_imports_enabled
 from dynamiq.utils.logger import logger
+
+if TYPE_CHECKING:
+    import tiktoken
 
 _lock = threading.RLock()
 _litellm: ModuleType | None = None
@@ -99,6 +102,19 @@ def supports_pdf_input(*args: Any, **kwargs: Any) -> bool:
 
 def supports_prompt_caching(*args: Any, **kwargs: Any) -> bool:
     return get_litellm().utils.supports_prompt_caching(*args, **kwargs)
+
+
+def get_default_encoding() -> "tiktoken.Encoding":
+    """Return litellm's cl100k_base tiktoken encoding, read from the tokenizer files litellm ships.
+
+    tiktoken downloads an encoding that is not in its cache. Loading this one points tiktoken's cache at litellm's files
+    (``TIKTOKEN_CACHE_DIR``), as litellm does when it first counts tokens, so nothing is downloaded.
+    """
+    get_litellm()
+    # Deferred: importing the module loads tiktoken and reads the encoding file.
+    from litellm.litellm_core_utils.default_encoding import encoding
+
+    return encoding
 
 
 # The setup steps wait for the first get_litellm() call: running them here could import dynamiq.nodes.llms while a

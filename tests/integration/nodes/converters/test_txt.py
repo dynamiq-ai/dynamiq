@@ -145,3 +145,79 @@ def test_workflow_with_txt_converter_dedups_repeated_paths(tmp_path):
     assert response.status == RunnableStatus.SUCCESS
     documents = response.output[wf_txt.flow.nodes[0].id]["output"]["documents"]
     assert [doc["content"] for doc in documents] == ["content-b", "content-a"]
+
+
+def _convert_text(content: bytes, name: str) -> str:
+    text_buffer = BytesIO(content)
+    text_buffer.name = name
+    converter = TextFileConverter()
+    converter.init_components()
+    result = converter.run(input_data={"files": [text_buffer]})
+    assert result.status == RunnableStatus.SUCCESS
+    return result.output["documents"][0].content
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Objet : réunion du comité. Le directeur général a présenté les résultats de l'exercice. "
+        "Les dépenses ont augmenté de 3 % ; la trésorerie reste élevée. Prochaine réunion à Besançon.\n" * 5,
+        "Asunto: revisión del presupuesto. La señora Núñez aprobó la ampliación del año fiscal.\n" * 5,
+        "Name,City\nJosé Núñez,Zürich\n",
+    ],
+)
+def test_txt_converter_decodes_windows_1252_text(text):
+    assert _convert_text(text.encode("cp1252"), "memo.txt") == text.strip()
+
+
+@pytest.mark.parametrize(
+    ("encoding", "text"),
+    [
+        ("cp1254", "Bir gün İstanbul'da, ağır yağmur yağıyordu ve şehir ışıklarla doluydu."),
+        ("cp1257", "Įmonės pajamos per metus padidėjo dvylika procentų, o išlaidos sumažėjo."),
+    ],
+    ids=["turkish", "lithuanian"],
+)
+def test_txt_converter_keeps_the_code_page_detected_from_the_texts_language(encoding, text):
+    assert _convert_text(text.encode(encoding), "memo.txt") == text
+
+
+def test_txt_converter_decodes_utf8_that_charset_detection_misreads():
+    assert _convert_text("© 2024 Acme™".encode(), "notice.txt") == "© 2024 Acme™"
+
+
+def test_txt_converter_drops_the_utf8_byte_order_mark():
+    content = _convert_text(b"\xef\xbb\xbf# Discharge Summary\n\nPatient stable.", "summary.md")
+
+    assert content == "# Discharge Summary\n\nPatient stable."
+
+
+@pytest.mark.parametrize(
+    ("content", "expected"),
+    [
+        ("Name,City\nAnna,Oslo\nBjorn,Bergen".encode("utf-16-le"), "Name,City\nAnna,Oslo\nBjorn,Bergen"),
+        ("Name,City\nAnna,Oslo\nBjørn,Bergen".encode("utf-16-be"), "Name,City\nAnna,Oslo\nBjørn,Bergen"),
+        ("Name,City\nAnna,\x00Oslo\nBjørn,Bergen".encode(), "Name,City\nAnna,Oslo\nBjørn,Bergen"),
+    ],
+    ids=["ascii-utf-16-le-without-bom", "utf-16-be-without-bom", "utf-8-with-nul"],
+)
+def test_txt_converter_emits_no_nul_characters(content, expected):
+    assert _convert_text(content, "people.txt") == expected
+
+
+def test_txt_without_text_is_skipped_without_losing_the_other_files():
+    files = [
+        write_txt_to_bytesio("Travel policy", "a.txt"),
+        write_txt_to_bytesio(" \n\t\n", "blank.txt"),
+        write_txt_to_bytesio("Expense policy", "b.txt"),
+    ]
+    converter = TextFileConverter()
+    converter.init_components()
+
+    result = converter.run(input_data={"files": files})
+
+    assert result.status == RunnableStatus.SUCCESS
+    assert [(document.metadata["file_path"], document.content) for document in result.output["documents"]] == [
+        ("a.txt", "Travel policy"),
+        ("b.txt", "Expense policy"),
+    ]

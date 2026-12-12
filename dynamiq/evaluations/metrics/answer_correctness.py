@@ -1,6 +1,7 @@
 from pydantic import BaseModel, Field, PrivateAttr, model_validator
 from dynamiq.evaluations import BaseEvaluator
 from dynamiq.evaluations.llm_evaluator import LLMEvaluator
+from dynamiq.evaluations.metrics.utils import parse_binary_verdict
 from dynamiq.nodes.llms import BaseLLM
 from dynamiq.utils.logger import logger
 
@@ -110,9 +111,10 @@ class AnswerCorrectnessEvaluator(BaseEvaluator):
     • Based on these comparisons, the metrics are computed:
         - TP (True Positive): Number of answer statements that are correctly supported.
         - FP (False Positive): Number of answer statements that are not supported.
+        - TP (present): Number of ground truth statements found in the answer.
         - FN (False Negative): Number of ground truth statements missing from the answer.
         - Precision = TP / (TP + FP)
-        - Recall    = TP / (TP + FN)
+        - Recall    = TP (present) / (TP (present) + FN)
         - F1 Score  = 2 * (Precision * Recall) / (Precision + Recall)
 
     The evaluator outputs both the final score and detailed reasoning explaining each step.
@@ -269,7 +271,7 @@ class AnswerCorrectnessEvaluator(BaseEvaluator):
         """
         data = {"question": [question], "answer_statement": [answer_stmt], "reference_text": [ref_text]}
         result = self._statement_classifier.run(**data)
-        m = bool(result["results"][0].get("match", False))
+        m = parse_binary_verdict(result["results"][0].get("match"))
         expl = result["results"][0].get("reasoning", "")
         return m, expl
 
@@ -299,6 +301,7 @@ class AnswerCorrectnessEvaluator(BaseEvaluator):
         gt_class: list[tuple[str, bool, str]],
         tp: int,
         fp: int,
+        gt_tp: int,
         fn: int,
         precision: float,
         recall: float,
@@ -364,12 +367,12 @@ class AnswerCorrectnessEvaluator(BaseEvaluator):
 
         lines.extend(
             [
-                f" -> TP (present) = {tp}  (ground truth statements found in answer)",
+                f" -> TP (present) = {gt_tp}  (ground truth statements found in answer)",
                 f" -> FN (missing) = {fn}  (ground truth statements not found)",
             ]
         )
 
-        if (tp + fn) > 0:
+        if (gt_tp + fn) > 0:
             lines.append(f" -> Recall = TP/(TP+FN) = {recall:.2f}")
         else:
             lines.append(" -> Recall = 0.00")
@@ -400,11 +403,14 @@ class AnswerCorrectnessEvaluator(BaseEvaluator):
         gt_class = self._evaluate_candidates(question, unique_gt, ans_text)
         tp = sum(1 for _, m, _ in ans_class if m)
         fp = len(ans_class) - tp
-        fn = sum(1 for _, m, _ in gt_class if not m)
+        gt_tp = sum(1 for _, m, _ in gt_class if m)
+        fn = len(gt_class) - gt_tp
         precision = tp / (tp + fp) if (tp + fp) > 0 else 0.0
-        recall = tp / (tp + fn) if (tp + fn) > 0 else 0.0
+        # Recall is over the ground truth: an answer that repeats one fact in several statements must not
+        # inflate how much of the ground truth it covers.
+        recall = gt_tp / (gt_tp + fn) if (gt_tp + fn) > 0 else 0.0
         f1 = 2 * precision * recall / (precision + recall) if (precision + recall) > 0 else 0.0
-        reasoning = self._build_reasoning(ans_class, gt_class, tp, fp, fn, precision, recall, f1)
+        reasoning = self._build_reasoning(ans_class, gt_class, tp, fp, gt_tp, fn, precision, recall, f1)
         return RunResult(score=round(f1, 2), reasoning=reasoning)
 
     def run_single(self, question: str, answer: str, ground_truth_answer: str, verbose: bool = False) -> RunResult:

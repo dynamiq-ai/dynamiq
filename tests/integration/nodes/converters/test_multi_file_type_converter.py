@@ -10,14 +10,19 @@ These exercise three guarantees of the concurrency change:
 import threading
 import time
 from io import BytesIO
+from typing import Any, Literal
 
 import pytest
+from PIL import Image
 
 from dynamiq.callbacks import TracingCallbackHandler
 from dynamiq.nodes.converters.multi_file_type_converter import MultiFileTypeConverter
 from dynamiq.nodes.converters.text import TextFileConverter
 from dynamiq.nodes.extractors.extractors import FileTypeExtractor
+from dynamiq.nodes.node import Node
+from dynamiq.nodes.types import NodeGroup
 from dynamiq.runnables import RunnableConfig, RunnableStatus
+from dynamiq.types import Document
 
 
 def _txt(content: str, name: str) -> BytesIO:
@@ -436,3 +441,48 @@ def test_no_documents_raises(converter):
     """An empty resolved file set fails just as before."""
     result = converter.run(input_data={"file_paths": ["/path/that/does/not/exist.txt"]})
     assert result.status == RunnableStatus.FAILURE
+
+
+class _OCRConverter(Node):
+    group: Literal[NodeGroup.CONVERTERS] = NodeGroup.CONVERTERS
+    name: str = "ocr-converter"
+
+    def execute(self, input_data, config: RunnableConfig | None = None, **kwargs) -> dict[str, Any]:
+        return {"documents": [Document(content="Text read from the scan")]}
+
+
+def test_scanned_pdf_is_converted_by_the_fallback_converter():
+    canvas = pytest.importorskip("reportlab.pdfgen.canvas")
+    image_reader = pytest.importorskip("reportlab.lib.utils").ImageReader
+    scanned = BytesIO()
+    pdf = canvas.Canvas(scanned)
+    pdf.drawImage(image_reader(Image.new("RGB", (64, 64), "gray")), 72, 72, 200, 200)
+    pdf.save()
+    scanned.seek(0)
+    scanned.name = "scanned.pdf"
+    node = MultiFileTypeConverter(fallback_converter=_OCRConverter())
+    node.init_components()
+
+    result = node.run(input_data={"files": [scanned]})
+
+    assert result.status == RunnableStatus.SUCCESS
+    assert _contents(result.output["documents"]) == ["Text read from the scan"]
+
+
+def test_scanned_pdf_without_a_fallback_converter_fails_naming_the_reason():
+    canvas = pytest.importorskip("reportlab.pdfgen.canvas")
+    image_reader = pytest.importorskip("reportlab.lib.utils").ImageReader
+    scanned = BytesIO()
+    pdf = canvas.Canvas(scanned)
+    pdf.drawImage(image_reader(Image.new("RGB", (64, 64), "gray")), 72, 72, 200, 200)
+    pdf.save()
+    scanned.seek(0)
+    scanned.name = "scanned.pdf"
+    node = MultiFileTypeConverter()
+    node.init_components()
+
+    result = node.run(input_data={"files": [scanned]})
+
+    assert result.status == RunnableStatus.FAILURE
+    assert "scanned.pdf" in result.error.message
+    assert "no extractable text" in result.error.message

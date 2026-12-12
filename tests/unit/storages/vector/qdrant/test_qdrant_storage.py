@@ -215,3 +215,76 @@ def test_write_and_query_against_local_qdrant():
 
     assert store.count_documents() == 2
     assert [document.content for document in store._query_by_embedding([1.0, 0.1, 0.0], top_k=1)] == ["tea"]
+
+
+FILE_IDS = {
+    "a": "report-2024",
+    "b": "report-2024-v2",
+    "c": "REPORT-2024",
+    "d": "2024 report",
+    "e": "2024 report final",
+}
+
+
+@pytest.fixture
+def local_store_with_file_ids():
+    store = QdrantVectorStore(
+        client=QdrantClient(location=":memory:"), index_name="docs", dimension=3, create_if_not_exist=True
+    )
+    store.write_documents(
+        [
+            Document(id=doc_id, content=doc_id, metadata={"file_id": file_id}, embedding=[1.0, 0.0, 0.0])
+            for doc_id, file_id in FILE_IDS.items()
+        ]
+    )
+    return store
+
+
+def _sorted_ids(documents):
+    return sorted(document.id for document in documents)
+
+
+@pytest.mark.parametrize(
+    "operator, value, expected_ids",
+    [
+        ("==", "report-2024", ["a"]),
+        ("==", "2024 report", ["d"]),
+        ("in", ["report-2024", "2024 report"], ["a", "d"]),
+        ("!=", "report-2024", ["b", "c", "d", "e"]),
+        ("!=", "2024 report", ["a", "b", "c", "e"]),
+        ("not in", ["report-2024", "2024 report"], ["b", "c", "e"]),
+    ],
+)
+def test_string_filters_match_whole_values(local_store_with_file_ids, operator, value, expected_ids):
+    documents = local_store_with_file_ids.filter_documents({"field": "file_id", "operator": operator, "value": value})
+
+    assert _sorted_ids(documents) == expected_ids
+
+
+def test_delete_documents_by_file_ids_keeps_other_files(local_store_with_file_ids):
+    local_store_with_file_ids.delete_documents_by_file_ids(["report-2024", "2024 report"])
+
+    assert _sorted_ids(local_store_with_file_ids.list_documents()) == ["b", "c", "e"]
+
+
+def test_delete_documents_by_file_id_keeps_other_files(local_store_with_file_ids):
+    local_store_with_file_ids.delete_documents_by_file_id("2024 report")
+
+    assert _sorted_ids(local_store_with_file_ids.list_documents()) == ["a", "b", "c", "e"]
+
+
+def test_write_documents_without_embeddings_raises_and_writes_nothing():
+    store = QdrantVectorStore(
+        client=QdrantClient(location=":memory:"), index_name="docs", dimension=3, create_if_not_exist=True
+    )
+    documents = [Document(id="embedded", content="tea", embedding=[1.0, 0.0, 0.0])]
+    documents += [Document(id=f"plain-{number}", content="chess") for number in range(12)]
+
+    with pytest.raises(ValueError, match="12 document") as error:
+        store.write_documents(documents)
+
+    assert "plain-0" in str(error.value)
+    assert "plain-9" in str(error.value)
+    assert "plain-10" not in str(error.value)
+    assert "and 2 more" in str(error.value)
+    assert store.count_documents() == 0

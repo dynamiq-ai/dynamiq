@@ -3,6 +3,7 @@ from typing import Any
 from pydantic import BaseModel, PrivateAttr, field_validator, model_validator
 from dynamiq.evaluations import BaseEvaluator
 from dynamiq.evaluations.llm_evaluator import LLMEvaluator
+from dynamiq.evaluations.metrics.utils import parse_binary_verdict
 from dynamiq.nodes.llms import BaseLLM
 from dynamiq.utils.logger import logger
 
@@ -278,7 +279,7 @@ class FactualCorrectnessEvaluator(BaseEvaluator):
             verdicts_raw = result["results"]
             verdicts = []
             for item in verdicts_raw:
-                verdict = int(item["verdict"])
+                verdict = int(parse_binary_verdict(item["verdict"]))
                 verdicts.append(verdict)
             verdicts_list.append(verdicts)
         output_data = VerifyClaimsOutput(verdicts_list=verdicts_list)

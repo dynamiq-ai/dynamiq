@@ -7,6 +7,7 @@ from dynamiq.nodes.node import ensure_config
 from dynamiq.nodes.retrievers.base import Retriever, RetrieverInputSchema
 from dynamiq.runnables import RunnableConfig
 from dynamiq.storages.vector import QdrantVectorStore
+from dynamiq.storages.vector.utils import merge_filters
 from dynamiq.types.cancellation import check_cancellation
 
 
@@ -93,7 +94,7 @@ class QdrantDocumentRetriever(Retriever):
 
         query_embedding = input_data.embedding
         content_key = input_data.content_key
-        filters = input_data.filters or self.filters
+        filters = merge_filters(self.filters, input_data.filters)
         top_k = input_data.top_k or self.top_k
         similarity_threshold = (
             input_data.similarity_threshold

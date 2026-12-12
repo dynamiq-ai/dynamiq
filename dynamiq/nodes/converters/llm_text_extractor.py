@@ -258,7 +258,7 @@ class LLMImageConverter(Node):
                     file.name = upload_file.name
 
                 image = self._load_image(file)
-                meta["filename"] = str(file_path)
+                meta = meta | {"filename": str(file_path)}
                 documents.extend(self._process_images([image], meta, config, **kwargs))
 
         if files is not None:
@@ -268,7 +268,7 @@ class LLMImageConverter(Node):
                 if not isinstance(file, BytesIO):
                     raise ValueError("All files must be of type BytesIO.")
                 image = self._load_image(file)
-                meta["filename"] = get_filename_for_bytesio(file)
+                meta = meta | {"filename": get_filename_for_bytesio(file)}
                 documents.extend(self._process_images([image], meta, config, **kwargs))
 
         return documents
@@ -312,11 +312,11 @@ class LLMImageConverter(Node):
 
         if self.document_creation_mode == DocumentCreationMode.ONE_DOC_PER_FILE:
             document_content = "\n".join(output["content"] for output in outputs)
-            return [Document(content=document_content, metadata=metadata)]
+            return [Document(content=document_content, metadata=copy.deepcopy(metadata))]
         else:
             documents = [
-                Document(content=output["content"], metadata=metadata)
-                for output in outputs
+                Document(content=output["content"], metadata=copy.deepcopy(metadata) | {"page_number": page_number})
+                for page_number, output in enumerate(outputs, start=1)
             ]
             return documents
 
@@ -626,7 +626,7 @@ class LLMPDFConverter(LLMImageConverter):
 
             for file_path, meta in zip(all_filepaths, meta_list):
                 images = self._convert_from_path(file_path)
-                meta["filename"] = str(file_path)
+                meta = meta | {"filename": str(file_path)}
                 documents.extend(self._process_images(images, meta, config, **kwargs))
 
         if files is not None:
@@ -636,7 +636,7 @@ class LLMPDFConverter(LLMImageConverter):
                 if not isinstance(file, BytesIO):
                     raise ValueError("All files must be of type BytesIO.")
                 images = self._convert_from_bytes(file.read())
-                meta["filename"] = get_filename_for_bytesio(file)
+                meta = meta | {"filename": get_filename_for_bytesio(file)}
                 documents.extend(self._process_images(images, meta, config, **kwargs))
 
         return documents

@@ -48,18 +48,40 @@ class HTMLHeaderSplitterComponent(BaseModel):
     def split_text(self, text: str) -> list[dict[str, Any]]:
         try:
             from bs4 import BeautifulSoup
+            from bs4.element import Comment, Declaration, Doctype, ProcessingInstruction, Tag
         except ImportError as e:
             if optional_error := optional_dependency_error(e, type(self).__name__.removesuffix("Component")):
                 raise optional_error from e
             raise
 
         soup = BeautifulSoup(text, "lxml" if _has_lxml() else "html.parser")
+        for element in soup.find_all(_NON_CONTENT_ELEMENTS):
+            element.decompose()
+        for comment in soup.find_all(string=lambda value: isinstance(value, Comment)):
+            comment.extract()
+
         header_tags = {tag for tag, _ in self.headers_to_split_on}
         header_levels_by_key = {metadata_key: int(tag[1:]) for tag, metadata_key in self.headers_to_split_on}
 
         chunks: list[dict[str, Any]] = []
         active_headers: dict[str, str] = {}
         buffer_lines: list[str] = []
+        # Text of the current line: the inline content of one block element, joined as the page shows it.
+        line_parts: list[str] = []
+        line_block: Any = None
+        line_preformatted = False
+
+        def end_line() -> None:
+            nonlocal line_parts
+            raw_line = "".join(line_parts)
+            line_parts = []
+            line = raw_line.strip("\n").rstrip() if line_preformatted else " ".join(raw_line.split())
+            if not line.strip():
+                return
+            if self.return_each_element:
+                chunks.append({"content": line, "metadata": dict(active_headers)})
+            else:
+                buffer_lines.append(line)
 
         def flush() -> None:
             content = "\n".join(line for line in buffer_lines if line.strip())
@@ -67,26 +89,32 @@ class HTMLHeaderSplitterComponent(BaseModel):
                 chunks.append({"content": content, "metadata": dict(active_headers)})
 
         for element in soup.body.descendants if soup.body else soup.descendants:
-            if getattr(element, "name", None) in header_tags:
-                if buffer_lines:
-                    flush()
-                    buffer_lines = []
-                level = int(element.name[1:])
-                for metadata_key in list(active_headers):
-                    if header_levels_by_key[metadata_key] >= level:
-                        active_headers.pop(metadata_key, None)
-                _, metadata_key = next(pair for pair in self.headers_to_split_on if pair[0] == element.name)
-                active_headers[metadata_key] = element.get_text(strip=True)
+            if isinstance(element, Tag):
+                if element.name in header_tags:
+                    end_line()
+                    if buffer_lines:
+                        flush()
+                        buffer_lines = []
+                    level = int(element.name[1:])
+                    for metadata_key in list(active_headers):
+                        if header_levels_by_key[metadata_key] >= level:
+                            active_headers.pop(metadata_key, None)
+                    _, metadata_key = next(pair for pair in self.headers_to_split_on if pair[0] == element.name)
+                    active_headers[metadata_key] = " ".join(element.get_text().split())
+                elif element.name == "br" or element.name in _BLOCK_ELEMENTS:
+                    end_line()
                 continue
-            if getattr(element, "name", None) is None:  # NavigableString
-                if any(getattr(parent, "name", None) in header_tags for parent in getattr(element, "parents", [])):
-                    continue
-                text_value = str(element).strip()
-                if text_value:
-                    if self.return_each_element:
-                        chunks.append({"content": text_value, "metadata": dict(active_headers)})
-                    else:
-                        buffer_lines.append(text_value)
+            if isinstance(element, (Declaration, Doctype, ProcessingInstruction)):
+                continue
+            if any(parent.name in header_tags for parent in element.parents):
+                continue
+            block = next((parent for parent in element.parents if parent.name in _BLOCK_ELEMENTS), None)
+            if block is not line_block:
+                end_line()
+                line_block = block
+                line_preformatted = any(parent.name in _PREFORMATTED_ELEMENTS for parent in element.parents)
+            line_parts.append(str(element))
+        end_line()
         if buffer_lines:
             flush()
         return chunks
@@ -122,6 +150,21 @@ class HTMLSectionSplitterComponent(HTMLHeaderSplitterComponent):
             return []
 
         return super().split_text("\n".join(scoped_html))
+
+
+# Code, styles and fallbacks for scripting or templating, which a reader of the page does not see as its text.
+_NON_CONTENT_ELEMENTS = ["noscript", "script", "style", "template"]
+# Elements that start a new line of text; the text of the inline elements between them forms one line.
+_BLOCK_ELEMENTS = frozenset(
+    {
+        "address", "article", "aside", "blockquote", "body", "caption", "center", "dd", "details", "dialog", "dir",
+        "div", "dl", "dt", "fieldset", "figcaption", "figure", "footer", "form", "frameset", "h1", "h2", "h3", "h4",
+        "h5", "h6", "header", "hgroup", "hr", "html", "legend", "li", "main", "menu", "nav", "noframes", "ol",
+        "option", "p", "pre", "section", "summary", "table", "tbody", "td", "tfoot", "th", "thead", "tr", "ul",
+    }
+)  # fmt: skip
+# Elements whose whitespace, such as the indentation of code, is part of their text.
+_PREFORMATTED_ELEMENTS = frozenset({"listing", "pre", "textarea", "xmp"})
 
 
 def _has_lxml() -> bool:

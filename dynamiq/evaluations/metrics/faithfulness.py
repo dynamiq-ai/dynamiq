@@ -3,6 +3,7 @@ from typing import Any
 from pydantic import BaseModel, PrivateAttr, field_validator, model_validator
 from dynamiq.evaluations import BaseEvaluator
 from dynamiq.evaluations.llm_evaluator import LLMEvaluator
+from dynamiq.evaluations.metrics.utils import parse_binary_verdict
 from dynamiq.nodes.llms import BaseLLM
 from dynamiq.utils.logger import logger
 
@@ -333,7 +334,9 @@ class FaithfulnessEvaluator(BaseEvaluator):
             items = []
             for item in result["results"]:
                 nli_item = NLIResultItem(
-                    statement=item["statement"], verdict=int(item["verdict"]), reason=item["reason"]
+                    statement=item["statement"],
+                    verdict=int(parse_binary_verdict(item["verdict"])),
+                    reason=item["reason"],
                 )
                 items.append(nli_item)
             results_list.append(items)
@@ -388,6 +391,10 @@ class FaithfulnessEvaluator(BaseEvaluator):
             mark = "✅" if res.verdict == 1 else "❌"
             lines.extend([f" {mark} - {res.statement}", f"     Explanation: {res.reason}", ""])
 
+        num_missing = num_statements - len(nli_results)
+        if num_missing > 0:
+            lines.append(f" -> Statements without a verdict = {num_missing} (counted as not faithful)")
+
         lines.extend(
             [
                 f" -> Faithful Statements = {num_faithful} out of {num_statements}",
@@ -430,7 +437,14 @@ class FaithfulnessEvaluator(BaseEvaluator):
         else:
             nli_results = nli_results_list[0]
 
-        num_statements = len(nli_results)
+        num_statements = len(statements)
+        if len(nli_results) != num_statements:
+            logger.warning(
+                f"Faithfulness NLI returned {len(nli_results)} verdicts for {num_statements} statements; "
+                "a statement without a verdict counts as unfaithful."
+            )
+            # Verdicts follow the order of the statements, so one past the last statement has nothing to score.
+            nli_results = nli_results[:num_statements]
         num_faithful = sum(item.verdict for item in nli_results)
         score = num_faithful / num_statements if num_statements else 0.0
         score = round(float(score), 2)

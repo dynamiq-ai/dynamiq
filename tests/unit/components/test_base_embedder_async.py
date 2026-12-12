@@ -1,10 +1,13 @@
+import threading
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from litellm.types.utils import EmbeddingResponse, Usage
+from pydantic import PrivateAttr
 
 from dynamiq.components.embedders.openai import OpenAIEmbedder
 from dynamiq.connections import OpenAI as OpenAIConnection
+from dynamiq.types import Document
 
 
 def _make_embedding_response(model: str, embedding: list[float]) -> EmbeddingResponse:
@@ -121,9 +124,8 @@ class TestEmbedDocumentsAsync:
         docs = [Document(content="one"), Document(content="two")]
         result = await embedder.embed_documents_async(docs)
 
-        assert result["documents"] is docs
-        assert docs[0].embedding == [0.0]
-        assert docs[1].embedding == [1.0]
+        assert [doc.embedding for doc in result["documents"]] == [[0.0], [1.0]]
+        assert [doc.embedding for doc in docs] == [None, None]
         assert result["meta"]["model"] == "text-embedding-3-small"
 
     @pytest.mark.asyncio
@@ -287,3 +289,27 @@ class TestClientOnlyEmbedParams:
         assert "client" not in params
         assert params["api_key"] == "x"
         assert params["dimensions"] == 8
+
+
+class TokenizingThreadsEmbedder(OpenAIEmbedder):
+    _tokenizing_threads: list[int] = PrivateAttr(default_factory=list)
+
+    def _apply_text_truncation(self, text: str) -> str:
+        self._tokenizing_threads.append(threading.get_ident())
+        return super()._apply_text_truncation(text)
+
+
+@pytest.mark.asyncio
+async def test_async_embedding_tokenizes_long_text_off_the_event_loop():
+    embedder = TokenizingThreadsEmbedder(
+        connection=OpenAIConnection(api_key="test-key"), model="text-embedding-3-small"
+    )
+    embedder._aembedding = AsyncMock(
+        return_value=_make_embedding_response(model="text-embedding-3-small", embedding=[0.1, 0.2])
+    )
+
+    await embedder.embed_text_async("word " * 5000)
+    await embedder.embed_documents_async([Document(content="word " * 5000)])
+
+    assert len(embedder._tokenizing_threads) == 2
+    assert threading.get_ident() not in embedder._tokenizing_threads

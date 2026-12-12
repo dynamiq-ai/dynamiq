@@ -2,6 +2,7 @@ from io import BytesIO
 from pathlib import Path
 
 import pytest
+from PIL import Image as PILImage
 from pptx import Presentation
 from pptx.util import Inches
 
@@ -288,17 +289,75 @@ def test_workflow_with_pptx_converter_empty_presentation(
     input_data = {input_type: [empty_pptx]}
     response = workflow_with_pptx_converter_and_output.run(input_data=input_data)
 
-    assert response.status == RunnableStatus.SUCCESS
-    assert response.output[pptx_converter.id]["status"] == RunnableStatus.SUCCESS.value
-    assert "documents" in response.output[pptx_converter.id]["output"]
-    documents = response.output[pptx_converter.id]["output"]["documents"]
-    assert len(documents) == 1
-    assert documents[0]["content"] == ""
+    assert response.status == RunnableStatus.FAILURE
+    assert response.output[pptx_converter.id]["status"] == RunnableStatus.FAILURE.value
+    assert "empty_presentation.pptx' contains no extractable text" in (
+        response.output[pptx_converter.id]["error"]["message"]
+    )
+    assert response.output[output_node.id]["status"] == RunnableStatus.SKIP.value
 
-    expected_path = empty_pptx if input_type == "file_paths" else empty_pptx.name
-    assert documents[0]["metadata"]["file_path"] == expected_path
 
-    assert response.output[output_node.id]["status"] == RunnableStatus.SUCCESS.value
+def create_picture_slide(presentation: Presentation) -> None:
+    image = BytesIO()
+    PILImage.new("RGB", (64, 64), "gray").save(image, format="PNG")
+    image.seek(0)
+    slide = presentation.slides.add_slide(presentation.slide_layouts[6])
+    slide.shapes.add_picture(image, Inches(1), Inches(1))
+
+
+@pytest.mark.parametrize(
+    "document_creation_mode", [DocumentCreationMode.ONE_DOC_PER_FILE, DocumentCreationMode.ONE_DOC_PER_PAGE]
+)
+def test_pptx_with_only_pictures_fails_naming_the_file(document_creation_mode):
+    presentation = Presentation()
+    create_picture_slide(presentation)
+    converter = PPTXFileConverter(document_creation_mode=document_creation_mode)
+    converter.init_components()
+
+    result = converter.run(input_data={"files": [write_presentation_to_bytesio(presentation, "scanned_deck.pptx")]})
+
+    assert result.status == RunnableStatus.FAILURE
+    assert "'scanned_deck.pptx' contains no extractable text" in result.error.message
+
+
+@pytest.mark.parametrize(
+    "document_creation_mode", [DocumentCreationMode.ONE_DOC_PER_FILE, DocumentCreationMode.ONE_DOC_PER_PAGE]
+)
+def test_pptx_with_only_pictures_is_skipped_without_losing_the_other_files(document_creation_mode):
+    pictures_only = Presentation()
+    create_picture_slide(pictures_only)
+    files = [
+        write_presentation_to_bytesio(create_pptx_with_content("Quarterly revenue")[0], "a.pptx"),
+        write_presentation_to_bytesio(pictures_only, "photos_only.pptx"),
+        write_presentation_to_bytesio(create_pptx_with_content("Hiring plan")[0], "b.pptx"),
+    ]
+    converter = PPTXFileConverter(document_creation_mode=document_creation_mode)
+    converter.init_components()
+
+    result = converter.run(input_data={"files": files})
+
+    assert result.status == RunnableStatus.SUCCESS
+    assert [(document.metadata["file_path"], document.content) for document in result.output["documents"]] == [
+        ("a.pptx", "Quarterly revenue"),
+        ("b.pptx", "Hiring plan"),
+    ]
+
+
+def test_pptx_one_doc_per_page_skips_slides_without_text():
+    presentation, _ = create_pptx_with_content("First slide")
+    create_picture_slide(presentation)
+    slide = presentation.slides.add_slide(presentation.slide_layouts[0])
+    slide.shapes.title.text = "Third slide"
+    converter = PPTXFileConverter(document_creation_mode=DocumentCreationMode.ONE_DOC_PER_PAGE)
+    converter.init_components()
+
+    result = converter.run(input_data={"files": [write_presentation_to_bytesio(presentation, "slides.pptx")]})
+
+    assert result.status == RunnableStatus.SUCCESS
+    assert [(document.metadata["page_number"], document.content) for document in result.output["documents"]] == [
+        (1, "First slide"),
+        (3, "Third slide"),
+    ]
 
 
 @pytest.mark.parametrize(

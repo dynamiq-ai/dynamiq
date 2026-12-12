@@ -1,3 +1,5 @@
+from pydantic import field_validator
+
 from dynamiq.connections import PostgreSQL
 from dynamiq.nodes.node import ensure_config
 from dynamiq.nodes.writers.base import Writer, WriterInputSchema
@@ -23,6 +25,18 @@ class PGVectorDocumentWriter(Writer, PGVectorStoreWriterParams):
 
     name: str = "pgvector-document-writer"
     connection: PostgreSQL | str | None = None
+    # The node's other bases default this to "default", but an index name is unique in its schema, so a second
+    # table's vector index was never created. Left unset, the store names the index after its table.
+    index_name: str | None = None
+
+    @field_validator("index_name", mode="before")
+    @classmethod
+    def ignore_saved_default_index_name(cls, value: str | None) -> str | None:
+        """Read the "default" that workflows saved as unset.
+
+        No index has that name: the node passed the store no index method, so the store built no vector index.
+        """
+        return None if value == "default" else value
     vector_store: PGVectorStore | None = None
 
     def __init__(self, **kwargs):

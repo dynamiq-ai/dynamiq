@@ -569,7 +569,8 @@ class MultiFileTypeConverter(Node):
                 f"Node {self.name} - {self.id}: {converter_name} execution failed: "
                 f"{converter_result.error.to_dict()}"
             )
-            raise ValueError(f"{converter_name} execution failed")
+            reason = converter_result.error.message if converter_result.error else "unknown error"
+            raise ValueError(f"{converter_name} execution failed: {reason}")
         return converter_result.output, run_depends
 
     def call_fallback_converter(
@@ -595,7 +596,8 @@ class MultiFileTypeConverter(Node):
                 f"Node {self.name} - {self.id}: {fallback_converter_name} execution failed: "
                 f"{fallback_converter_result.error.to_dict()}"
             )
-            raise ValueError(f"{fallback_converter_name} execution failed")
+            reason = fallback_converter_result.error.message if fallback_converter_result.error else "unknown error"
+            raise ValueError(f"{fallback_converter_name} execution failed: {reason}")
         return fallback_converter_result.output, run_depends
 
     def _process_single_file(
@@ -752,7 +754,8 @@ class MultiFileTypeConverter(Node):
             return "csv"
         if isinstance(converter, ExcelFileConverter):
             return "text" if metadata.get("document_type") == DocumentType.TABLE_ROW.value else "markdown"
-        if isinstance(converter, (DOCXFileConverter, HTMLConverter)):
+        # The LLM converters transcribe pages and images as Markdown, so splitters can follow their headings.
+        if isinstance(converter, (DOCXFileConverter, HTMLConverter, LLMPDFConverter, LLMImageConverter)):
             return "markdown"
         if isinstance(converter, TextFileConverter) and source_type == FileType.MARKDOWN.value:
             return "markdown"

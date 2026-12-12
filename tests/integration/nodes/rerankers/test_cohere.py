@@ -61,9 +61,10 @@ def test_workflow_with_cohere_reranker(mock_rerank_executor):
         config=RunnableConfig(callbacks=[TracingCallbackHandler()]),
     )
 
-    expected_documents = documents.copy()
-    expected_documents[0].score = 0.8
-    expected_documents[1].score = 0.6
+    expected_documents = [
+        documents[0].model_copy(update={"score": 0.8}),
+        documents[1].model_copy(update={"score": 0.6}),
+    ]
 
     expected_result = RunnableResult(
         status=RunnableStatus.SUCCESS,

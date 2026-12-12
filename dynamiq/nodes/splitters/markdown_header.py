@@ -29,7 +29,11 @@ class MarkdownHeaderSplitter(Node):
         default_factory=lambda: list(MarkdownHeaderSplitterComponent.DEFAULT_HEADERS_TO_SPLIT_ON),
         description="Pairs of (markdown-prefix, metadata-key).",
     )
-    strip_headers: bool = Field(default=True, description="Drop the header line itself from chunks.")
+    strip_headers: bool = Field(
+        default=False,
+        description="Drop the header line itself from chunks. Kept by default, because a chunk's heading is "
+        "often what tells its text apart from similar text in other sections.",
+    )
     return_each_line: bool = Field(default=False, description="Emit one chunk per non-empty line.")
 
     splitter: Any | None = None

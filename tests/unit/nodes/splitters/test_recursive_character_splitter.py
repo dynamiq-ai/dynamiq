@@ -3,6 +3,7 @@ import pytest
 from dynamiq.components.splitters.base import LengthUnit
 from dynamiq.components.splitters.language import Language
 from dynamiq.nodes.splitters.recursive_character import RecursiveCharacterSplitter
+from dynamiq.nodes.splitters.token import TokenSplitter
 from dynamiq.types import Document
 
 
@@ -182,3 +183,45 @@ def test_literal_separator_still_rejoins_with_the_separator():
     chunks = splitter.execute(splitter.input_schema(documents=[Document(content="aa\nbb\n\ncc\ndd")]))["documents"]
 
     assert [chunk.content for chunk in chunks] == ["aa\nbb\ncc", "dd"]
+
+
+SHORT_POLICY = "Refunds are issued within 14 days. "
+
+
+@pytest.mark.parametrize("splitter_class", [RecursiveCharacterSplitter, TokenSplitter])
+@pytest.mark.parametrize("content", [SHORT_POLICY, SHORT_POLICY * 40], ids=["short", "long"])
+def test_parent_chunks_carry_source_metadata(splitter_class, content):
+    if splitter_class is TokenSplitter:
+        pytest.importorskip("tiktoken")
+    source_metadata = {"file_path": "policy.pdf", "file_id": "file-1", "tenant_id": "acme", "tags": ["billing"]}
+    splitter = splitter_class(chunk_size=100, chunk_overlap=0, parent_chunk_size=400)
+    splitter.init_components()
+    document = Document(id="doc-1", content=content, metadata=source_metadata)
+
+    chunks = splitter.execute(splitter.input_schema(documents=[document]))["documents"]
+    parent_chunks = [chunk for chunk in chunks if chunk.metadata.get("is_parent")]
+
+    assert parent_chunks
+    for parent in parent_chunks:
+        assert {key: parent.metadata[key] for key in source_metadata} == source_metadata
+        assert parent.metadata["source_id"] == "doc-1"
+    parent_chunks[0].metadata["tags"].append("mutated")
+    assert document.metadata["tags"] == ["billing"]
+    assert all(chunk.metadata["tags"] == ["billing"] for chunk in chunks if chunk is not parent_chunks[0])
+
+
+@pytest.mark.parametrize("splitter_class", [RecursiveCharacterSplitter, TokenSplitter])
+@pytest.mark.parametrize("id_strategy", ["deterministic", "uuid"])
+@pytest.mark.parametrize("content", [SHORT_POLICY, SHORT_POLICY * 40], ids=["short", "long"])
+def test_parent_and_child_chunk_ids_are_distinct(splitter_class, id_strategy, content):
+    if splitter_class is TokenSplitter:
+        pytest.importorskip("tiktoken")
+    splitter = splitter_class(chunk_size=100, chunk_overlap=0, parent_chunk_size=400, id_strategy=id_strategy)
+    splitter.init_components()
+
+    chunks = splitter.execute(splitter.input_schema(documents=[Document(id="doc-1", content=content)]))["documents"]
+    parent_ids = {chunk.id for chunk in chunks if chunk.metadata.get("is_parent")}
+    child_chunks = [chunk for chunk in chunks if not chunk.metadata.get("is_parent")]
+
+    assert len({chunk.id for chunk in chunks}) == len(chunks)
+    assert all(child.metadata["parent_chunk_id"] in parent_ids for child in child_chunks)

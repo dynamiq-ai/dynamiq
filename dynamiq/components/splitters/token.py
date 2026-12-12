@@ -66,7 +66,24 @@ class TokenSplitterComponent(SplitterComponentBase):
         return kwargs
 
     def split_text(self, text: str) -> list[str]:
-        return [chunk for chunk, _, _ in self._split_text_with_offsets(text)]
+        return [chunk for chunk, _, _ in self._chunk_spans(text)]
+
+    def _chunk_spans(self, text: str) -> list[tuple[str, int, int]]:
+        """Token windows of the text with their character spans, stripped when ``strip_whitespace`` is set.
+
+        A window of only whitespace, such as one inside the blank lines of layout-mode PDF text, has no text to embed,
+        and embedders reject it, so it is left out.
+        """
+        spans: list[tuple[str, int, int]] = []
+        for chunk, start_index, end_index in self._split_text_with_offsets(text):
+            if not chunk.strip():
+                continue
+            if self.strip_whitespace:
+                start_index += len(chunk) - len(chunk.lstrip())
+                end_index -= len(chunk) - len(chunk.rstrip())
+                chunk = chunk.strip()
+            spans.append((chunk, start_index, end_index))
+        return spans
 
     def _split_document(self, doc: Document) -> list[Document]:
         base_metadata: dict[str, Any] = deepcopy(doc.metadata) if doc.metadata else {}
@@ -99,9 +116,7 @@ class TokenSplitterComponent(SplitterComponentBase):
         doc_id: str | None,
     ) -> list[tuple[Document, int, int]]:
         built: list[tuple[Document, int, int]] = []
-        for index, (chunk, start_index, end_index) in enumerate(self._split_text_with_offsets(source_text)):
-            if not chunk:
-                continue
+        for index, (chunk, start_index, end_index) in enumerate(self._chunk_spans(source_text)):
             metadata = deepcopy(base_metadata)
             if self.add_chunk_index:
                 metadata["chunk_index"] = index
@@ -123,8 +138,8 @@ class TokenSplitterComponent(SplitterComponentBase):
         parent = self.__class__(**self._parent_splitter_kwargs())
         parent_spans = parent._build_documents_with_token_spans(
             source.content,
-            base_metadata={"source_id": source.id, "is_parent": True},
-            doc_id=source.id,
+            base_metadata=self._parent_metadata(source),
+            doc_id=self._parent_id_seed(source),
         )
         parent_chunks = [document for document, _, _ in parent_spans]
         for child in child_chunks:

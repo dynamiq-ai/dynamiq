@@ -3,6 +3,7 @@ from datetime import datetime
 from qdrant_client.http import models
 
 from dynamiq.storages.vector.exceptions import VectorStoreFilterException as FilterError
+from dynamiq.storages.vector.utils import normalize_filters
 
 COMPARISON_OPERATORS = {"==", "!=", ">", ">=", "<", "<=", "in", "not in", "contains_any"}
 LOGICAL_OPERATORS = {"AND", "OR", "NOT"}
@@ -31,6 +32,8 @@ def convert_filters_to_qdrant(
         return filter_term
     if not filter_term:
         return None
+    if is_parent_call and isinstance(filter_term, dict):
+        filter_term = normalize_filters(filter_term)
 
     # Clause groups of each logical operator on this level, one group per occurrence of the operator
     clause_groups: dict[str, list[list[models.Filter]]] = {"AND": [], "OR": [], "NOT": []}
@@ -159,9 +162,9 @@ def _parse_comparison_operation(
     return conditions
 
 
+# Comparisons match whole values with MatchValue. MatchText matches words of the stored text, so a file id such as
+# "report-2024" would also match "report-2024-v2" and "2024 report".
 def _build_eq_condition(key: str, value: models.ValueVariants) -> models.Condition:
-    if isinstance(value, str) and " " in value:
-        return models.FieldCondition(key=key, match=models.MatchText(text=value))
     return models.FieldCondition(key=key, match=models.MatchValue(value=value))
 
 
@@ -169,16 +172,7 @@ def _build_in_condition(key: str, value: list[models.ValueVariants]) -> models.C
     if not isinstance(value, list):
         msg = f"Value {value} is not a list"
         raise FilterError(msg)
-    return models.Filter(
-        should=[
-            (
-                models.FieldCondition(key=key, match=models.MatchText(text=item))
-                if isinstance(item, str) and " " not in item
-                else models.FieldCondition(key=key, match=models.MatchValue(value=item))
-            )
-            for item in value
-        ]
-    )
+    return models.Filter(should=[models.FieldCondition(key=key, match=models.MatchValue(value=item)) for item in value])
 
 
 def _build_contains_any_condition(key: str, value: list[models.ValueVariants]) -> models.Condition:
@@ -190,15 +184,7 @@ def _build_contains_any_condition(key: str, value: list[models.ValueVariants]) -
 
 
 def _build_ne_condition(key: str, value: models.ValueVariants) -> models.Condition:
-    return models.Filter(
-        must_not=[
-            (
-                models.FieldCondition(key=key, match=models.MatchText(text=value))
-                if isinstance(value, str) and " " not in value
-                else models.FieldCondition(key=key, match=models.MatchValue(value=value))
-            )
-        ]
-    )
+    return models.Filter(must_not=[models.FieldCondition(key=key, match=models.MatchValue(value=value))])
 
 
 def _build_nin_condition(key: str, value: list[models.ValueVariants]) -> models.Condition:
@@ -206,14 +192,7 @@ def _build_nin_condition(key: str, value: list[models.ValueVariants]) -> models.
         msg = f"Value {value} is not a list"
         raise FilterError(msg)
     return models.Filter(
-        must_not=[
-            (
-                models.FieldCondition(key=key, match=models.MatchText(text=item))
-                if isinstance(item, str) and " " in item
-                else models.FieldCondition(key=key, match=models.MatchValue(value=item))
-            )
-            for item in value
-        ]
+        must_not=[models.FieldCondition(key=key, match=models.MatchValue(value=item)) for item in value]
     )
 
 

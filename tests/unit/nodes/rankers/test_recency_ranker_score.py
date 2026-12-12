@@ -91,3 +91,15 @@ def test_documents_with_timezone_offsets_are_ranked_by_recency():
     ranked = _rank(documents, date_format="%Y-%m-%dT%H:%M:%S%z", max_days=1)
 
     assert [doc.id for doc in ranked] == ["recent", "old"]
+
+
+def test_ranking_leaves_the_input_documents_scores_unchanged():
+    documents = [
+        Document(id="old", content="Old", score=0.8, metadata={"date": "01 January, 2000"}),
+        Document(id="recent", content="Recent", score=0.8, metadata={"date": "01 January, 2999"}),
+    ]
+
+    ranked = _rank(documents, max_days=1, min_coefficient=0.1)
+
+    assert [doc.score for doc in ranked] == [pytest.approx(0.8), pytest.approx(0.08)]
+    assert [doc.score for doc in documents] == [0.8, 0.8]
