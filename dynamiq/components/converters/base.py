@@ -8,6 +8,11 @@ from typing import Any
 from pydantic import BaseModel
 
 from dynamiq.types import Document, DocumentCreationMode
+from dynamiq.utils.logger import logger
+
+
+class FileSkippedError(ValueError):
+    """Raised by ``_process_file`` for a file that yields no documents; ``run`` goes on with the other files."""
 
 
 class BaseConverter(BaseModel):
@@ -46,6 +51,7 @@ class BaseConverter(BaseModel):
             raise ValueError("No input provided. Please provide either file_paths or files.")
 
         documents = []
+        skipped: list[str] = []
 
         if file_paths is not None:
             paths_obj = [Path(path) for path in file_paths]
@@ -69,19 +75,27 @@ class BaseConverter(BaseModel):
             meta_list = self._normalize_metadata(metadata, len(all_filepaths))
 
             for filepath, meta in zip(all_filepaths, meta_list):
-                documents.extend(self._process_file(filepath, meta))
+                documents.extend(self._process_file_or_skip(filepath, meta, skipped))
 
         if files is not None:
             meta_list = self._normalize_metadata(metadata, len(files))
             for file, meta in zip(files, meta_list):
-                documents.extend(self._process_file(file, meta))
+                documents.extend(self._process_file_or_skip(file, meta, skipped))
 
         if len(documents) == 0 and (file_paths is not None or files is not None):
-            raise ValueError(
-                "No documents were created from the provided inputs. Please check your files and try again."
-            )
+            message = "No documents were created from the provided inputs. Please check your files and try again."
+            raise ValueError(" ".join([message, *skipped]))
 
         return {"documents": documents}
+
+    def _process_file_or_skip(self, file: Path | BytesIO, metadata: dict[str, Any], skipped: list[str]) -> list[Any]:
+        """Process one file, recording why it was skipped instead of failing the files that follow it."""
+        try:
+            return self._process_file(file, metadata)
+        except FileSkippedError as e:
+            logger.warning(str(e))
+            skipped.append(str(e))
+            return []
 
     @staticmethod
     def _normalize_metadata(

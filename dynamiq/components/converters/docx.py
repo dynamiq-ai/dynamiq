@@ -5,12 +5,13 @@ from pathlib import Path
 from typing import Any, Literal
 
 from docx import Document as DocxDocument
+from docx.oxml.ns import qn
 from docx.table import Table
 from docx.text.hyperlink import Hyperlink
 from docx.text.paragraph import Paragraph
 from docx.text.run import Run
 
-from dynamiq.components.converters.base import BaseConverter
+from dynamiq.components.converters.base import BaseConverter, FileSkippedError
 from dynamiq.components.converters.utils import build_source_metadata, get_filename_for_bytesio
 from dynamiq.types import Document, DocumentCreationMode, DocumentType
 
@@ -20,6 +21,13 @@ MARKDOWN_FORMAT_MARKERS = (
     ("italic", "*"),
     ("underline", "_"),
 )
+# Inline wrappers whose runs are part of the visible text: tracked insertions and moves, simple fields, smart tags,
+# custom XML and bidirectional embeddings. Tracked deletions (w:del, w:moveFrom) are left out on purpose.
+INLINE_CONTAINER_TAGS = frozenset(
+    qn(tag) for tag in ("w:ins", "w:moveTo", "w:fldSimple", "w:smartTag", "w:customXml", "w:dir", "w:bdo")
+)
+DELETED_CONTENT_TAGS = frozenset(qn(tag) for tag in ("w:del", "w:moveFrom"))
+MARKUP_COMPATIBILITY_FALLBACK_TAG = "{http://schemas.openxmlformats.org/markup-compatibility/2006}Fallback"
 
 
 class DOCXConverter(BaseConverter):
@@ -53,7 +61,7 @@ class DOCXConverter(BaseConverter):
 
     xml_key: str = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}val"
     xml_namespaces: dict[str, str] = {
-        "w": "http://schemas.microsoft.com/office/word/2003/wordml",
+        "w": "http://schemas.openxmlformats.org/wordprocessingml/2006/main",
         "a": "http://schemas.openxmlformats.org/drawingml/2006/main",
         "r": "http://schemas.openxmlformats.org/officeDocument/2006/relationships",
     }
@@ -108,9 +116,7 @@ class DOCXConverter(BaseConverter):
         if document_creation_mode == DocumentCreationMode.ONE_DOC_PER_FILE:
             text_content = []
 
-            for element in elements.element.body:
-                tag_name = element.tag.split("}", 1)[-1] if "}" in element.tag else element.tag
-
+            for element in self._iter_block_elements(elements.element.body):
                 # Check for inline images
                 contains_blip = any(child.tag == self.blip_tag for child in element.iter())
 
@@ -126,18 +132,10 @@ class DOCXConverter(BaseConverter):
                         text_content.append(text)
                 elif contains_blip:
                     text_content.append(self.image_placeholder)
-                elif tag_name in ["sdt"]:
-                    sdt_content = element.find(".//w:sdtContent", namespaces=self.xml_namespaces)
-                    if sdt_content is not None:
-                        paragraphs = sdt_content.findall(".//w:p", namespaces=self.xml_namespaces)
-                        for p in paragraphs:
-                            text = self._process_paragraph(p, elements)
-                            if text.strip():
-                                text_content.append(text)
 
             full_text = "\n\n".join(text_content)
             if not full_text.strip():
-                raise ValueError(f"DOCX file '{filepath}' contains no extractable content.")
+                raise FileSkippedError(f"DOCX file '{filepath}' contains no extractable content.")
 
             metadata = build_source_metadata(metadata, filepath)
             docs = [Document(content=full_text, metadata=metadata)]
@@ -145,7 +143,7 @@ class DOCXConverter(BaseConverter):
         elif document_creation_mode == DocumentCreationMode.ONE_DOC_PER_PAGE:
             sections = self._split_into_sections(elements)
             if not sections:
-                raise ValueError(f"DOCX file '{filepath}' contains no extractable content.")
+                raise FileSkippedError(f"DOCX file '{filepath}' contains no extractable content.")
             metadata = build_source_metadata(metadata, filepath)
 
             for idx, section_content in enumerate(sections, start=1):
@@ -157,6 +155,21 @@ class DOCXConverter(BaseConverter):
                 docs.append(Document(content=section_content, metadata=section_metadata))
 
         return docs
+
+    def _iter_block_elements(self, container):
+        """
+        Yield the block elements of a body, cell or text box in document order, with content controls unwrapped.
+        """
+        for element in container:
+            if element.tag == qn("w:sdt"):
+                # Cover pages, form sections and templates keep paragraphs and tables inside w:sdtContent.
+                sdt_content = element.find("w:sdtContent", namespaces=self.xml_namespaces)
+                if sdt_content is not None:
+                    yield from self._iter_block_elements(sdt_content)
+            elif element.tag == qn("w:customXml"):
+                yield from self._iter_block_elements(element)
+            else:
+                yield element
 
     def _process_paragraph(self, paragraph_element, docx_obj) -> str:
         """
@@ -170,15 +183,66 @@ class DOCXConverter(BaseConverter):
 
         if is_header:
             header_prefix = "#" * header_level
-            return f"{header_prefix} {inline_text}"
-        if is_list_item:
+            text = f"{header_prefix} {inline_text}"
+        elif is_list_item:
             indent = "  " * (list_level - 1) if list_level > 1 else ""
-            return f"{indent}{list_marker} {inline_text}"
-        return inline_text
+            text = f"{indent}{list_marker} {inline_text}"
+        else:
+            # Body text such as "# of seats" would read as a Markdown heading and be split or dropped as one.
+            text = re.sub(r"^(\s{0,3})(#{1,6}(?:\s|$))", r"\1\\\2", inline_text)
+
+        # A text box is anchored in a paragraph but holds paragraphs and tables of its own.
+        text_box_blocks = [
+            block
+            for text_box in self._iter_text_boxes(paragraph_element)
+            for block in self._render_text_box(text_box, docx_obj)
+        ]
+        if not text_box_blocks:
+            return text
+        return "\n\n".join([text, *text_box_blocks] if text.strip() else text_box_blocks)
+
+    def _iter_text_boxes(self, element):
+        """
+        Yield the w:txbxContent elements anchored in an element, outside nested text boxes.
+        """
+        for child in element:
+            # Word repeats a DrawingML text box as a VML text box in mc:Fallback for older readers.
+            if child.tag == MARKUP_COMPATIBILITY_FALLBACK_TAG or child.tag in DELETED_CONTENT_TAGS:
+                continue
+            if child.tag == qn("w:txbxContent"):
+                yield child
+            else:
+                yield from self._iter_text_boxes(child)
+
+    def _render_text_box(self, text_box, docx_obj) -> list[str]:
+        """
+        Render the paragraphs and tables of a text box as Markdown blocks.
+        """
+        blocks = []
+        for element in self._iter_block_elements(text_box):
+            if element.tag == qn("w:p"):
+                text = self._process_paragraph(element, docx_obj)
+            elif element.tag == qn("w:tbl"):
+                text = self._process_table(element, docx_obj)
+            else:
+                continue
+            if text.strip():
+                blocks.append(text)
+        return blocks
 
     @classmethod
     def _render_paragraph_elements(cls, paragraph_elements: list[InlineElement]) -> str:
-        return "".join(cls._render_inline_element(*element) for element in paragraph_elements if element[0])
+        # Word splits text into runs at edits and revisions; marking up each run separately would split words
+        # such as **Contra****indications**, so neighbouring runs with the same formatting and link render as one.
+        merged_elements: list[InlineElement] = []
+        for text, format_info, hyperlink in paragraph_elements:
+            if not text:
+                continue
+            if merged_elements and merged_elements[-1][1:] == (format_info, hyperlink):
+                merged_elements[-1] = (merged_elements[-1][0] + text, format_info, hyperlink)
+            else:
+                merged_elements.append((text, format_info, hyperlink))
+        return "".join(cls._render_inline_element(*element) for element in merged_elements)
 
     @staticmethod
     def _render_inline_element(text: str, format_info: dict | None, hyperlink: str | None) -> str:
@@ -204,7 +268,7 @@ class DOCXConverter(BaseConverter):
         table = Table(table_element, docx_obj)
 
         if len(table.rows) == 1 and len(table.columns) == 1:
-            cell_text = table.rows[0].cells[0].text
+            cell_text = self._get_plain_text(table.rows[0].cells[0]._tc, docx_obj)
             if cell_text.strip():
                 return cell_text
 
@@ -213,58 +277,88 @@ class DOCXConverter(BaseConverter):
         if table.rows:
             header_cells = []
             for cell in table.rows[0].cells:
-                header_cells.append(self._escape_table_cell(cell.text))
+                header_cells.append(self._escape_table_cell(self._get_plain_text(cell._tc, docx_obj)))
             table_rows.append("| " + " | ".join(header_cells) + " |")
             table_rows.append("| " + " | ".join(["---"] * len(header_cells)) + " |")
 
-        cell_set = set()
         for row_idx, row in enumerate(table.rows):
             if row_idx == 0:
                 continue
 
-            row_cells = []
-            for cell in row.cells:
-                if cell._tc in cell_set:
-                    continue
-                cell_set.add(cell._tc)
-
-                cell_text = self._escape_table_cell(cell.text)
-                row_cells.append(cell_text)
-
+            row_cells = [self._escape_table_cell(cell_text) for cell_text in self._get_row_texts(row, docx_obj)]
             if row_cells:
                 table_rows.append("| " + " | ".join(row_cells) + " |")
 
         return "\n".join(table_rows)
 
+    def _get_row_texts(self, row, docx_obj) -> list[str]:
+        """
+        Return the text of each grid column of a table row.
+
+        python-docx returns a cell once for every grid column and every row it spans. A cell spanning rows repeats
+        its text in each of them, and the extra columns of a cell spanning columns stay empty, so values keep their
+        columns.
+        """
+        texts = []
+        previous_tc = None
+        for cell in row.cells:
+            texts.append("" if cell._tc is previous_tc else self._get_plain_text(cell._tc, docx_obj))
+            previous_tc = cell._tc
+        return texts
+
     @staticmethod
     def _escape_table_cell(value: str) -> str:
         return value.strip().replace("|", "\\|").replace("\n", "<br>")
+
+    def _get_plain_text(self, container, docx_obj) -> str:
+        """
+        Return the unformatted text of a table cell or text box, one line per paragraph and nested table row.
+        """
+        lines = []
+        for element in self._iter_block_elements(container):
+            if element.tag == qn("w:p"):
+                paragraph = Paragraph(element, docx_obj)
+                lines.append("".join(text for text, _, _ in self._collect_inline_elements(element, paragraph)))
+                lines.extend(self._get_plain_text(text_box, docx_obj) for text_box in self._iter_text_boxes(element))
+            elif element.tag == qn("w:tbl"):
+                # Markdown tables cannot nest, so a nested table becomes one line per row.
+                for row in Table(element, docx_obj).rows:
+                    lines.append(" | ".join(self._get_row_texts(row, docx_obj)))
+        return "\n".join(lines)
 
     def _get_paragraph_elements(self, paragraph):
         """
         Extract paragraph elements (with the formatting and hyperlinks).
         """
-        if paragraph.text.strip() == "":
+        paragraph_elements = self._collect_inline_elements(paragraph._p, paragraph)
+        if "".join(text for text, _, _ in paragraph_elements).strip() == "":
             return [("", None, None)]
+        return paragraph_elements
 
+    def _collect_inline_elements(self, container, paragraph) -> list[InlineElement]:
+        """
+        Collect the runs and hyperlinks of a paragraph in document order, including those inside inline wrappers.
+        """
         paragraph_elements = []
-
-        for content in paragraph.iter_inner_content():
-            if isinstance(content, Hyperlink):
-                text = content.text
+        for child in container:
+            if child.tag == qn("w:r"):
+                run = Run(child, paragraph)
+                if run.text:
+                    paragraph_elements.append((run.text, self._get_format_from_run(run), None))
+            elif child.tag == qn("w:hyperlink"):
+                content = Hyperlink(child, paragraph)
+                text = "".join(text for text, _, _ in self._collect_inline_elements(child, paragraph))
                 hyperlink = content.address if hasattr(content, "address") else None
                 format_info = self._get_format_from_run(content.runs[0] if content.runs else None)
                 if text:
                     paragraph_elements.append((text, format_info, hyperlink))
-            elif isinstance(content, Run):
-                text = content.text
-                format_info = self._get_format_from_run(content)
-                if text:
-                    paragraph_elements.append((text, format_info, None))
-
-        if not paragraph_elements and paragraph.text.strip():
-            paragraph_elements.append((paragraph.text.strip(), None, None))
-
+            elif child.tag == qn("w:sdt"):
+                # Form fields and other inline content controls keep their runs inside w:sdtContent.
+                sdt_content = child.find("w:sdtContent", namespaces=self.xml_namespaces)
+                if sdt_content is not None:
+                    paragraph_elements.extend(self._collect_inline_elements(sdt_content, paragraph))
+            elif child.tag in INLINE_CONTAINER_TAGS:
+                paragraph_elements.extend(self._collect_inline_elements(child, paragraph))
         return paragraph_elements
 
     def _get_format_from_run(self, run):
@@ -288,7 +382,8 @@ class DOCXConverter(BaseConverter):
         """
         Check if a paragraph is a list item and return relevant information.
         """
-        numbering_properties = paragraph._element.find(".//w:numPr", namespaces=paragraph._element.nsmap)
+        # Only the paragraph's own properties: a text box anchored in it holds paragraphs with numbering of their own.
+        numbering_properties = paragraph._element.find("w:pPr/w:numPr", namespaces=paragraph._element.nsmap)
         if numbering_properties is not None:
             numbering_id_elem = numbering_properties.find("w:numId", namespaces=paragraph._element.nsmap)
             indexing_level_elem = numbering_properties.find("w:ilvl", namespaces=paragraph._element.nsmap)
@@ -331,7 +426,7 @@ class DOCXConverter(BaseConverter):
         sections = []
         current_section = []
 
-        for element in doc.element.body:
+        for element in self._iter_block_elements(doc.element.body):
             if element.tag.endswith("sectPr"):
                 if current_section:
                     sections.append("\n\n".join(current_section))

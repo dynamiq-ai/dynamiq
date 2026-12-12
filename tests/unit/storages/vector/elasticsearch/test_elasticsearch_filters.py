@@ -1,6 +1,6 @@
 import pytest
 
-from dynamiq.storages.vector.elasticsearch.filters import _normalize_filters
+from dynamiq.storages.vector.elasticsearch.filters import _normalize_filters, _whole_strings
 from dynamiq.storages.vector.exceptions import VectorStoreFilterException
 
 
@@ -15,9 +15,9 @@ def test_not_equal_number():
     assert _normalize_filters(filters) == {"must": [{"bool": {"must_not": [{"match": {"year": 2020}}]}}]}
 
 
-def test_in_strings_uses_terms_on_keyword():
+def test_in_strings_compare_whole_values():
     filters = {"field": "color", "operator": "in", "value": ["red", "blue"]}
-    assert _normalize_filters(filters) == {"must": [{"terms": {"color.keyword": ["red", "blue"]}}]}
+    assert _normalize_filters(filters) == {"must": [_whole_strings("color", ["red", "blue"])]}
 
 
 def test_in_numbers_uses_terms():
@@ -27,9 +27,7 @@ def test_in_numbers_uses_terms():
 
 def test_not_in_wraps_terms_in_must_not():
     filters = {"field": "color", "operator": "not in", "value": ["red", "blue"]}
-    assert _normalize_filters(filters) == {
-        "must": [{"bool": {"must_not": [{"terms": {"color.keyword": ["red", "blue"]}}]}}]
-    }
+    assert _normalize_filters(filters) == {"must": [{"bool": {"must_not": [_whole_strings("color", ["red", "blue"])]}}]}
 
 
 @pytest.mark.parametrize("operator", ["in", "not in"])
@@ -73,3 +71,59 @@ def test_and_of_logical_groups_keeps_every_group():
             {"bool": {"must_not": [match("f")]}},
         ]
     }
+
+
+def test_metadata_string_equality_compares_whole_values():
+    # On the analyzed field, "eng" would also match a team named "eng-leads".
+    assert _normalize_filters({"field": "metadata.team", "operator": "==", "value": "eng"}) == {
+        "must": [_whole_strings("metadata.team", ["eng"])]
+    }
+    assert _normalize_filters({"field": "metadata.team", "operator": "!=", "value": "eng"}) == {
+        "must": [{"bool": {"must_not": [_whole_strings("metadata.team", ["eng"])]}}]
+    }
+    # The content keeps matching words.
+    assert _normalize_filters({"field": "content", "operator": "==", "value": "eng"}) == {
+        "must": [{"match": {"content": "eng"}}]
+    }
+
+
+def test_whole_strings_compare_a_field_without_a_keyword_sub_field_on_the_field_itself():
+    # Fields mapped as keyword or date hold no `.keyword` value, and neither does text too long for the sub-field,
+    # which compares by all its words.
+    long_value = "word " * 60
+    assert _whole_strings("metadata.note", ["2024-01-15", long_value]) == {
+        "bool": {
+            "should": [
+                {"terms": {"metadata.note.keyword": ["2024-01-15", long_value]}},
+                {
+                    "bool": {
+                        "should": [
+                            {"terms": {"metadata.note": ["2024-01-15", long_value]}},
+                            {"match": {"metadata.note": {"query": long_value, "operator": "and", "lenient": True}}},
+                        ],
+                        "must_not": [{"exists": {"field": "metadata.note.keyword"}}],
+                        "minimum_should_match": 1,
+                    }
+                },
+            ],
+            "minimum_should_match": 1,
+        }
+    }
+
+
+def _leaf_queries(query):
+    if isinstance(query, list):
+        return sum(_leaf_queries(item) for item in query)
+    if isinstance(query, dict):
+        if query.keys() & {"terms", "match", "exists"}:
+            return 1
+        return sum(_leaf_queries(value) for value in query.values())
+    return 0
+
+
+def test_whole_strings_have_as_many_clauses_for_any_number_of_strings():
+    # The cluster rejects a query over its clause limit (1,024 by default on OpenSearch), such as a delete by
+    # thousands of file ids, so the strings must not each add a clause.
+    few = _whole_strings("metadata.file_id", [f"file-{i}" for i in range(3)])
+    many = _whole_strings("metadata.file_id", [f"file-{i}" for i in range(5000)])
+    assert _leaf_queries(many) == _leaf_queries(few) == 3

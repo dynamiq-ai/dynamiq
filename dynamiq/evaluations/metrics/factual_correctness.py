@@ -3,6 +3,7 @@ from typing import Any
 from pydantic import BaseModel, PrivateAttr, field_validator, model_validator
 from dynamiq.evaluations import BaseEvaluator
 from dynamiq.evaluations.llm_evaluator import LLMEvaluator
+from dynamiq.evaluations.metrics.utils import parse_binary_verdict
 from dynamiq.nodes.llms import BaseLLM
 from dynamiq.utils.logger import logger
 
@@ -278,7 +279,8 @@ class FactualCorrectnessEvaluator(BaseEvaluator):
             verdicts_raw = result["results"]
             verdicts = []
             for item in verdicts_raw:
-                verdict = int(item["verdict"])
+                # A malformed item counts as unsupported instead of failing every sample of the run.
+                verdict = int(parse_binary_verdict(item.get("verdict") if isinstance(item, dict) else None))
                 verdicts.append(verdict)
             verdicts_list.append(verdicts)
         output_data = VerifyClaimsOutput(verdicts_list=verdicts_list)
@@ -430,8 +432,10 @@ class FactualCorrectnessEvaluator(BaseEvaluator):
             context_verdicts = []
         else:
             context_verdicts = context_verdicts_list[0]
+        # Verdicts follow the order of the claims; a claim the judge returned no verdict for counts as unsupported.
+        context_verdicts = context_verdicts[: len(answer_claims)]
         tp = sum(context_verdicts)
-        fp = len(context_verdicts) - tp
+        fp = len(answer_claims) - tp
 
         # For recall or F1, verify context claims against answer.
         if evaluation_mode not in ("precision", "PRECISION"):
@@ -444,8 +448,8 @@ class FactualCorrectnessEvaluator(BaseEvaluator):
                 answer_verdicts = []
                 fn = 0
             else:
-                answer_verdicts = answer_verdicts_list[0]
-                fn = sum(1 - v for v in answer_verdicts)
+                answer_verdicts = answer_verdicts_list[0][: len(context_claims)]
+                fn = len(context_claims) - sum(answer_verdicts)
         else:
             answer_verdicts = []
             fn = 0

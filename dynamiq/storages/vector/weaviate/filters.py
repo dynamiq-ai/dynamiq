@@ -1,3 +1,6 @@
+from collections.abc import Collection
+from datetime import datetime, timezone
+from operator import ge, gt, le, lt
 from typing import Any
 
 from dateutil import parser
@@ -7,7 +10,7 @@ from dynamiq.storages.vector.exceptions import VectorStoreFilterException
 from dynamiq.storages.vector.utils import normalize_filters
 
 
-def convert_filters(filters: dict[str, Any]) -> FilterReturn:
+def convert_filters(filters: dict[str, Any]) -> FilterReturn | None:
     """
     Convert filters from dynamiq format to Weaviate format.
 
@@ -15,19 +18,21 @@ def convert_filters(filters: dict[str, Any]) -> FilterReturn:
         filters (dict[str, Any]): Filters in dynamiq format.
 
     Returns:
-        FilterReturn: Filters in Weaviate format.
+        FilterReturn | None: Filters in Weaviate format, or None when they constrain nothing.
 
     Raises:
-        VectorStoreFilterException: If filters are not a dictionary.
+        VectorStoreFilterException: If filters are not a dictionary or none are given.
     """
     if not isinstance(filters, dict):
         msg = "Filters must be a dictionary"
         raise VectorStoreFilterException(msg)
-
-    filters = normalize_filters(filters)
     if not filters:
         msg = "No filters provided"
         raise VectorStoreFilterException(msg)
+
+    filters = normalize_filters(filters)
+    if filters is None:
+        return None
 
     if "field" in filters:
         return Filter.all_of([_parse_comparison_condition(filters)])
@@ -47,6 +52,113 @@ OPERATOR_INVERSE = {
     "OR": "AND",
     "NOT": "AND",
 }
+
+
+_MEMBERSHIP_OPERATORS = frozenset({"==", "!=", "in", "not in", "contains_any", "contains_all"})
+_RANGE_OPERATORS = {">": gt, ">=": ge, "<": lt, "<=": le}
+
+
+def matches_whole_text_values(
+    filters: dict[str, Any] | None, properties: dict[str, Any], free_text_fields: Collection[str] = ()
+) -> bool:
+    """
+    Whether an object the server matched to the filters still matches them when text values compare whole.
+
+    Weaviate compares text by the tokens its tokenization splits it into. On a property tokenized into words, as are
+    the properties Weaviate creates on the first write, a filter for "team:eng" also matches "team:eng-leads", and one
+    for "public" matches "team:public-relations". Here the
+    filters are evaluated on the object's values, with text compared whole and ignoring case as word tokenization
+    does, so that an OR of a text comparison and another comparison is decided too. Comparisons on
+    `free_text_fields`, where matching words is intended, and comparisons this check cannot evaluate are left to the
+    server.
+
+    Args:
+        filters (dict[str, Any] | None): Filters in dynamiq format.
+        properties (dict[str, Any]): The object's properties.
+        free_text_fields (Collection[str]): Properties whose text filters match words, such as the content.
+
+    Returns:
+        bool: False when the object's values cannot satisfy the filters.
+    """
+    normalized = normalize_filters(filters) if filters else None
+    return normalized is None or _evaluate(normalized, properties, free_text_fields) is not False
+
+
+def filter_fields(filters: dict[str, Any]) -> set[str]:
+    """Return the properties that filters in dynamiq format compare."""
+    normalized = normalize_filters(filters)
+    if normalized is None:
+        return set()
+    if "conditions" in normalized:
+        return set().union(*(filter_fields(condition) for condition in normalized["conditions"]))
+    return {normalized["field"].replace("metadata.", "")}
+
+
+def _evaluate(condition: dict[str, Any], properties: dict[str, Any], free_text_fields: Collection[str]) -> bool | None:
+    """True or False when the object's values decide the condition, None when only the server's result can."""
+    if "conditions" in condition:
+        results = [_evaluate(c, properties, free_text_fields) for c in condition["conditions"]]
+        if condition["operator"] == "OR":
+            if True in results:
+                return True
+            return False if all(result is False for result in results) else None
+        # NOT negates the AND of its conditions.
+        all_of = False if False in results else (True if all(result is True for result in results) else None)
+        if condition["operator"] == "NOT":
+            return None if all_of is None else not all_of
+        return all_of
+
+    field = condition["field"].replace("metadata.", "")
+    if field in free_text_fields:
+        return None
+    stored = properties.get(field)
+    stored_values = stored if isinstance(stored, list) else ([] if stored is None else [stored])
+    value = condition["value"]
+    values = value if isinstance(value, list) else [value]
+    comparable = _comparable_values(values, stored_values)
+    if comparable is None:
+        return None
+    wanted, held = comparable
+
+    operator_name = condition["operator"]
+    if operator_name in _RANGE_OPERATORS:
+        # Ranges over text or over arrays keep the server's result.
+        if len(wanted) != 1 or isinstance(stored, list) or isinstance(wanted[0], str):
+            return None
+        return bool(held) and _RANGE_OPERATORS[operator_name](held[0], wanted[0])
+    if operator_name not in _MEMBERSHIP_OPERATORS or not wanted:
+        return None
+    found = [v in held for v in wanted]
+    if operator_name == "contains_all":
+        return all(found)
+    if operator_name in ("!=", "not in"):
+        return not any(found)
+    return any(found)
+
+
+def _comparable_values(values: list[Any], stored_values: list[Any]) -> tuple[list[Any], list[Any]] | None:
+    """The filter's and the object's values in a form that compares as Weaviate compares them, or None."""
+    if all(isinstance(v, str) for v in values) and all(isinstance(s, str) for s in stored_values):
+        return [v.casefold() for v in values], [s.casefold() for s in stored_values]
+    if all(isinstance(v, bool) for v in values) and all(isinstance(s, bool) for s in stored_values):
+        return values, stored_values
+    if all(_is_number(v) for v in values) and all(_is_number(s) for s in stored_values):
+        return values, stored_values
+    holds_dates = stored_values and all(isinstance(s, datetime) for s in stored_values)
+    if holds_dates and all(isinstance(v, str) for v in values):
+        try:
+            return [_as_utc(parser.isoparse(v)) for v in values], [_as_utc(s) for s in stored_values]
+        except ValueError:
+            return None
+    return None
+
+
+def _is_number(value: Any) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+def _as_utc(value: datetime) -> datetime:
+    return value.replace(tzinfo=timezone.utc) if value.tzinfo is None else value
 
 
 def _invert_condition(filters: dict[str, Any]) -> dict[str, Any]:
@@ -137,9 +249,13 @@ def _handle_date(value: Any) -> str:
     """
     if isinstance(value, str):
         try:
-            return parser.isoparse(value).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+            parsed = parser.isoparse(value)
         except ValueError:
-            pass
+            return value
+        # The "Z" written below claims UTC, so a time with an offset is first moved to UTC.
+        if parsed.tzinfo is not None:
+            parsed = parsed.astimezone(timezone.utc)
+        return parsed.strftime("%Y-%m-%dT%H:%M:%S.%fZ")
     return value
 
 
@@ -423,6 +539,9 @@ def _parse_comparison_condition(condition: dict[str, Any]) -> FilterReturn:
     operator: str = condition["operator"]
     value: Any = condition["value"]
 
+    if operator not in COMPARISON_OPERATORS:
+        msg = f"Unknown comparison operator '{operator}'. Weaviate supports: {sorted(COMPARISON_OPERATORS)}"
+        raise VectorStoreFilterException(msg)
     return COMPARISON_OPERATORS[operator](field, value)
 
 

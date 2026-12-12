@@ -65,7 +65,10 @@ class VertexAIDocumentEmbedder(DocumentEmbedder):
 
         if self.document_embedder is None:
             self.document_embedder = VertexAIEmbedderComponent(
-                connection=self.connection, model=self.model, input_type=self.input_type
+                connection=self.connection,
+                model=self.model,
+                input_type=self.input_type,
+                **self.document_text_params,
             )
 
 
