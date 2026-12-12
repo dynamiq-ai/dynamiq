@@ -354,3 +354,22 @@ def test_factual_correctness_evaluator_with_list_of_lists(openai_node):
 
     for computed, expected in zip(correctness_scores, expected_scores):
         assert abs(computed - expected) < 0.01, f"Expected {expected}, got {computed}"
+
+
+def test_factual_correctness_counts_answer_claims_without_a_verdict_as_unsupported(openai_node):
+    evaluator = FactualCorrectnessEvaluator(llm=openai_node, mode="precision")
+    evaluator._claim_decomposer.run = MagicMock(
+        side_effect=[{"results": [{"claims": ["A.", "B.", "C."]}]}, {"results": [{"claims": ["A."]}]}]
+    )
+    # One verdict is missing its value and the judge returned nothing for the third claim.
+    evaluator._nli_evaluator.run = MagicMock(
+        return_value={
+            "results": [
+                {"results": [{"claim": "A.", "verdict": "1", "reason": "Stated."}, {"claim": "B.", "reason": "?"}]}
+            ]
+        }
+    )
+
+    run_output = evaluator.run(answers=["A. B. C."], contexts=["A."], verbose=False)
+
+    assert abs(run_output.results[0].score - 1 / 3) < 0.01

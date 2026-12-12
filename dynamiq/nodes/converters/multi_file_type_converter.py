@@ -10,6 +10,7 @@ from uuid import uuid4
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from dynamiq.components.converters.text import detect_text_encoding
 from dynamiq.components.converters.utils import build_source_metadata
 from dynamiq.connections.managers import ConnectionManager
 from dynamiq.executors.context import ContextAwareThreadPoolExecutor
@@ -569,7 +570,8 @@ class MultiFileTypeConverter(Node):
                 f"Node {self.name} - {self.id}: {converter_name} execution failed: "
                 f"{converter_result.error.to_dict()}"
             )
-            raise ValueError(f"{converter_name} execution failed")
+            reason = converter_result.error.message if converter_result.error else "unknown error"
+            raise ValueError(f"{converter_name} execution failed: {reason}")
         return converter_result.output, run_depends
 
     def call_fallback_converter(
@@ -595,7 +597,8 @@ class MultiFileTypeConverter(Node):
                 f"Node {self.name} - {self.id}: {fallback_converter_name} execution failed: "
                 f"{fallback_converter_result.error.to_dict()}"
             )
-            raise ValueError(f"{fallback_converter_name} execution failed")
+            reason = fallback_converter_result.error.message if fallback_converter_result.error else "unknown error"
+            raise ValueError(f"{fallback_converter_name} execution failed: {reason}")
         return fallback_converter_result.output, run_depends
 
     def _process_single_file(
@@ -711,7 +714,9 @@ class MultiFileTypeConverter(Node):
         position = file.tell()
         file.seek(0)
         try:
-            sample = file.read(8192).decode("utf-8-sig", errors="replace")
+            data = file.read(8192)
+            # UTF-16 text, such as Excel's "Unicode Text" export, read as UTF-8 hides its delimiters among NULs.
+            sample = data.decode(detect_text_encoding(data), errors="replace").lstrip("\ufeff")
         finally:
             file.seek(position)
         try:
@@ -752,7 +757,8 @@ class MultiFileTypeConverter(Node):
             return "csv"
         if isinstance(converter, ExcelFileConverter):
             return "text" if metadata.get("document_type") == DocumentType.TABLE_ROW.value else "markdown"
-        if isinstance(converter, (DOCXFileConverter, HTMLConverter)):
+        # The LLM converters transcribe pages and images as Markdown, so splitters can follow their headings.
+        if isinstance(converter, (DOCXFileConverter, HTMLConverter, LLMPDFConverter, LLMImageConverter)):
             return "markdown"
         if isinstance(converter, TextFileConverter) and source_type == FileType.MARKDOWN.value:
             return "markdown"
@@ -778,6 +784,8 @@ class MultiFileTypeConverter(Node):
         try:
             logger.debug(f"Attempting conversion with fallback converter for {filename}")
 
+            # The converter that gave up on the file may have read part of it.
+            file.seek(0)
             converter_input = {"files": [file]}
             if metadata:
                 converter_input["metadata"] = [metadata]

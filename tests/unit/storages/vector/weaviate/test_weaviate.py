@@ -1,12 +1,16 @@
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
+from uuid import UUID
 
 import httpx
 import pytest
-from weaviate.classes.config import DataType
+from weaviate.classes.config import DataType, Tokenization, Vectorizers
 from weaviate.exceptions import UnexpectedStatusCodeError
+from weaviate.util import generate_uuid5
 
+from dynamiq.nodes.dry_run import DryRunMixin
 from dynamiq.storages.vector.exceptions import VectorStoreException
+from dynamiq.storages.vector.policies import DuplicatePolicy
 from dynamiq.storages.vector.weaviate.weaviate import WeaviateVectorStore
 from dynamiq.types import Document
 
@@ -295,9 +299,18 @@ def test_to_data_object_with_invalid_properties(mock_weaviate):
     assert "1invalid_property" in str(excinfo.value)
 
 
-def test_deletes_repeat_past_the_server_limit_of_one_call() -> None:
+def _store_finding_one_object_of_file(file_id: str) -> WeaviateVectorStore:
     store = WeaviateVectorStore.__new__(WeaviateVectorStore)
+    store.content_key = "content"
     store._collection = MagicMock()
+    store._collection.query.fetch_objects.return_value = SimpleNamespace(
+        objects=[SimpleNamespace(uuid=generate_uuid5("u1"), properties={"file_id": file_id})]
+    )
+    return store
+
+
+def test_deletes_repeat_past_the_server_limit_of_one_call() -> None:
+    store = _store_finding_one_object_of_file("f1")
     store._collection.data.delete_many.side_effect = [
         SimpleNamespace(successful=10_000, failed=0),
         SimpleNamespace(successful=500, failed=0),
@@ -310,8 +323,7 @@ def test_deletes_repeat_past_the_server_limit_of_one_call() -> None:
 
 
 def test_deletes_that_leave_objects_raise() -> None:
-    store = WeaviateVectorStore.__new__(WeaviateVectorStore)
-    store._collection = MagicMock()
+    store = _store_finding_one_object_of_file("f1")
     # A read-only shard, as Weaviate sets under disk pressure, fails every delete.
     store._collection.data.delete_many.return_value = SimpleNamespace(successful=0, failed=1, matches=20)
 
@@ -373,3 +385,360 @@ def test_collection_name_that_differs_only_in_case_raises() -> None:
 
     with pytest.raises(UnexpectedStatusCodeError):
         store._create_collection("DOcs", tenant_name=None)
+
+
+def test_created_collection_compares_ids_whole_and_leaves_file_id_to_the_data() -> None:
+    store = WeaviateVectorStore.__new__(WeaviateVectorStore)
+    store.content_key = "content"
+    store.client = MagicMock()
+
+    store._create_collection("Docs", tenant_name=None)
+
+    properties = {prop.name: prop for prop in store.client.collections.create.call_args.kwargs["properties"]}
+    assert properties["_original_id"].tokenization == Tokenization.FIELD
+    # Weaviate types file_id from the first write, so a numeric file id stays a number as it did before.
+    assert "file_id" not in properties
+
+
+class WordTokenizedCollection:
+    """Stands in for a collection whose file_id property Weaviate created on the first write.
+
+    Such a property is tokenized into words, so a file_id filter for "report-2024" matches every object below: each
+    stored file id holds the words "report" and "2024". Filters on object ids match those ids.
+    """
+
+    def __init__(self, file_ids: dict[str, str]):
+        self.objects = {generate_uuid5(doc_id): file_id for doc_id, file_id in file_ids.items()}
+        self.query = MagicMock()
+        self.query.fetch_objects.side_effect = self._fetch_objects
+        self.data = MagicMock()
+        self.data.delete_many.side_effect = self._delete_many
+
+    def _fetch_objects(self, **kwargs):
+        return SimpleNamespace(
+            objects=[
+                SimpleNamespace(uuid=uuid, properties={"file_id": file_id}) for uuid, file_id in self.objects.items()
+            ]
+        )
+
+    def _delete_many(self, where):
+        if getattr(where, "target", None) == "_id":
+            matched = [uuid for uuid in where.value if uuid in self.objects]
+        else:
+            matched = list(self.objects)
+        for uuid in matched:
+            del self.objects[uuid]
+        return SimpleNamespace(successful=len(matched), failed=0, matches=len(matched))
+
+
+FILE_IDS = {"a": "report-2024", "b": "report-2024-v2", "c": "REPORT-2024", "d": "2024 report"}
+
+
+@pytest.mark.parametrize(
+    "delete",
+    [
+        pytest.param(lambda store: store.delete_documents_by_file_id("report-2024"), id="one-file-id"),
+        pytest.param(lambda store: store.delete_documents_by_file_ids(["report-2024"]), id="file-ids"),
+    ],
+)
+def test_file_id_deletes_keep_documents_of_other_files(delete) -> None:
+    store = WeaviateVectorStore.__new__(WeaviateVectorStore)
+    store._collection = WordTokenizedCollection(FILE_IDS)
+
+    delete(store)
+
+    assert sorted(store._collection.objects.values()) == ["2024 report", "REPORT-2024", "report-2024-v2"]
+
+
+def test_file_id_deletes_go_in_batches() -> None:
+    store = WeaviateVectorStore.__new__(WeaviateVectorStore)
+    store._collection = WordTokenizedCollection(FILE_IDS)
+
+    store.delete_documents_by_file_ids(["report-2024", "2024 report", "other"], batch_size=2)
+
+    assert store._collection.query.fetch_objects.call_count == 2
+    assert sorted(store._collection.objects.values()) == ["REPORT-2024", "report-2024-v2"]
+
+
+def _store_with_vectorizer(vectorizer: Vectorizers) -> WeaviateVectorStore:
+    store = WeaviateVectorStore.__new__(WeaviateVectorStore)
+    DryRunMixin.__init__(store)
+    store.content_key = "content"
+    store._tenant_name = None
+    store._collection = MagicMock()
+    store._collection.config.get.return_value = SimpleNamespace(
+        vectorizer=None, vector_config={"default": SimpleNamespace(vectorizer=SimpleNamespace(vectorizer=vectorizer))}
+    )
+    store.client = MagicMock()
+    store.client.collections.get.return_value.batch.dynamic.return_value.__enter__.return_value.number_errors = 0
+    return store
+
+
+@pytest.mark.parametrize("policy", [DuplicatePolicy.NONE, DuplicatePolicy.SKIP])
+def test_write_documents_without_embeddings_raises_and_writes_nothing(policy) -> None:
+    # Collections Dynamiq creates take the vectors it sends and have no vectorizer to make one.
+    store = _store_with_vectorizer(Vectorizers.NONE)
+
+    with pytest.raises(ValueError, match="plain"):
+        store.write_documents([Document(id="plain", content="tea", metadata={"topic": "tea"})], policy=policy)
+
+    store.client.collections.get.assert_not_called()
+    store._collection.data.insert.assert_not_called()
+
+
+def test_write_documents_without_embeddings_to_a_collection_that_vectorizes() -> None:
+    store = _store_with_vectorizer(Vectorizers.TEXT2VEC_OPENAI)
+
+    assert store.write_documents([Document(id="plain", content="tea", metadata={"topic": "tea"})]) == 1
+
+
+# Access tokens as the platform writes them: a word-tokenized property matches a token on any token whose words hold it.
+ACL_TOKENS = {
+    "public": ["public"],
+    "eng": ["external_group:eng@acme.com"],
+    "eng-leads": ["external_group:eng-leads@acme.com"],
+    "public-relations": ["external_group:public-relations@acme.com"],
+    "bob": ["external_user:Bob@acme.com"],
+    "bob.smith": ["external_user:bob.smith@acme.com"],
+}
+
+
+def _id_conditions(where, operator: str) -> list[set]:
+    if where is None:
+        return []
+    if getattr(where, "target", None) == "_id" and where.operator.value == operator:
+        return [set(where.value)]
+    return [ids for nested in getattr(where, "filters", []) for ids in _id_conditions(nested, operator)]
+
+
+class WordMatchingCollection:
+    """Stands in for a collection whose ACL property Weaviate created on the first write, tokenized into words.
+
+    Every ACL token above shares words with another, so the server's filter matches every object; it only leaves out
+    the object ids a filter excludes. Searches rank the objects in the order above.
+    """
+
+    def __init__(self, acls: dict[str, list[str]], contains_none_supported: bool = True):
+        self.contains_none_supported = contains_none_supported
+        self.objects = [
+            SimpleNamespace(
+                uuid=generate_uuid5(name),
+                properties={"_original_id": name, "content": f"notes of {name}", "dynamiq_item_acl": acl},
+                vector=None,
+                metadata=SimpleNamespace(score=None, certainty=0.9),
+            )
+            for name, acl in acls.items()
+        ]
+        self.pages = []
+        self.config = MagicMock()
+        self.config.get.return_value = SimpleNamespace(properties=[])
+        self.query = MagicMock()
+        self.query.near_vector.side_effect = self._search
+        self.query.fetch_objects.side_effect = self._search
+        self.data = MagicMock()
+        self.data.delete_many.side_effect = self._delete_many
+
+    def _search(self, filters=None, limit=None, **kwargs):
+        excluded = set().union(*_id_conditions(filters, "ContainsNone"))
+        if excluded and not self.contains_none_supported:
+            raise ValueError("Weaviate before 1.33 has no ContainsNone filter.")
+        found = [obj for obj in self.objects if obj.uuid not in excluded]
+        for ids in _id_conditions(filters, "ContainsAny"):
+            found = [obj for obj in found if obj.uuid in ids]
+        self.pages.append((limit, kwargs.get("return_properties")))
+        return SimpleNamespace(objects=found[:limit] if limit else found)
+
+    def _delete_many(self, where):
+        matched = [obj for obj in self.objects if obj.uuid in set(where.value)]
+        self.objects = [obj for obj in self.objects if obj not in matched]
+        return SimpleNamespace(successful=len(matched), failed=0, matches=len(matched))
+
+
+def _store_over(collection) -> WeaviateVectorStore:
+    store = WeaviateVectorStore.__new__(WeaviateVectorStore)
+    store.content_key = "content"
+    store._collection = collection
+    return store
+
+
+def _access(*tokens):
+    return {"field": "dynamiq_item_acl", "operator": "contains_any", "value": list(tokens)}
+
+
+@pytest.mark.parametrize(
+    ("tokens", "readable"),
+    [
+        (["public"], ["public"]),
+        (["public", "external_group:eng@acme.com"], ["public", "eng"]),
+        # Word tokenization ignores case, and so does the platform's matching of user ids.
+        (["external_user:bob@acme.com"], ["bob"]),
+        (["external_user:smith@acme.com"], []),
+    ],
+)
+def test_search_returns_only_documents_whose_access_tokens_match_whole(tokens, readable) -> None:
+    store = _store_over(WordMatchingCollection(ACL_TOKENS))
+
+    documents = store._embedding_retrieval([0.1, 0.2], filters=_access(*tokens), top_k=10)
+
+    assert [document.id for document in documents] == readable
+
+
+def test_search_fills_its_limit_with_documents_ranked_after_those_matched_only_by_words() -> None:
+    collection = WordMatchingCollection(ACL_TOKENS)
+    store = _store_over(collection)
+
+    documents = store._embedding_retrieval([0.1, 0.2], filters=_access("public", "external_user:bob@acme.com"), top_k=2)
+
+    assert [document.id for document in documents] == ["public", "bob"]
+    # The page after the first is larger and returns only the filtered property; the last fetches the matches whole.
+    assert [page for page, _ in collection.pages] == [2, 8, 2]
+    assert collection.pages[1][1] == ["dynamiq_item_acl"]
+
+
+class RelativeScoringCollection(WordMatchingCollection):
+    """Scores the objects of each search by their rank among the objects it returns, as hybrid fusion does."""
+
+    def __init__(self, acls: dict[str, list[str]]):
+        super().__init__(acls)
+        self.query.hybrid.side_effect = self._search
+
+    def _search(self, filters=None, limit=None, **kwargs):
+        found = super()._search(filters=filters, limit=limit, **kwargs).objects
+        return SimpleNamespace(
+            objects=[
+                SimpleNamespace(
+                    **{**vars(obj), "metadata": SimpleNamespace(score=1 - rank / len(found), certainty=None)}
+                )
+                for rank, obj in enumerate(found)
+            ]
+        )
+
+
+def test_search_keeps_the_scores_its_ranking_gave_after_skipping_word_only_matches() -> None:
+    store = _store_over(RelativeScoringCollection(ACL_TOKENS))
+
+    documents = store._hybrid_retrieval(
+        [0.1, 0.2], "notes", filters=_access("public", "external_user:bob@acme.com"), top_k=2, alpha=0.5
+    )
+
+    # Over the six objects of the ranked search, "public" ranks first and "bob" fifth. A search over the two kept
+    # objects alone would score "bob" 0.5, and a similarity threshold could then drop it.
+    assert [(document.id, document.score) for document in documents] == [("public", 1.0), ("bob", 1 - 4 / 6)]
+
+
+def test_search_skipping_word_only_matches_runs_on_weaviate_without_contains_none() -> None:
+    store = _store_over(WordMatchingCollection(ACL_TOKENS, contains_none_supported=False))
+
+    documents = store._embedding_retrieval([0.1, 0.2], filters=_access("public", "external_user:bob@acme.com"), top_k=2)
+
+    assert [document.id for document in documents] == ["public", "bob"]
+
+
+def test_filter_documents_returns_only_whole_matches() -> None:
+    store = _store_over(WordMatchingCollection(ACL_TOKENS))
+
+    documents = store.filter_documents(_access("external_group:eng@acme.com"))
+
+    assert [document.id for document in documents] == ["eng"]
+
+
+def test_delete_by_filters_deletes_only_whole_matches() -> None:
+    collection = WordMatchingCollection(ACL_TOKENS)
+    store = _store_over(collection)
+
+    store.delete_documents_by_filters(_access("public"))
+
+    assert [obj.properties["_original_id"] for obj in collection.objects] == [
+        "eng",
+        "eng-leads",
+        "public-relations",
+        "bob",
+        "bob.smith",
+    ]
+
+
+def test_delete_collection_without_a_name_deletes_the_stores_own_collection() -> None:
+    store = WeaviateVectorStore.__new__(WeaviateVectorStore)
+    store.client = MagicMock()
+    store._collection = SimpleNamespace(name="Docs")
+    store._tenant_name = None
+
+    store.delete_collection()
+
+    store.client.collections.delete.assert_called_once_with("Docs")
+
+
+def test_delete_collection_without_a_name_keeps_a_collection_shared_by_tenants() -> None:
+    store = WeaviateVectorStore.__new__(WeaviateVectorStore)
+    store.client = MagicMock()
+    store._collection = SimpleNamespace(name="VectorStores")
+    store._tenant_name = "kb-1"
+
+    with pytest.raises(ValueError, match="other tenants"):
+        store.delete_collection()
+
+    assert not store.client.collections.delete.called
+
+
+@pytest.mark.parametrize(
+    "file_ids",
+    [
+        ["0b9c3a52-5f1e-4c2a-9d8e-1a2b3c4d5e6f"],
+        ["0B9C3A52-5F1E-4C2A-9D8E-1A2B3C4D5E6F"],
+        [UUID("0b9c3a52-5f1e-4c2a-9d8e-1a2b3c4d5e6f")],
+    ],
+    ids=["uuid-text", "uppercase", "uuid-object"],
+)
+def test_file_id_deletes_find_file_ids_that_weaviate_typed_as_uuid(file_ids) -> None:
+    # Platform file ids are UUIDs, so a collection typed from its first write returns them as UUID objects.
+    store = WeaviateVectorStore.__new__(WeaviateVectorStore)
+    store._collection = WordTokenizedCollection({})
+    deleted, kept = UUID("0b9c3a52-5f1e-4c2a-9d8e-1a2b3c4d5e6f"), UUID(int=7)
+    store._collection.objects = {generate_uuid5("a"): deleted, generate_uuid5("b"): kept}
+
+    store.delete_documents_by_file_ids(file_ids)
+
+    assert list(store._collection.objects.values()) == [kept]
+
+
+class FileIdCollection:
+    """Stands in for a collection whose file_id property holds whole values, numbers returned as floats."""
+
+    def __init__(self, file_ids: list):
+        self.objects = {generate_uuid5(str(file_id)): file_id for file_id in file_ids}
+        self.query = MagicMock()
+        self.query.fetch_objects.side_effect = self._fetch_objects
+        self.data = MagicMock()
+        self.data.delete_many.side_effect = self._delete_many
+
+    def _fetch_objects(self, filters, **kwargs):
+        wanted = [f.value for f in getattr(filters, "filters", [filters]) if getattr(f, "target", None) == "file_id"]
+        stored = {uuid_: float(v) if isinstance(v, int) else v for uuid_, v in self.objects.items()}
+        return SimpleNamespace(
+            objects=[
+                SimpleNamespace(uuid=uuid_, properties={"file_id": stored[uuid_]})
+                for uuid_, file_id in self.objects.items()
+                if file_id in wanted
+            ]
+        )
+
+    def _delete_many(self, where):
+        matched = [uuid_ for uuid_ in where.value if uuid_ in self.objects]
+        for uuid_ in matched:
+            del self.objects[uuid_]
+        return SimpleNamespace(successful=len(matched), failed=0, matches=len(matched))
+
+
+@pytest.mark.parametrize(
+    ("file_ids", "deleted"),
+    [(["2024-01"], "2024-01"), (["20240101"], "20240101"), ([123], 123)],
+    ids=["date-like", "digits", "number"],
+)
+def test_file_id_deletes_find_ids_that_look_like_dates_or_come_back_as_floats(file_ids, deleted) -> None:
+    store = WeaviateVectorStore.__new__(WeaviateVectorStore)
+    store._collection = FileIdCollection(["2024-01", "20240101", 123, "other"])
+
+    store.delete_documents_by_file_ids(file_ids)
+
+    assert deleted not in store._collection.objects.values()
+    assert len(store._collection.objects) == 3

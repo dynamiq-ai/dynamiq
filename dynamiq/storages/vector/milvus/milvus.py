@@ -8,6 +8,7 @@ from dynamiq.nodes.dry_run import DryRunMixin
 from dynamiq.storages.vector.base import BaseVectorStore, BaseVectorStoreParams, BaseWriterVectorStoreParams
 from dynamiq.storages.vector.exceptions import VectorStoreException
 from dynamiq.storages.vector.milvus.filter import Filter
+from dynamiq.storages.vector.utils import normalize_deletion_filters
 from dynamiq.types import Document
 from dynamiq.types.dry_run import DryRunConfig
 from dynamiq.utils.logger import logger
@@ -235,7 +236,7 @@ class MilvusVectorStore(BaseVectorStore, DryRunMixin):
         if not filters:
             raise ValueError("Filters must be provided to delete documents.")
 
-        filter_expression = Filter(filters).build_filter_expression()
+        filter_expression = Filter(normalize_deletion_filters(filters)).build_filter_expression()
 
         delete_result = self.client.delete(collection_name=self.index_name, filter=filter_expression)
 

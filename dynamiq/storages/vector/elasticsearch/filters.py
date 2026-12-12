@@ -1,17 +1,26 @@
+from collections.abc import Collection
 from typing import Any
 
 from dynamiq.storages.vector.exceptions import VectorStoreFilterException
+from dynamiq.storages.vector.utils import normalize_filters, qualify_metadata_fields
+
+# The longest value the `.keyword` sub-field of dynamic mapping holds.
+KEYWORD_IGNORE_ABOVE = 256
 
 
-def _normalize_filters(filters: dict[str, Any]) -> dict[str, Any]:
+def _normalize_filters(
+    filters: dict[str, Any], top_level_fields: Collection[str] | None = None
+) -> dict[str, Any] | None:
     """
     Converts filters to Elasticsearch compatible filters.
 
     Args:
         filters (dict[str, Any]): The filters to be normalized.
+        top_level_fields (Collection[str] | None): The fields a document holds beside `metadata`. When given, every
+            other field is read as a metadata key, so `file_id` compares `metadata.file_id`.
 
     Returns:
-        dict[str, Any]: Normalized filters compatible with Elasticsearch.
+        dict[str, Any] | None: Normalized filters compatible with Elasticsearch, or None when they constrain nothing.
 
     Raises:
         VectorStoreFilterException: If filters are not in the correct format.
@@ -23,6 +32,11 @@ def _normalize_filters(filters: dict[str, Any]) -> dict[str, Any]:
         msg = "Filters must be a dictionary"
         raise VectorStoreFilterException(msg)
 
+    filters = normalize_filters(filters)
+    if filters is None:
+        return None
+    if top_level_fields is not None:
+        filters = qualify_metadata_fields(filters, top_level_fields)
     if "field" in filters:
         return {LOGICAL_OPERATORS["AND"]: [_parse_comparison_condition(filters)]}
     return _parse_logical_condition(filters)
@@ -163,7 +177,51 @@ def _equal(field: str, value: Any) -> dict[str, Any]:
         )
         raise VectorStoreFilterException(msg)
 
+    if isinstance(value, str) and field.startswith("metadata."):
+        return _whole_strings(field, [value])
+
     return {"match": {field: value}}
+
+
+def _whole_strings(field: str, values: list[str]) -> dict[str, Any]:
+    """
+    Creates a filter for a field holding one of the strings whole, however the field is mapped.
+
+    Dynamic mapping indexes a string as analyzed text with an exact `.keyword` sub-field, and a query on the text would
+    also find values that only share words with the string, such as "eng-leads" for "eng", so the sub-field is
+    compared. A field mapped as keyword or date has no such sub-field and is compared itself. A text value too long
+    for the sub-field to hold compares by all its words. The query has the same number of clauses for any number of
+    strings, so long lists stay under the cluster's clause limit.
+
+    Args:
+        field (str): The field to compare.
+        values (list[str]): The strings to compare against.
+
+    Returns:
+        dict[str, Any]: A filter matching documents whose field holds one of the strings.
+    """
+    keyword = f"{field}.keyword"
+    on_field = [{"terms": {field: values}}]
+    on_field += [
+        {"match": {field: {"query": value, "operator": "and", "lenient": True}}}
+        for value in values
+        if len(value) > KEYWORD_IGNORE_ABOVE
+    ]
+    return {
+        "bool": {
+            "should": [
+                {"terms": {keyword: values}},
+                {
+                    "bool": {
+                        "should": on_field,
+                        "must_not": [{"exists": {"field": keyword}}],
+                        "minimum_should_match": 1,
+                    }
+                },
+            ],
+            "minimum_should_match": 1,
+        }
+    }
 
 
 def _greater_than(field: str, value: Any) -> dict[str, Any]:
@@ -284,11 +342,8 @@ def _contains_any(field: str, value: Any) -> dict[str, Any]:
         msg = f"{field}'s value must be a list when using 'contains_any' comparator in Elasticsearch"
         raise VectorStoreFilterException(msg)
 
-    # A `terms` query is not analyzed, so on the default object mapping (string values are
-    # analyzed `text` with a `.keyword` sub-field) it must target `.keyword` to exact-match
-    # string tags/arrays. Mirrors OpenSearch's `_contains_any`.
     if value and all(isinstance(v, str) for v in value):
-        field = f"{field}.keyword"
+        return _whole_strings(field, value)
 
     return {"terms": {field: value}}
 
@@ -330,9 +385,8 @@ def _in(field: str, value: Any) -> dict[str, Any]:
         msg = f"{field}'s value must be a list when using 'in' or 'not in' comparators in Elasticsearch"
         raise VectorStoreFilterException(msg)
 
-    # Same exact-match handling of string values as `_contains_any`.
     if value and all(isinstance(v, str) for v in value):
-        field = f"{field}.keyword"
+        return _whole_strings(field, value)
 
     return {"terms": {field: value}}
 

@@ -56,7 +56,11 @@ class GeminiDocumentEmbedder(DocumentEmbedder):
         super().init_components(connection_manager)
         if self.document_embedder is None:
             self.document_embedder = GeminiEmbedderComponent(
-                connection=self.connection, model=self.model, client=self.client, input_type=self.input_type
+                connection=self.connection,
+                model=self.model,
+                client=self.client,
+                input_type=self.input_type,
+                **self.document_text_params,
             )
 
 

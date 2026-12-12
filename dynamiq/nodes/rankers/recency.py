@@ -210,7 +210,7 @@ class TimeWeightedDocumentRanker(Node):
             date_format (str): The format of the date string (default: "%d %B, %Y").
 
         Returns:
-            list[Document]: List of candidates with adjusted scores, sorted by the new scores.
+            list[Document]: Copies of the candidates with adjusted scores, sorted by the new scores.
 
         Example:
 
@@ -229,6 +229,8 @@ class TimeWeightedDocumentRanker(Node):
         # unscored ones are ordered among themselves by recency.
         any_scored = any(candidate.score is not None for candidate in candidates)
         recency: dict[int, float] = {}
+        # Copies, so the caller's documents keep their own scores.
+        candidates = [candidate.model_copy() for candidate in candidates]
         for candidate in candidates:
             if candidate.metadata and (date := candidate.metadata.get(date_field)):
                 days = TimeWeightedDocumentRanker.date_to_days(
