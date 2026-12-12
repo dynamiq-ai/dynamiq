@@ -3,13 +3,16 @@ from unittest.mock import MagicMock, patch
 import pytest
 from pydantic import ValidationError
 
+from dynamiq import Workflow
 from dynamiq.components.retrievers.pgvector import PGVectorDocumentRetriever as PGVectorDocumentRetrieverComponent
+from dynamiq.connections import PostgreSQL
 from dynamiq.connections.managers import ConnectionManager
+from dynamiq.flows import Flow
 from dynamiq.nodes.retrievers.base import RetrieverInputSchema
 from dynamiq.nodes.retrievers.pgvector import PGVectorDocumentRetriever
 from dynamiq.runnables import RunnableConfig
 from dynamiq.storages.vector import PGVectorStore
-from dynamiq.storages.vector.pgvector.pgvector import PGVectorVectorFunction
+from dynamiq.storages.vector.pgvector.pgvector import PGVectorIndexMethod, PGVectorVectorFunction
 
 
 @pytest.fixture
@@ -187,3 +190,22 @@ def test_execute_with_default_filters_and_top_k(pgvector_document_retriever):
     )
 
     assert result == {"documents": mock_output["documents"]}
+
+
+def test_language_and_index_method_reach_the_store_and_survive_a_yaml_round_trip(tmp_path):
+    retriever = PGVectorDocumentRetriever(
+        id="retriever",
+        connection=PostgreSQL(host="db", user="u", password="p", database="d"),
+        table_name="docs",
+        dimension=2,
+        language="german",
+        index_method=PGVectorIndexMethod.HNSW,
+    )
+    yaml_path = tmp_path / "workflow.yaml"
+    Workflow(flow=Flow(nodes=[retriever])).to_yaml_file(yaml_path)
+    loaded = Workflow.from_yaml_file(str(yaml_path), init_components=True).flow.nodes[0]
+
+    for node in (retriever, loaded):
+        # The language stems keyword queries, and the index method picks the search parameter set per query.
+        assert node.vector_store.language == "german"
+        assert node.vector_store.index_method == PGVectorIndexMethod.HNSW

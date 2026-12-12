@@ -13,10 +13,12 @@ DEFAULT_TOP_LEVEL_FIELDS = frozenset({"id", "content", "embedding", "metadata"})
 
 PYTHON_TO_PGVECTOR_DATA_TYPE = {
     str: "text",
-    int: "int",
-    float: "float",
+    int: "numeric",
+    float: "numeric",
     bool: "bool",
 }
+# The text of a JSON number, or of a string holding one, which a cast to numeric accepts.
+NUMERIC_TEXT_PATTERN = "^[[:space:]]*[-+]?([0-9]+[.]?[0-9]*|[.][0-9]+)([eE][-+]?[0-9]+)?[[:space:]]*$"
 
 
 def _convert_filters_to_query(
@@ -182,7 +184,7 @@ def _parse_comparison_condition(condition: dict[str, Any]) -> tuple[str, list[An
 def _parse_metadata_fields_in_metadata(field: str, value: Any) -> str:
     """
     Parses metadata fields by using the ->> operator to access keys in the metadata JSONB field
-    and casting them to the correct type.
+    and casting them to the correct type: text, bool, or numeric for both int and float values.
 
     Args:
         field (str): The field name.
@@ -205,7 +207,11 @@ def _parse_metadata_fields_in_metadata(field: str, value: Any) -> str:
     else:
         type_value = PYTHON_TO_PGVECTOR_DATA_TYPE.get(type(value))
 
-    if type_value:
+    if type_value == "numeric":
+        # An int value and a float value compare alike against stored ints and floats, and a stored value that is no
+        # number, such as a bool or a word, compares as NULL rather than failing the whole query on the cast.
+        field = f"(CASE WHEN ({field}) ~ '{NUMERIC_TEXT_PATTERN}' THEN {field} END)::numeric"
+    elif type_value:
         field = f"({field})::{type_value}"
 
     return field

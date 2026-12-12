@@ -4,9 +4,12 @@ from unittest.mock import MagicMock
 
 import numpy as np
 import pytest
+from psycopg import errors as psycopg_errors
 
 from dynamiq.storages.vector import PGVectorStore
 from dynamiq.storages.vector.pgvector.pgvector import PGVectorIndexMethod, PGVectorVectorFunction
+from dynamiq.types import Document
+from dynamiq.types.dry_run import DryRunConfig
 
 
 def test_stores_sharing_a_connection_register_the_vector_types_once(monkeypatch):
@@ -57,10 +60,10 @@ def test_searches_sharing_a_connection_each_query_with_their_own_index_setting(m
     assert queried == [200, 40]  # HNSW returns at most ef_search rows, so 40 would cut the first search short
 
 
-def _store_capturing_sql(monkeypatch):
+def _store_capturing_sql(monkeypatch, **store_params):
     monkeypatch.setattr("dynamiq.storages.vector.pgvector.pgvector.register_vector", lambda conn: None)
     connection = MagicMock(closed=False)
-    store = PGVectorStore(client=connection, table_name="docs", dimension=2)
+    store = PGVectorStore(client=connection, table_name="docs", dimension=2, **store_params)
     cursor = connection.cursor.return_value.__enter__.return_value
     cursor.reset_mock()  # drop the table check the constructor ran
     cursor.fetchall.return_value = []
@@ -106,6 +109,78 @@ def test_embedding_retrieval_rejects_non_numeric_embedding(monkeypatch, element)
     cursor.execute.assert_not_called()
 
 
+def test_keyword_search_uses_the_store_language_and_binds_the_query(monkeypatch):
+    store, cursor = _store_capturing_sql(monkeypatch, language="german")
+
+    store._keyword_retrieval("Die Katzen schlafen im Garten")
+
+    sql = cursor.execute.call_args.args[0].as_string(None)
+    assert "plainto_tsquery('german', %s)" in sql
+    assert cursor.execute.call_args.args[1] == ("Die Katzen schlafen im Garten",)
+
+
+def test_hybrid_retrieval_limits_each_search_to_its_best_ranked_rows(monkeypatch):
+    store, cursor = _store_capturing_sql(monkeypatch)
+
+    store._hybrid_retrieval("q", [0.1, 0.2], alpha=0.5, top_k=5)
+
+    sql = " ".join(cursor.execute.call_args.args[0].as_string(None).split())
+    # A LIMIT without ORDER BY keeps arbitrary rows of a search, not its best-ranked ones.
+    assert "ORDER BY rank, id LIMIT 50 ), keyword_search AS (" in sql
+    assert "ORDER BY rank, id LIMIT 50 ) SELECT" in sql
+
+
+@pytest.mark.parametrize(
+    "query",
+    ["What was the YoY % change in revenue?", "cats %s", "cats %% garden", "cats %(x)s", "O'Reilly's \"cats\" \\'"],
+)
+@pytest.mark.parametrize("filters", [None, {"field": "topic", "operator": "==", "value": "x"}], ids=["", "filtered"])
+def test_hybrid_retrieval_binds_the_query_text_as_a_parameter(monkeypatch, query, filters):
+    store, cursor = _store_capturing_sql(monkeypatch)
+
+    store._hybrid_retrieval(query, [0.1, 0.2], alpha=0.5, filters=filters)
+
+    sql = cursor.execute.call_args.args[0].as_string(None)
+    params = cursor.execute.call_args.args[1]
+    # psycopg reads a % in the SQL text as a placeholder, so the query text inlined there failed the whole query.
+    assert "%" not in sql.replace("%s", "")
+    assert sql.count("%s") == len(params)
+    # The semantic search's filter values come first, then the query text, then the keyword search's filter values.
+    filter_values = ("x",) if filters else ()
+    assert params == (*filter_values, query, *filter_values)
+
+
+def test_write_documents_rejects_a_document_without_embedding(monkeypatch):
+    store, cursor = _store_capturing_sql(monkeypatch)
+    documents = [Document(id="a", content="x", embedding=[0.1, 0.2]), Document(id="b", content="y")]
+
+    with pytest.raises(ValueError, match=r"\['b'\] have no embedding"):
+        store.write_documents(documents)
+    cursor.executemany.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "retrieve",
+    [
+        lambda s, f: s._embedding_retrieval([0.1, 0.2], filters=f),
+        lambda s, f: s._hybrid_retrieval("q", [0.1, 0.2], alpha=0.5, filters=f),
+    ],
+    ids=["semantic", "hybrid"],
+)
+@pytest.mark.parametrize("filters", [None, {"field": "topic", "operator": "==", "value": "x"}], ids=["", "filtered"])
+def test_vector_ranking_leaves_out_rows_without_embedding(monkeypatch, retrieve, filters):
+    store, cursor = _store_capturing_sql(monkeypatch)
+
+    retrieve(store, filters)
+
+    sql = " ".join(cursor.execute.call_args.args[0].as_string(None).split())
+    # Rows written without an embedding score NULL, which ORDER BY score DESC put first.
+    expected = 'FROM "public"."docs" WHERE "embedding" IS NOT NULL'
+    if filters:
+        expected += " AND (metadata->>'topic')::text = %s"
+    assert expected in sql
+
+
 def test_a_store_reconnects_through_its_connection_keeping_its_tls(monkeypatch):
     from dynamiq.connections import PostgreSQL
     from dynamiq.connections.connections import PostgreSQLSSL
@@ -123,3 +198,63 @@ def test_a_store_reconnects_through_its_connection_keeping_its_tls(monkeypatch):
     with store._get_connection() as conn:
         assert conn is second
     assert connect.call_count == 2
+
+
+def _store_created_in_schema(monkeypatch, schema_exists, schema_holds_other_tables=False):
+    """A store that created its table in schema "kb", on a connection answering the way a server would."""
+    monkeypatch.setattr("dynamiq.storages.vector.pgvector.pgvector.register_vector", lambda conn: None)
+    connection = MagicMock(closed=False)
+    cursor = connection.cursor.return_value.__enter__.return_value
+    executed = []
+
+    def execute(query, params=None):
+        sql = query.as_string(None)
+        executed.append(sql)
+        if "DROP SCHEMA" in sql and schema_holds_other_tables and "CASCADE" not in sql:
+            raise psycopg_errors.DependentObjectsStillExist("cannot drop schema kb because other objects depend on it")
+        cursor.fetchone.return_value = {"exists": schema_exists and "schemata" in sql}
+        return cursor
+
+    cursor.execute.side_effect = execute
+    store = PGVectorStore(client=connection, schema_name="kb", table_name="docs", dimension=2, create_if_not_exist=True)
+    executed.clear()
+    return store, executed
+
+
+def test_dry_run_cleanup_keeps_an_existing_schema_and_its_other_tables(monkeypatch):
+    store, executed = _store_created_in_schema(monkeypatch, schema_exists=True)
+
+    store.dry_run_cleanup(DryRunConfig())
+
+    assert any('DROP TABLE IF EXISTS "kb"."docs"' in sql for sql in executed)
+    assert not any("DROP SCHEMA" in sql for sql in executed)
+
+
+def test_delete_collection_drops_a_schema_it_created_without_cascade(monkeypatch):
+    store, executed = _store_created_in_schema(monkeypatch, schema_exists=False)
+
+    store.delete_collection()
+
+    drops = [sql for sql in executed if "DROP SCHEMA" in sql]
+    assert len(drops) == 1
+    assert "CASCADE" not in drops[0]
+
+
+def test_delete_collection_keeps_a_created_schema_that_now_holds_other_tables(monkeypatch):
+    store, executed = _store_created_in_schema(monkeypatch, schema_exists=False, schema_holds_other_tables=True)
+
+    store.delete_collection()
+
+    assert any('DROP TABLE IF EXISTS "kb"."docs"' in sql for sql in executed)
+    assert not any("CASCADE" in sql for sql in executed)
+
+
+def test_derived_vector_index_name_stays_the_one_earlier_versions_created(monkeypatch):
+    # Another name would make create_if_not_exist build a second index on the same column of every existing table.
+    monkeypatch.setattr("dynamiq.storages.vector.pgvector.pgvector.register_vector", lambda conn: None)
+
+    store = PGVectorStore(
+        client=MagicMock(closed=False), table_name="docs", dimension=2, index_method=PGVectorIndexMethod.HNSW
+    )
+
+    assert store.index_name == "docs_PGVectorIndexMethod.HNSW_index"

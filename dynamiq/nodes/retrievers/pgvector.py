@@ -1,5 +1,7 @@
 from typing import Any
 
+from pydantic import field_validator
+
 from dynamiq.components.retrievers.pgvector import PGVectorDocumentRetriever as PGVectorDocumentRetrieverComponent
 from dynamiq.connections import PostgreSQL
 from dynamiq.connections.managers import ConnectionManager
@@ -8,6 +10,7 @@ from dynamiq.nodes.retrievers.base import Retriever, RetrieverInputSchema
 from dynamiq.runnables import RunnableConfig
 from dynamiq.storages.vector import PGVectorStore
 from dynamiq.storages.vector.pgvector.pgvector import PGVectorStoreParams, PGVectorStoreRetrieverParams
+from dynamiq.storages.vector.utils import merge_filters
 from dynamiq.types.cancellation import check_cancellation
 
 
@@ -33,6 +36,18 @@ class PGVectorDocumentRetriever(Retriever, PGVectorStoreRetrieverParams):
 
     name: str = "pgvector-document-retriever"
     connection: PostgreSQL | None = None
+    # The node's other bases default this to "default", but an index name is unique in its schema, so a second
+    # table's vector index was never created. Left unset, the store names the index after its table.
+    index_name: str | None = None
+
+    @field_validator("index_name", mode="before")
+    @classmethod
+    def ignore_saved_default_index_name(cls, value: str | None) -> str | None:
+        """Read the "default" that workflows saved as unset.
+
+        No index has that name: the node passed the store no index method, so the store built no vector index.
+        """
+        return None if value == "default" else value
     vector_store: PGVectorStore | None = None
     document_retriever: PGVectorDocumentRetrieverComponent | None = None
 
@@ -105,7 +120,7 @@ class PGVectorDocumentRetriever(Retriever, PGVectorStoreRetrieverParams):
         query_embedding = input_data.embedding
         content_key = input_data.content_key
         embedding_key = input_data.embedding_key
-        filters = input_data.filters or self.filters
+        filters = merge_filters(self.filters, input_data.filters)
         top_k = input_data.top_k or self.top_k
         similarity_threshold = (
             input_data.similarity_threshold

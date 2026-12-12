@@ -1,5 +1,7 @@
 from unittest.mock import MagicMock
 
+import pytest
+
 from dynamiq.evaluations.metrics import ContextPrecisionEvaluator
 
 
@@ -187,3 +189,33 @@ def test_context_precision_evaluator_single_list_of_contexts(openai_node):
     result = output.results[0]
     assert abs(result.score - expected_final_score) < 0.01, f"Expected {expected_final_score}, got {result.score}"
     assert result.reasoning.strip() != "", "Reasoning should not be empty"
+
+
+@pytest.mark.parametrize(
+    ("verdict", "expected_score"),
+    [
+        ("1.0", 1.0),
+        ("yes", 1.0),
+        ("True", 1.0),
+        (1, 1.0),
+        (True, 1.0),
+        ("0.0", 0.0),
+        ("No", 0.0),
+        (0, 0.0),
+        (2, 0.0),
+        ("maybe", 0.0),
+    ],
+)
+def test_context_precision_reads_verdict_values(openai_node, llm_replies, verdict, expected_score):
+    llm_replies(
+        {"verdict": verdict, "reason": "The context names the capital."},
+        {"verdict": verdict, "reason": "The context names the capital."},
+    )
+
+    result = ContextPrecisionEvaluator(llm=openai_node).run(
+        questions=["What is the capital of France?"],
+        answers=["Paris."],
+        contexts_list=[["Paris is the capital of France.", "France's capital is Paris."]],
+    )
+
+    assert result.results[0].score == expected_score

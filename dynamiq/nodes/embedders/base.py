@@ -26,11 +26,25 @@ class DocumentEmbedderInputSchema(BaseModel):
 class DocumentEmbedder(ConnectionNode):
     group: Literal[NodeGroup.EMBEDDERS] = NodeGroup.EMBEDDERS
     document_embedder: BaseEmbedder | None = None
+    meta_fields_to_embed: list[str] = Field(
+        default_factory=list,
+        description="Metadata fields whose values are prepended to the content before embedding, e.g. ['title'] or "
+        "a heading path; improves retrieval when chunks lack document context. Missing or empty values are skipped.",
+    )
+    embedding_separator: str = Field(
+        default="\n",
+        description="Separator placed between each metadata value from meta_fields_to_embed and the content.",
+    )
     input_schema: ClassVar[type[DocumentEmbedderInputSchema]] = DocumentEmbedderInputSchema
 
     @property
     def to_dict_exclude_params(self):
         return super().to_dict_exclude_params | {"document_embedder": True}
+
+    @property
+    def document_text_params(self) -> dict:
+        """Parameters that shape the text embedded for each document, for the provider's embedder component."""
+        return {"meta_fields_to_embed": self.meta_fields_to_embed, "embedding_separator": self.embedding_separator}
 
     def execute(self, input_data: DocumentEmbedderInputSchema, config: RunnableConfig = None, **kwargs):
         """

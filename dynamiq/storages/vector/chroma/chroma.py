@@ -6,7 +6,9 @@ from chromadb.errors import ChromaError, NotFoundError
 from dynamiq.connections import Chroma
 from dynamiq.nodes.dry_run import DryRunMixin
 from dynamiq.storages.vector.base import BaseVectorStore
-from dynamiq.storages.vector.exceptions import VectorStoreException
+from dynamiq.storages.vector.exceptions import VectorStoreDuplicateDocumentException, VectorStoreException
+from dynamiq.storages.vector.policies import DuplicatePolicy
+from dynamiq.storages.vector.utils import raise_for_documents_without_embedding
 from dynamiq.types import Document
 from dynamiq.types.dry_run import DryRunConfig
 from dynamiq.utils.logger import logger
@@ -29,6 +31,11 @@ CHROMA_OPERATOR_MAPPING = {
     # given values) — the union/membership check Chroma can express.
     "contains_any": "$in",
 }
+# Documents written in one add or upsert call.
+WRITE_BATCH_SIZE = 100
+METADATA_FIELD_PREFIX = "metadata."
+# The filter field _normalize_filters reads as the document ids rather than a metadata key.
+DOCUMENT_IDS_FIELD = "metadata.id"
 
 
 def _embedding_to_list(embedding: Any) -> list[float]:
@@ -96,18 +103,25 @@ class ChromaVectorStore(BaseVectorStore, DryRunMixin):
         """
         return self._collection.count()
 
-    def write_documents(self, documents: list[Document]) -> int:
+    def write_documents(self, documents: list[Document], policy: DuplicatePolicy = DuplicatePolicy.OVERWRITE) -> int:
         """
-        Write (or overwrite) documents into the store.
+        Write (or overwrite) documents into the store, in batches of WRITE_BATCH_SIZE.
 
-        This method processes a list of documents and writes them into the vector store.
+        A document whose id the collection already holds is handled by the policy:
+        - `OVERWRITE` (default) and `NONE`: its content, embedding and metadata are replaced.
+        - `SKIP`: it is kept and the new document is not written.
+        - `FAIL`: nothing is written and an error is raised.
+        When the documents repeat an id, the last of them is written, or the first with `SKIP` and `FAIL`.
 
         Args:
             documents (list[Document]): A list of Document objects to be written into the document
                 store.
+            policy (DuplicatePolicy): How to handle documents whose ids already exist. Defaults to OVERWRITE.
 
         Raises:
-            ValueError: If an item in the documents list is not an instance of the Document class.
+            ValueError: If an item in the documents list is not an instance of the Document class, or a document has
+                no embedding.
+            VectorStoreDuplicateDocumentException: If the policy is FAIL and a document already exists.
 
         Returns:
             int: The number of documents successfully written to the document store.
@@ -118,19 +132,73 @@ class ChromaVectorStore(BaseVectorStore, DryRunMixin):
                     "param 'documents' must contain a list of objects of type Document"
                 )
                 raise ValueError(msg)
+        # Without an embedding, chromadb embeds the content with its own default model, which needs onnxruntime and
+        # makes vectors that queries embedded by Dynamiq do not match.
+        raise_for_documents_without_embedding(documents)
 
-            data = {"ids": [doc.id], "documents": [doc.content]}
+        keeps_existing = policy in (DuplicatePolicy.SKIP, DuplicatePolicy.FAIL)
+        # chromadb rejects a call that names an id twice.
+        unique: dict[str, Document] = {}
+        for doc in documents:
+            if keeps_existing:
+                unique.setdefault(doc.id, doc)
+            else:
+                unique[doc.id] = doc
+        documents = list(unique.values())
 
-            if doc.metadata:
-                data["metadatas"] = [doc.metadata]
+        if policy == DuplicatePolicy.FAIL and (existing := self._existing_ids([doc.id for doc in documents])):
+            raise VectorStoreDuplicateDocumentException(
+                f"Documents {existing} already exist in collection '{self.index_name}'."
+            )
 
-            if doc.embedding:
-                data["embeddings"] = [doc.embedding]
+        written = 0
+        for start in range(0, len(documents), WRITE_BATCH_SIZE):
+            batch = documents[start : start + WRITE_BATCH_SIZE]
+            if keeps_existing:
+                # add keeps a record whose id exists, so a document another writer adds meanwhile is not replaced.
+                existing = set(self._existing_ids([doc.id for doc in batch]))
+                batch = [doc for doc in batch if doc.id not in existing]
+                if not batch:
+                    continue
+                self._collection.add(**self._batch_data(batch, [doc.metadata or None for doc in batch]))
+            else:
+                self._collection.upsert(**self._batch_data(batch, self._replacing_metadatas(batch)))
+            self._track_documents([doc.id for doc in batch])
+            written += len(batch)
 
-            self._collection.add(**data)
-            self._track_documents([doc.id])
+        return written
 
-        return len(documents)
+    def _existing_ids(self, ids: list[str]) -> list[str]:
+        """Return the ids the collection already holds."""
+        existing: list[str] = []
+        for start in range(0, len(ids), WRITE_BATCH_SIZE):
+            existing.extend(self._collection.get(ids=ids[start : start + WRITE_BATCH_SIZE], include=[])["ids"])
+        return existing
+
+    def _replacing_metadatas(self, documents: list[Document]) -> list[dict[str, Any] | None]:
+        """Return metadata that replaces, rather than merges into, the metadata of documents that exist.
+
+        upsert merges metadata into an existing record's, as update does, and removes only keys set to None.
+        """
+        existing = self._collection.get(ids=[doc.id for doc in documents], include=["metadatas"])
+        old_metadata_by_id = {_id: (md or {}) for _id, md in zip(existing["ids"], existing["metadatas"])}
+        metadatas: list[dict[str, Any] | None] = []
+        for doc in documents:
+            new_metadata = doc.metadata or {}
+            stale_keys = {key: None for key in old_metadata_by_id.get(doc.id, {}) if key not in new_metadata}
+            # Chroma rejects an empty metadata dict; None writes none.
+            metadatas.append({**stale_keys, **new_metadata} or None)
+        return metadatas
+
+    @staticmethod
+    def _batch_data(documents: list[Document], metadatas: list[dict[str, Any] | None]) -> dict[str, list]:
+        """Return the arguments of an add or upsert call that writes the documents."""
+        return {
+            "ids": [doc.id for doc in documents],
+            "documents": [doc.content for doc in documents],
+            "embeddings": [doc.embedding for doc in documents],
+            "metadatas": metadatas,
+        }
 
     def replace_document_metadata(self, document_ids: str | list[str], metadata: dict[str, Any]) -> None:
         """
@@ -366,13 +434,29 @@ class ChromaVectorStore(BaseVectorStore, DryRunMixin):
         ids = []
         where_document = {}
 
-        if "metadata.id" in processed_filters:
-            ids = processed_filters["metadata.id"].get("$eq", [])
-            del processed_filters["metadata.id"]
+        if DOCUMENT_IDS_FIELD in processed_filters:
+            ids = processed_filters[DOCUMENT_IDS_FIELD].get("$eq", [])
+            del processed_filters[DOCUMENT_IDS_FIELD]
 
         if "content" in processed_filters:
             where_document["$contains"] = processed_filters["content"].get("$eq", "")
             del processed_filters["content"]
+
+        # Filters combined with others arrive as clauses of a top-level $and. Chroma takes the document ids and the
+        # text condition apart from the metadata conditions and ANDs them, so those clauses move there unchanged.
+        if isinstance(processed_filters.get("$and"), list):
+            metadata_clauses = []
+            for clause in processed_filters["$and"]:
+                if set(clause) == {"content"} and "$eq" in clause["content"] and not where_document:
+                    where_document["$contains"] = clause["content"]["$eq"]
+                elif set(clause) == {DOCUMENT_IDS_FIELD} and "$eq" in clause[DOCUMENT_IDS_FIELD] and not ids:
+                    ids = clause[DOCUMENT_IDS_FIELD]["$eq"]
+                else:
+                    metadata_clauses.append(clause)
+            if metadata_clauses:
+                processed_filters["$and"] = metadata_clauses
+            else:
+                del processed_filters["$and"]
 
         where = processed_filters
 
@@ -474,6 +558,9 @@ class ChromaVectorStore(BaseVectorStore, DryRunMixin):
             ChromaVectorStore._process_filter_node(condition)
             for condition in node["conditions"]
         ]
+        # Chroma rejects an $and or $or with fewer than two clauses, and one clause means the same on its own.
+        if operator in ("and", "or") and len(conditions) == 1:
+            return conditions[0]
         return {f"${operator}": conditions}
 
     @staticmethod
@@ -493,6 +580,10 @@ class ChromaVectorStore(BaseVectorStore, DryRunMixin):
         field = node["field"]
         operator = node["operator"]
         value = node["value"]
+
+        # Chroma stores metadata keys without the "metadata." prefix that filters of other stores accept.
+        if field.startswith(METADATA_FIELD_PREFIX) and field != DOCUMENT_IDS_FIELD:
+            field = field.removeprefix(METADATA_FIELD_PREFIX)
 
         chroma_operator = CHROMA_OPERATOR_MAPPING.get(operator)
 

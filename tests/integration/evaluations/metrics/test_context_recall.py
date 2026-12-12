@@ -215,3 +215,34 @@ def test_context_recall_evaluator_with_list_of_lists_of_contexts(openai_node):
     for result, expected in zip(results, expected_scores):
         assert abs(result.score - expected) < 0.01, f"Expected {expected}, got {result.score}"
         assert result.reasoning.strip() != "", "Reasoning should not be empty"
+
+
+def test_context_recall_reads_verdict_values_per_sample(openai_node, llm_replies):
+    llm_replies(
+        {
+            "classifications": [
+                {"statement": "Paris is the capital of France.", "reason": "Stated.", "attributed": 1},
+                {"statement": "Paris has ten million people.", "reason": "Not stated.", "attributed": "no"},
+            ]
+        },
+        {"classifications": [{"statement": "Berlin is in Germany.", "reason": "Stated.", "attributed": "yes"}]},
+        {
+            "classifications": [
+                {"statement": "Rome is in Italy.", "reason": "Stated.", "attributed": "1.0"},
+                {"statement": "Rome is in Spain.", "reason": "Contradicted.", "attributed": "False"},
+                {"statement": "Rome is old.", "reason": "Unclear.", "attributed": "partially"},
+            ]
+        },
+    )
+
+    result = ContextRecallEvaluator(llm=openai_node).run(
+        questions=["What is Paris?", "Where is Berlin?", "Where is Rome?"],
+        contexts=["Paris is the capital of France.", "Berlin is in Germany.", "Rome is in Italy."],
+        answers=[
+            "Paris is the capital of France with ten million people.",
+            "Berlin is in Germany.",
+            "Rome is an old city in Italy, not in Spain.",
+        ],
+    )
+
+    assert [sample.score for sample in result.results] == [0.5, 1.0, 0.33]

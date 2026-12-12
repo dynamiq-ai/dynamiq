@@ -65,3 +65,61 @@ def test_html_splitters_name_their_extra_without_beautifulsoup(splitter_class, m
 
     with pytest.raises(OptionalDependencyError, match=rf'{splitter_class.__name__} needs .*"dynamiq\[files\]"'):
         splitter.execute(splitter.input_schema(documents=[Document(content="<h1>Title</h1>")]))
+
+
+def _split_html(splitter_class, text, **splitter_kwargs):
+    splitter = splitter_class(**splitter_kwargs)
+    splitter.init_components()
+    return splitter.execute(splitter.input_schema(documents=[Document(content=text)]))["documents"]
+
+
+PAGE_WITH_SCRIPTS = """<!DOCTYPE html><html><head><title>Docs</title><style>body{color:red}</style></head>
+<body>
+<h1>Billing <small>v2</small></h1>
+<p>Refunds are <b>issued</b> within <a href="/x">14 days</a>.</p>
+<script>window.dataLayer=[];function gtag(){dataLayer.push(arguments)}</script>
+<!-- TODO remove legacy pricing -->
+<noscript>Enable JS</noscript>
+<template><p>Template row</p></template>
+<style>.price{font-weight:bold}</style>
+<h2>Price list</h2>
+<table><tr><th>Plan</th><th>Price</th></tr><tr><td>Pro</td><td>$20</td></tr></table>
+</body></html>"""
+
+
+@pytest.mark.parametrize("splitter_class", [HTMLHeaderSplitter, HTMLSectionSplitter])
+def test_html_splitters_leave_out_scripts_styles_and_comments(splitter_class):
+    chunks = _split_html(splitter_class, PAGE_WITH_SCRIPTS)
+
+    joined = "\n".join(chunk.content for chunk in chunks)
+    for hidden_text in (
+        "dataLayer",
+        "color:red",
+        "font-weight",
+        "TODO remove legacy pricing",
+        "Enable JS",
+        "Template row",
+    ):
+        assert hidden_text not in joined
+    assert [chunk.content for chunk in chunks] == ["Refunds are issued within 14 days.", "Plan\nPrice\nPro\n$20"]
+    assert chunks[0].metadata["h1"] == "Billing v2"
+    assert chunks[1].metadata["h2"] == "Price list"
+
+
+@pytest.mark.parametrize("splitter_class", [HTMLHeaderSplitter, HTMLSectionSplitter])
+def test_html_splitters_return_each_block_element_as_one_chunk(splitter_class):
+    text = "<h1>T</h1><p>Refunds are <b>issued</b> within 14 days.</p><ul><li>One <em>item</em></li><li>Two</li></ul>"
+
+    chunks = _split_html(splitter_class, text, return_each_element=True)
+
+    assert [chunk.content for chunk in chunks] == ["Refunds are issued within 14 days.", "One item", "Two"]
+    assert all(chunk.metadata["h1"] == "T" for chunk in chunks)
+
+
+@pytest.mark.parametrize("splitter_class", [HTMLHeaderSplitter, HTMLSectionSplitter])
+def test_html_splitters_keep_line_breaks(splitter_class):
+    text = "<h1>Setup</h1><p>First line<br>Second line</p><pre>pip install dynamiq\n    --upgrade</pre>"
+
+    chunks = _split_html(splitter_class, text)
+
+    assert [chunk.content for chunk in chunks] == ["First line\nSecond line\npip install dynamiq\n    --upgrade"]

@@ -137,7 +137,7 @@ def test_auto_splitter_refines_oversized_markdown_sections_and_preserves_source_
 def test_auto_splitter_maps_repeated_structured_sections_to_monotonic_source_offsets():
     repeated_body = " ".join(["same-section-content"] * 8)
     source_text = f"# First\n{repeated_body}\n# Second\n{repeated_body}"
-    splitter = AutoSplitter(chunk_size=45, chunk_overlap=0)
+    splitter = AutoSplitter(chunk_size=45, chunk_overlap=0, markdown_strip_headers=True)
     splitter.init_components()
 
     chunks = splitter.execute(
@@ -191,7 +191,7 @@ def test_auto_splitter_splits_markdown_with_long_runs_of_whitespace_only_lines()
 def test_auto_splitter_maps_oversized_sections_with_whitespace_only_lines_to_source_offsets():
     paragraphs = [f"paragraph-{index} " + " ".join(["filler"] * 4) for index in range(6)]
     source_text = "# Title\n\n" + ("\n\n" + " \n" * 40).join(paragraphs)
-    splitter = AutoSplitter(chunk_size=45, chunk_overlap=0)
+    splitter = AutoSplitter(chunk_size=45, chunk_overlap=0, markdown_strip_headers=True)
     splitter.init_components()
 
     chunks = splitter.execute(
@@ -361,3 +361,162 @@ def test_text_converter_to_auto_splitter_workflow_pipeline(tmp_path):
     assert len(documents) == 2
     assert documents[0]["metadata"]["splitter_strategy"] == "markdown_header"
     assert documents[0]["metadata"]["file_path"] == str(source)
+
+
+def _split_with_auto_splitter(content, metadata=None, **splitter_kwargs):
+    splitter = AutoSplitter(**splitter_kwargs)
+    splitter.init_components()
+    document = Document(content=content, metadata=metadata)
+    return splitter.execute(splitter.input_schema(documents=[document]))["documents"]
+
+
+PROSE_WITH_ANGLE_BRACKETS = (
+    "Release notes. The <div> wrapper was removed from the widget.\n"
+    "Configure the path as <install_dir>/bin and set <user> to your login.\n"
+    "Results: effect was significant (0.01 < p < 0.05) for x<y and y>z cases."
+)
+
+
+@pytest.mark.parametrize(
+    "metadata",
+    [
+        {"file_path": "/data/notes.pdf"},
+        {"file_path": "/data/deck.pptx"},
+        {"file_path": "/data/terms.docx"},
+        {"file_path": "/data/rates.xlsx"},
+        {"filename": "notes.pdf", "extension": "pdf", "source_file_type": "pdf"},
+        None,
+    ],
+)
+def test_auto_splitter_keeps_angle_bracketed_prose(metadata):
+    chunks = _split_with_auto_splitter(PROSE_WITH_ANGLE_BRACKETS, metadata)
+
+    joined = " ".join(chunk.content for chunk in chunks)
+    assert set(PROSE_WITH_ANGLE_BRACKETS.split()) <= set(joined.split())
+    assert all(chunk.metadata["splitter_strategy"] != "html_section" for chunk in chunks)
+
+
+def test_auto_splitter_keeps_placeholders_in_text_with_html_blocks():
+    content = (
+        "<p>Open the console.</p>\n"
+        "<p>Run login as <user> in <install_dir>.</p>\n"
+        "<div>Then check that x<y and y>z.</div>"
+    )
+
+    chunks = _split_with_auto_splitter(content)
+
+    joined = " ".join(chunk.content for chunk in chunks)
+    assert all(token in joined for token in ("<user>", "<install_dir>", "x<y", "y>z"))
+
+
+@pytest.mark.parametrize("file_path", ["/data/terms.pdf", "/data/deck.pptx"])
+def test_auto_splitter_keeps_hash_lines_of_plain_text_sources_in_content(file_path):
+    content = "Licensing terms\n\nPlans are priced per seat.\n\n# of seats is counted monthly.\n\nRefunds are prorated."
+
+    chunks = _split_with_auto_splitter(content, {"file_path": file_path})
+
+    assert any("# of seats is counted monthly." in chunk.content for chunk in chunks)
+    assert all(chunk.metadata["splitter_strategy"] == "recursive_character" for chunk in chunks)
+
+
+def test_auto_splitter_does_not_parse_html_snippets_of_office_documents():
+    content = (
+        '# Templates\n\nWrap the page in <div class="page">...</div>, the title in <h1>...</h1> and each '
+        "paragraph in <p>...</p>, then list items as <ul><li>one</li><li>two</li></ul>."
+    )
+
+    chunks = _split_with_auto_splitter(content, {"file_path": "/data/style_guide.docx"})
+
+    assert all(chunk.metadata["splitter_strategy"] == "markdown_header" for chunk in chunks)
+    assert '<div class="page">...</div>' in " ".join(chunk.content for chunk in chunks)
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        "<!DOCTYPE html><html><body><h1>Billing</h1><p>Refunds are issued within 14 days.</p></body></html>",
+        "<h1>Billing</h1><p>Refunds are issued within 14 days.</p><p>Invoices are monthly.</p>",
+    ],
+)
+def test_auto_splitter_still_routes_html_documents_to_the_html_splitter(content):
+    chunks = _split_with_auto_splitter(content)
+
+    assert chunks
+    assert all(chunk.metadata["splitter_strategy"] == "html_section" for chunk in chunks)
+    assert chunks[0].metadata["h1"] == "Billing"
+    assert "Refunds are issued within 14 days." in chunks[0].content
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        "# Appendix",
+        "# Overview\n\n# Pricing\n\nPlans are priced per seat.",
+        "Intro text.\n\n## Empty section\n\n# Next part\n\nBody text.",
+    ],
+)
+def test_auto_splitter_does_not_drop_markdown_headings_it_cannot_place(content):
+    chunks = _split_with_auto_splitter(content, {"file_path": "/data/notes.md"})
+
+    placed = " ".join(
+        [chunk.content for chunk in chunks]
+        + [str(value) for chunk in chunks for key, value in chunk.metadata.items() if key in {"h1", "h2"}]
+    )
+    assert set(content.replace("#", " ").split()) <= set(placed.split())
+
+
+@pytest.mark.parametrize(
+    "metadata,expected_strategy",
+    [
+        # As MultiFileTypeConverter stamps the output of each converter.
+        (
+            {"file_path": "a.pdf", "extension": "pdf", "file_type": "text", "source_file_type": "pdf"},
+            "recursive_character",
+        ),
+        (
+            {"file_path": "a.pptx", "extension": "pptx", "file_type": "text", "source_file_type": "presentation"},
+            "recursive_character",
+        ),
+        (
+            {"file_path": "a.docx", "extension": "docx", "file_type": "markdown", "source_file_type": "document"},
+            "markdown_header",
+        ),
+        (
+            {"file_path": "a.xlsx", "extension": "xlsx", "file_type": "markdown", "source_file_type": "spreadsheet"},
+            "markdown_header",
+        ),
+        (
+            {"file_path": "a.md", "extension": "md", "file_type": "markdown", "source_file_type": "markdown"},
+            "markdown_header",
+        ),
+        (
+            {"file_path": "a.html", "extension": "html", "file_type": "markdown", "source_file_type": "html"},
+            "markdown_header",
+        ),
+        # As the individual converters stamp it: only the file path. Textract, Unstructured and the LLM converters
+        # write PDF and slide text as Markdown, so headings in it still split the text.
+        ({"file_path": "a.pdf"}, "markdown_header"),
+        ({"file_path": "a.pptx"}, "markdown_header"),
+        ({"file_path": "a.docx"}, "markdown_header"),
+        ({"file_path": "a.xlsx"}, "markdown_header"),
+        ({"file_path": "a.md"}, "markdown_header"),
+        ({"file_path": "a.html"}, "markdown_header"),
+    ],
+)
+def test_auto_splitter_routes_converter_output_by_source_metadata(metadata, expected_strategy):
+    content = "## Summary\n\nThe <div> wrapper and <user> placeholder stay.\n\n## Details\n\nRefunds take 14 days."
+
+    chunks = _split_with_auto_splitter(content, metadata)
+
+    assert {chunk.metadata["splitter_strategy"] for chunk in chunks} == {expected_strategy}
+    joined = " ".join(chunk.content for chunk in chunks)
+    assert "<div>" in joined and "<user>" in joined
+
+
+def test_auto_splitter_keeps_markdown_structure_when_a_stripped_section_is_empty():
+    content = "# Title\n\n## A\n\nalpha\n\n## B\n\n## C\n\ngamma\n\n## References\n"
+
+    chunks = _split_with_auto_splitter(content, {"file_path": "/data/notes.md"}, markdown_strip_headers=True)
+
+    assert {chunk.metadata["splitter_strategy"] for chunk in chunks} == {"markdown_header"}
+    assert [(chunk.content, chunk.metadata.get("h2")) for chunk in chunks] == [("alpha", "A"), ("gamma", "C")]

@@ -26,6 +26,7 @@ from dynamiq.storages.vector.qdrant.converters import (
     convert_qdrant_point_to_dynamiq_document,
 )
 from dynamiq.storages.vector.qdrant.filters import convert_filters_to_qdrant
+from dynamiq.storages.vector.utils import raise_for_documents_without_embedding
 from dynamiq.types import Document
 from dynamiq.types.dry_run import DryRunConfig
 
@@ -373,6 +374,9 @@ class QdrantVectorStore(BaseVectorStore, DryRunMixin):
 
         Returns:
             The number of documents written to the document store.
+
+        Raises:
+            ValueError: If an element is not a Document or a document has no embedding.
         """
         if not self._collection_exists(self.index_name):
             if self.create_if_not_exist:
@@ -393,6 +397,7 @@ class QdrantVectorStore(BaseVectorStore, DryRunMixin):
             if not isinstance(doc, Document):
                 msg = f"DocumentStore.write_documents() expects a list of Documents but got an element of {type(doc)}."
                 raise ValueError(msg)
+        raise_for_documents_without_embedding(documents)
 
         if len(documents) == 0:
             logger.warning("Calling QdrantDocumentStore.write_documents() with empty list")

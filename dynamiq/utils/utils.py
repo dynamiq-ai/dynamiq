@@ -9,12 +9,16 @@ from enum import Enum
 from io import BytesIO
 from json import JSONEncoder, loads
 from types import NoneType, UnionType
-from typing import Any, Union, get_args, get_origin
+from typing import TYPE_CHECKING, Any, Union, get_args, get_origin
 from uuid import UUID, uuid4
 
 from pydantic import BaseModel, PydanticUserError, RootModel
 
 from dynamiq.utils.files import DiskFile
+from dynamiq.utils.litellm import get_default_encoding
+
+if TYPE_CHECKING:
+    import tiktoken
 
 TRUNCATE_EMBEDDINGS_LIMIT = 20
 TRUNCATE_LIST_LIMIT = 50
@@ -25,6 +29,8 @@ class UntruncatedList(list):
 
 
 CHARS_PER_TOKEN = 4
+# OpenAI's embedding models take at most 8191 tokens per input.
+EMBEDDING_MAX_INPUT_TOKENS = 8191
 
 # Values for these keys are credentials; traces and logs must not persist them in cleartext.
 TRACING_REDACTED_KEYS = frozenset({"mcp_http_headers"})
@@ -66,45 +72,105 @@ class TruncationMethod(str, Enum):
 
 def truncate_text_for_embedding(
     text: str,
-    max_tokens: int = 8192,
+    max_tokens: int = EMBEDDING_MAX_INPUT_TOKENS,
     truncation_method: TruncationMethod | str = TruncationMethod.MIDDLE,
     truncation_message: str = "...[truncated for embedding]...",
 ) -> str:
     """
     Truncate text for embedding models to prevent token limit exceeded errors.
 
+    Tokens are counted with cl100k_base, the encoding of OpenAI's embedding models, from the copy litellm ships, so no
+    tokenizer is downloaded. Other providers' tokenizers count differently, so for them max_tokens is an estimate.
+
     Args:
         text: The text to potentially truncate
-        max_tokens: Maximum allowed token count (default: 8192 for most embedding models)
+        max_tokens: Maximum allowed token count (default: 8191, the input limit of OpenAI's embedding models)
         truncation_method: Method to use for truncation (TruncationMethod.START/END/MIDDLE)
         truncation_message: Message to insert when truncating
 
     Returns:
-        Truncated text that should fit within the embedding model's token limits
+        Truncated text that fits within max_tokens tokens
     """
-    if not text:
+    # Every token holds at least one byte, so a text with no more bytes than max_tokens needs no tokenizer.
+    if not text or len(text.encode("utf-8")) <= max_tokens:
         return text
 
-    max_chars = max_tokens * CHARS_PER_TOKEN
-
-    if len(text) <= max_chars:
+    encoding = get_default_encoding()
+    # A text longer than the window the tokens are counted in is treated as too long, so it is never tokenized whole.
+    if (
+        len(text) <= _token_window_limit(max_tokens + 1)
+        and len(_leading_tokens(encoding, text, max_tokens + 1)) <= max_tokens
+    ):
         return text
 
-    truncation_msg_len = len(truncation_message)
+    message_tokens = len(encoding.encode(truncation_message, disallowed_special=()))
+    if max_tokens <= message_tokens:
+        return _decode_tokens(encoding, _leading_tokens(encoding, text, max_tokens))
 
-    if max_chars <= truncation_msg_len:
-        simple_msg = "...[truncated]..."
-        if max_chars <= len(simple_msg):
-            return text[:max_chars]
-        return simple_msg
+    def split(budget: int) -> tuple[int, int]:
+        if truncation_method == TruncationMethod.START or truncation_method == "START":
+            return 0, budget
+        if truncation_method == TruncationMethod.END or truncation_method == "END":
+            return budget, 0
+        return budget // 2, budget - budget // 2
 
-    if truncation_method == TruncationMethod.START or truncation_method == "START":
-        return truncation_message + text[-(max_chars - truncation_msg_len) :]
-    elif truncation_method == TruncationMethod.END or truncation_method == "END":
-        return text[: max_chars - truncation_msg_len] + truncation_message
-    else:
-        half_length = (max_chars - truncation_msg_len) // 2
-        return text[:half_length] + truncation_message + text[-half_length:]
+    budget = max_tokens - message_tokens
+    head, tail = split(budget)
+    leading = _leading_tokens(encoding, text, head)
+    trailing = _trailing_tokens(encoding, text, tail)
+    while True:
+        head, tail = split(budget)
+        truncated = (
+            _decode_tokens(encoding, leading[:head])
+            + truncation_message
+            # The tail window can hold fewer tokens than asked for; a negative start would then drop most of them.
+            + _decode_tokens(encoding, trailing[max(len(trailing) - tail, 0) :] if tail else [])
+        )
+        # Text joined at a cut can tokenize into a few more tokens than its parts did.
+        overflow = len(encoding.encode(truncated, disallowed_special=())) - max_tokens
+        if overflow <= 0 or budget == 0:
+            return truncated
+        budget = max(budget - overflow, 0)
+
+
+def _leading_tokens(encoding: "tiktoken.Encoding", text: str, count: int) -> list[int]:
+    """The first ``count`` tokens of a text, tokenizing only as much of its start as they need."""
+    # Byte-pair encoding is quadratic in the length of a run without spaces, so a long text is never tokenized whole:
+    # the window doubles until it holds more than ``count`` tokens, which a cut at its end cannot change, or reaches
+    # its limit.
+    if count <= 0:
+        return []
+    window, limit = count, _token_window_limit(count)
+    while True:
+        tokens = encoding.encode(text[:window], disallowed_special=())
+        if len(tokens) > count or window >= len(text) or window >= limit:
+            return tokens[:count]
+        window *= 2
+
+
+def _trailing_tokens(encoding: "tiktoken.Encoding", text: str, count: int) -> list[int]:
+    """The last ``count`` tokens of a text, tokenizing only as much of its end as they need."""
+    if count <= 0:
+        return []
+    window, limit = count, _token_window_limit(count)
+    while True:
+        tokens = encoding.encode(text[-window:], disallowed_special=())
+        if len(tokens) > count or window >= len(text) or window >= limit:
+            return tokens[-count:]
+        window *= 2
+
+
+def _token_window_limit(count: int) -> int:
+    """Most characters tokenized to find ``count`` tokens: twice the usual length of that many tokens.
+
+    A window this long that still holds fewer tokens, such as a long run of one character, fits as it is.
+    """
+    return count * CHARS_PER_TOKEN * 2
+
+
+def _decode_tokens(encoding: "tiktoken.Encoding", tokens: list[int]) -> str:
+    # A cut can split a character's bytes; dropping the partial character keeps the text free of replacement marks.
+    return encoding.decode_bytes(tokens).decode("utf-8", errors="ignore")
 
 
 def generate_uuid() -> str:

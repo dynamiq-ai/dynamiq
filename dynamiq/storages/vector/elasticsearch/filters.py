@@ -1,6 +1,7 @@
 from typing import Any
 
 from dynamiq.storages.vector.exceptions import VectorStoreFilterException
+from dynamiq.storages.vector.utils import normalize_filters
 
 
 def _normalize_filters(filters: dict[str, Any]) -> dict[str, Any]:
@@ -23,6 +24,7 @@ def _normalize_filters(filters: dict[str, Any]) -> dict[str, Any]:
         msg = "Filters must be a dictionary"
         raise VectorStoreFilterException(msg)
 
+    filters = normalize_filters(filters)
     if "field" in filters:
         return {LOGICAL_OPERATORS["AND"]: [_parse_comparison_condition(filters)]}
     return _parse_logical_condition(filters)

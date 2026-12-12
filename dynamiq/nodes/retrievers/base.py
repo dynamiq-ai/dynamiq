@@ -12,7 +12,8 @@ class RetrieverInputSchema(BaseModel):
     embedding: list[float] = Field(..., description="Parameter to provided embedding for search.")
     filters: dict[str, Any] = Field(
         default_factory=dict,
-        description="Parameter to provided filters to apply for retrieving specific documents.",
+        description="Filters to apply for retrieving specific documents. They are combined with AND with the "
+        "node's configured filters, so they narrow its scope rather than replace it.",
     )
     top_k: int = Field(default=0, description="Parameter to provided how many documents to retrieve.")
     similarity_threshold: float | None = Field(
@@ -38,7 +39,10 @@ class RetrieverInputSchema(BaseModel):
 class Retriever(VectorStoreNode, ABC):
     group: Literal[NodeGroup.RETRIEVERS] = NodeGroup.RETRIEVERS
     action_type: ActionType = ActionType.SEMANTIC_SEARCH
-    filters: dict[str, Any] | None = None
+    filters: dict[str, Any] | None = Field(
+        default=None,
+        description="Filters applied to every retrieval. Filters given in the input are combined with them with AND.",
+    )
     top_k: int = 10
     similarity_threshold: float | None = None
     input_schema: ClassVar[type[RetrieverInputSchema]] = RetrieverInputSchema

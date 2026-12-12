@@ -2,7 +2,7 @@ import datetime
 import re
 from typing import TYPE_CHECKING, Any, Optional
 
-from weaviate.classes.config import Configure, DataType, Property
+from weaviate.classes.config import Configure, DataType, Property, Tokenization, Vectorizers
 from weaviate.classes.query import HybridFusion
 from weaviate.classes.tenants import Tenant, TenantActivityStatus
 from weaviate.exceptions import ObjectAlreadyExistsException, UnexpectedStatusCodeError, WeaviateQueryError
@@ -13,7 +13,7 @@ from dynamiq.nodes.dry_run import DryRunMixin
 from dynamiq.storages.vector.base import BaseVectorStore, BaseVectorStoreParams, BaseWriterVectorStoreParams
 from dynamiq.storages.vector.exceptions import VectorStoreDuplicateDocumentException, VectorStoreException
 from dynamiq.storages.vector.policies import DuplicatePolicy
-from dynamiq.storages.vector.utils import DEFAULT_SEARCHABLE_TEXT_METADATA_FIELDS
+from dynamiq.storages.vector.utils import DEFAULT_SEARCHABLE_TEXT_METADATA_FIELDS, raise_for_documents_without_embedding
 from dynamiq.types import Document
 from dynamiq.types.dry_run import DryRunConfig
 from dynamiq.utils.logger import logger
@@ -57,6 +57,12 @@ class WeaviateVectorStore(BaseVectorStore, DryRunMixin):
         "message_id": DataType.TEXT,
         "user_id": DataType.TEXT,
         "session_id": DataType.TEXT,
+    }
+    # Weaviate tokenizes text into words by default, so an equality filter for the id "report-2024" would also match
+    # "report-2024-v2" and "2024 report".
+    _PROPERTY_TOKENIZATIONS: dict[str, Tokenization] = {
+        "_original_id": Tokenization.FIELD,
+        "file_id": Tokenization.FIELD,
     }
     _DEFAULT_QUERY_METADATA_PROPERTIES: tuple[str, ...] = DEFAULT_SEARCHABLE_TEXT_METADATA_FIELDS
 
@@ -202,12 +208,16 @@ class WeaviateVectorStore(BaseVectorStore, DryRunMixin):
         properties = []
         all_props_to_define = set(properties_to_define or [])
         all_props_to_define.add(self.content_key)
-        all_props_to_define.add("_original_id")
+        all_props_to_define.update(self._PROPERTY_TOKENIZATIONS)
 
         for prop_name in all_props_to_define:
             if self.is_valid_property_name(prop_name):
                 prop_type = self._get_property_type(prop_name)
-                properties.append(Property(name=prop_name, data_type=prop_type))
+                properties.append(
+                    Property(
+                        name=prop_name, data_type=prop_type, tokenization=self._PROPERTY_TOKENIZATIONS.get(prop_name)
+                    )
+                )
                 logger.debug(f"Prepared property definition: {prop_name} (Type: {prop_type})")
             else:
                 logger.warning(f"Skipping definition for invalid property name: '{prop_name}'")
@@ -803,6 +813,16 @@ class WeaviateVectorStore(BaseVectorStore, DryRunMixin):
             raise VectorStoreDuplicateDocumentException(msg)
         return written
 
+    def _has_vectorizer(self) -> bool:
+        """Whether the collection embeds objects written without a vector on the server.
+
+        Collections that Dynamiq creates have none; a collection created elsewhere may use a vectorizer module.
+        """
+        config = self._collection.config.get()
+        if config.vector_config:
+            return any(vector.vectorizer.vectorizer != Vectorizers.NONE for vector in config.vector_config.values())
+        return config.vectorizer not in (None, Vectorizers.NONE)
+
     def write_documents(
         self, documents: list[Document], policy: DuplicatePolicy = DuplicatePolicy.NONE, content_key: str | None = None
     ) -> int:
@@ -816,7 +836,12 @@ class WeaviateVectorStore(BaseVectorStore, DryRunMixin):
 
         Returns:
             int: The number of documents written.
+
+        Raises:
+            ValueError: If a document has no embedding and the collection has no vectorizer to make one.
         """
+        if any(not doc.embedding for doc in documents) and not self._has_vectorizer():
+            raise_for_documents_without_embedding(documents)
         self._track_documents([doc.id for doc in documents])
 
         if policy in [DuplicatePolicy.NONE, DuplicatePolicy.OVERWRITE]:
@@ -907,6 +932,59 @@ class WeaviateVectorStore(BaseVectorStore, DryRunMixin):
             self._delete_many(convert_filters(filters))
         else:
             raise ValueError("No filters provided to delete documents.")
+
+    def delete_documents_by_file_id(self, file_id: str) -> None:
+        """Delete the documents whose file_id equals the file ID.
+
+        Args:
+            file_id (str): The file ID to filter by.
+        """
+        self.delete_documents_by_file_ids([file_id])
+
+    def delete_documents_by_file_ids(self, file_ids: list[str], batch_size: int = 500) -> None:
+        """Delete the documents whose file_id equals one of the file IDs.
+
+        Args:
+            file_ids (list[str]): The file IDs to filter by.
+            batch_size (int): Maximum number of file IDs to process in a single batch. Defaults to 500.
+        """
+        if not file_ids:
+            logger.warning("No file IDs provided. No documents will be deleted.")
+            return
+        for start in range(0, len(file_ids), batch_size):
+            self._delete_documents_with_file_ids(file_ids[start : start + batch_size])
+
+    def _delete_documents_with_file_ids(self, file_ids: list[str]) -> None:
+        """Delete the documents whose file_id equals one of the file IDs.
+
+        A collection whose file_id property Weaviate created on the first write tokenizes it into words, and the server
+        filter then also matches other files' ids. The filter only narrows the candidates: each candidate's file_id is
+        compared whole before its object is deleted.
+
+        Raises:
+            VectorStoreException: If the candidates cannot be fetched.
+        """
+        wanted = set(file_ids)
+        candidates = Filter.any_of([Filter.by_property("file_id").equal(file_id) for file_id in wanted])
+        other_files_uuids = []
+        while True:
+            where = candidates
+            if other_files_uuids:
+                where = candidates & Filter.by_id().contains_none(other_files_uuids)
+            try:
+                result = self._collection.query.fetch_objects(
+                    filters=where, limit=DEFAULT_QUERY_LIMIT, return_properties=["file_id"]
+                )
+            except WeaviateQueryError as e:
+                msg = f"Failed to find the documents of files {file_ids} in Weaviate. Error: {e.message}"
+                raise VectorStoreException(msg) from e
+
+            matching = [obj.uuid for obj in result.objects if obj.properties.get("file_id") in wanted]
+            other_files_uuids.extend(obj.uuid for obj in result.objects if obj.properties.get("file_id") not in wanted)
+            if matching:
+                self._delete_many(Filter.by_id().contains_any(matching))
+            if len(result.objects) < DEFAULT_QUERY_LIMIT:
+                return
 
     def _keyword_retrieval(
         self,

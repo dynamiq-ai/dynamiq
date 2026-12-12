@@ -87,8 +87,8 @@ def test_build_in_condition():
     result = _build_in_condition("metadata.field", ["value1", "value2"])
     expected = models.Filter(
         should=[
-            models.FieldCondition(key="metadata.field", match=models.MatchText(text="value1")),
-            models.FieldCondition(key="metadata.field", match=models.MatchText(text="value2")),
+            models.FieldCondition(key="metadata.field", match=models.MatchValue(value="value1")),
+            models.FieldCondition(key="metadata.field", match=models.MatchValue(value="value2")),
         ]
     )
     assert result.model_dump() == expected.model_dump()
@@ -115,7 +115,7 @@ def test_convert_filters_to_qdrant_with_contains_any():
 def test_build_ne_condition():
     result = _build_ne_condition("metadata.field", "value")
     expected = models.Filter(
-        must_not=[models.FieldCondition(key="metadata.field", match=models.MatchText(text="value"))]
+        must_not=[models.FieldCondition(key="metadata.field", match=models.MatchValue(value="value"))]
     )
     assert result.model_dump() == expected.model_dump()
 

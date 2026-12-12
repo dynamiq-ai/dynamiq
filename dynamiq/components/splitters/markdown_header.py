@@ -27,7 +27,7 @@ class MarkdownHeaderSplitterComponent(BaseModel):
     ]
 
     headers_to_split_on: list[tuple[str, str]] | None = None
-    strip_headers: bool = True
+    strip_headers: bool = False
     return_each_line: bool = False
 
     @model_validator(mode="after")
