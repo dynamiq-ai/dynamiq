@@ -1,9 +1,12 @@
+import pytest
+
 from dynamiq.storages.vector.utils import (
     DEFAULT_SEARCHABLE_TEXT_METADATA_FIELDS,
     create_file_id_filter,
     create_file_ids_filter,
     create_pgvector_file_id_filter,
     create_pgvector_file_ids_filter,
+    merge_filters,
     normalize_filters,
 )
 
@@ -103,3 +106,57 @@ def test_default_searchable_text_metadata_fields():
         "source",
         "url",
     )
+
+
+def _eq(field, value):
+    return {"field": field, "operator": "==", "value": value}
+
+
+def test_merge_filters_keeps_either_side_alone_unchanged():
+    native = {"tenant": {"$eq": "acme"}}
+    assert merge_filters(native, None) is native
+    assert merge_filters({}, native) is native
+    assert merge_filters(None, {}) is None
+
+
+def test_merge_filters_ands_simple_filters_into_one_group():
+    assert merge_filters({"tenant": "acme"}, {"source": ["a", "b"]}) == {
+        "operator": "AND",
+        "conditions": [_eq("tenant", "acme"), {"field": "source", "operator": "in", "value": ["a", "b"]}],
+    }
+
+
+def test_merge_filters_keeps_the_configured_condition_on_a_shared_field():
+    merged = merge_filters({"tenant": "acme"}, {"tenant": "other"})
+
+    assert merged == {"operator": "AND", "conditions": [_eq("tenant", "acme"), _eq("tenant", "other")]}
+
+
+def test_merge_filters_flattens_and_groups_and_single_conditions():
+    configured = {"operator": "AND", "conditions": [_eq("tenant", "acme"), _eq("lang", "en")]}
+
+    assert merge_filters(configured, _eq("source", "wiki")) == {
+        "operator": "AND",
+        "conditions": [_eq("tenant", "acme"), _eq("lang", "en"), _eq("source", "wiki")],
+    }
+
+
+def test_merge_filters_nests_other_groups():
+    requested = {"operator": "OR", "conditions": [_eq("source", "a"), _eq("source", "b")]}
+
+    assert merge_filters({"tenant": "acme"}, requested) == {
+        "operator": "AND",
+        "conditions": [{"operator": "AND", "conditions": [_eq("tenant", "acme")]}, requested],
+    }
+
+
+@pytest.mark.parametrize(
+    "native",
+    [{"tenant": {"$eq": "acme"}}, {"$and": [{"a": 1}, {"b": 2}]}],
+    ids=["operator-value", "operator-key"],
+)
+def test_merge_filters_rejects_a_filter_it_cannot_combine(native):
+    with pytest.raises(ValueError, match="combine"):
+        merge_filters(native, {"source": "a"})
+    with pytest.raises(ValueError, match="combine"):
+        merge_filters({"source": "a"}, native)

@@ -1,15 +1,19 @@
 import csv
 import enum
 from io import BytesIO, StringIO, TextIOWrapper
-from typing import Any, ClassVar, Iterator, Literal, TextIO
+from typing import IO, Any, ClassVar, Iterable, Iterator, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from dynamiq.components.converters.text import detect_text_encoding
 from dynamiq.components.converters.utils import build_source_metadata, normalize_table_headers
 from dynamiq.nodes.node import Node, NodeGroup, RunnableConfig, ensure_config
 from dynamiq.types import DocumentType
 from dynamiq.types.cancellation import check_cancellation
 from dynamiq.utils.logger import logger
+
+# Rows are streamed, so the encoding is chosen from the start of the file.
+ENCODING_SAMPLE_SIZE = 1024 * 1024
 
 
 class CSVDocumentCreationMode(str, enum.Enum):
@@ -145,19 +149,23 @@ class CSVConverter(Node):
             for path in input_data.file_paths:
                 check_cancellation(config)
                 try:
-                    with open(path, encoding="utf-8-sig", newline="") as csv_file:
+                    with open(path, "rb") as binary_file:
+                        csv_file = self._open_text_stream(binary_file)
                         external_metadata = self._metadata_for_source(input_data.metadata, source_index, total_files)
-                        for doc in self._process_stream(
-                            csv_file,
-                            path,
-                            delimiter,
-                            document_creation_mode,
-                            content_column,
-                            metadata_columns,
-                            external_metadata,
-                        ):
-                            all_documents.append(doc)
-                        success_count += 1
+                        # A file that fails part-way contributes none of its rows.
+                        file_documents = list(
+                            self._process_stream(
+                                self._clean_lines(csv_file, path),
+                                path,
+                                delimiter,
+                                document_creation_mode,
+                                content_column,
+                                metadata_columns,
+                                external_metadata,
+                            )
+                        )
+                    all_documents.extend(file_documents)
+                    success_count += 1
                 except Exception as e:
                     logger.error(f"Error processing file {path}: {str(e)}")
                     last_error = e
@@ -173,21 +181,22 @@ class CSVConverter(Node):
                         file_obj = BytesIO(file_obj)
 
                     external_metadata = self._metadata_for_source(input_data.metadata, source_index, total_files)
-                    file_obj.seek(0)
-                    text_stream = TextIOWrapper(file_obj, encoding="utf-8-sig", errors="replace", newline="")
+                    text_stream = self._open_text_stream(file_obj)
                     try:
-                        for doc in self._process_stream(
-                            text_stream,
-                            source_name,
-                            delimiter,
-                            document_creation_mode,
-                            content_column,
-                            metadata_columns,
-                            external_metadata,
-                        ):
-                            all_documents.append(doc)
+                        file_documents = list(
+                            self._process_stream(
+                                self._clean_lines(text_stream, source_name),
+                                source_name,
+                                delimiter,
+                                document_creation_mode,
+                                content_column,
+                                metadata_columns,
+                                external_metadata,
+                            )
+                        )
                     finally:
                         text_stream.detach()
+                    all_documents.extend(file_documents)
                     success_count += 1
                 except Exception as e:
                     logger.error(f"Error processing file {source_name}: {str(e)}")
@@ -208,9 +217,28 @@ class CSVConverter(Node):
 
         return {"documents": all_documents}
 
+    @staticmethod
+    def _open_text_stream(binary_file: IO[bytes]) -> TextIOWrapper:
+        """Wrap a binary file in a text stream, in the encoding its first bytes suggest."""
+        binary_file.seek(0)
+        encoding = detect_text_encoding(binary_file.read(ENCODING_SAMPLE_SIZE))
+        binary_file.seek(0)
+        return TextIOWrapper(binary_file, encoding=encoding, errors="replace", newline="")
+
+    @staticmethod
+    def _clean_lines(stream: Iterable[str], source: str) -> Iterator[str]:
+        """Yield the lines of a stream without NUL characters, logging once if some bytes could not be decoded."""
+        warned = False
+        for line in stream:
+            if not warned and "\ufffd" in line:
+                logger.warning(f"{source} has bytes that could not be decoded; they were replaced with U+FFFD.")
+                warned = True
+            # NUL is not a text character, and stores such as PostgreSQL reject text that holds it.
+            yield line.replace("\x00", "")
+
     def _process_stream(
         self,
-        stream: TextIO,
+        stream: Iterable[str],
         source: str,
         delimiter: str,
         document_creation_mode: CSVDocumentCreationMode,
@@ -219,7 +247,7 @@ class CSVConverter(Node):
         external_metadata: dict | None,
     ) -> Iterator[dict]:
         if document_creation_mode == CSVDocumentCreationMode.ONE_DOC_PER_FILE:
-            content = stream.read().strip()
+            content = "".join(stream).strip()
             if not content:
                 return
 

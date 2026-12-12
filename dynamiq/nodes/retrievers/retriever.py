@@ -4,6 +4,7 @@ from typing import Any, ClassVar, Iterator, Literal
 
 from pydantic import BaseModel, Field
 
+from dynamiq.checkpoints.types import RunPausedException
 from dynamiq.connections.managers import ConnectionManager
 from dynamiq.nodes import ErrorHandling, Node
 from dynamiq.nodes.agents.exceptions import ToolExecutionException
@@ -11,14 +12,20 @@ from dynamiq.nodes.embedders.base import TextEmbedder
 from dynamiq.nodes.node import NodeDependency, NodeGroup, ensure_config
 from dynamiq.nodes.retrievers.base import Retriever
 from dynamiq.nodes.types import ActionType
-from dynamiq.runnables import RunnableConfig, RunnableStatus
+from dynamiq.runnables import RunnableConfig, RunnableResult, RunnableStatus
+from dynamiq.storages.vector.utils import merge_filters
 from dynamiq.types import Document
-from dynamiq.types.cancellation import check_cancellation
+from dynamiq.types.cancellation import CanceledException, check_cancellation
 from dynamiq.utils.logger import logger
 
 
 class VectorStoreRetrieverInputSchema(BaseModel):
-    query: str = Field(..., description="Parameter to provide a query to retrieve documents.")
+    query: str = Field(
+        ...,
+        description="What to search for, as a standalone query that names the specific entities, identifiers, "
+        'dates and terms of the information needed, for example "2025 travel policy hotel limit for New York". '
+        "Write it so it makes sense without the conversation, and search once per sub-question.",
+    )
     alpha: float | None = Field(
         default=None,
         ge=0,
@@ -27,9 +34,17 @@ class VectorStoreRetrieverInputSchema(BaseModel):
     )
     filters: dict[str, Any] = Field(
         default_factory=dict,
-        description="Parameter to provide filters to apply for retrieving specific documents.",
+        description='Metadata filters that narrow the search, as {"field": value} pairs (a list value matches '
+        'any of its items) or {"operator": "AND" | "OR", "conditions": [{"field": ..., '
+        '"operator": "==", "value": ...}]} groups. They are combined with AND with the filters configured '
+        "on the tool, so they can only narrow its scope, never widen or replace it. Leave empty to search the "
+        "whole configured scope.",
     )
-    top_k: int | None = Field(default=None, description="Parameter to provide how many documents to retrieve.")
+    top_k: int | None = Field(
+        default=None,
+        description="How many documents to fetch from the store. When the tool reranks results, this is the number "
+        "of candidates reranked, and the reranker decides how many of them are returned.",
+    )
     similarity_threshold: float | None = Field(
         default=None,
         description="Post-retrieval score threshold. For Weaviate hybrid search this is a query-relative fused score, "
@@ -52,27 +67,47 @@ class VectorStoreRetriever(Node):
         error_handling (ErrorHandling): Error handling configuration.
         text_embedder (TextEmbedder): Text embedder node.
         document_retriever (Retriever): Document retriever node.
-        document_reranker (Node | None): Optional document_reranker node for reranking retrieved documents.
-        filters (dict[str, Any] | None): Filters for document retrieval.
-        top_k (int): The maximum number of documents to return.
-        alpha (float): The alpha parameter for hybrid retrieval. 0 is keyword-only, 1 is semantic-only.
+        document_reranker (Node | None): Optional reranker for the retrieved documents. It reranks the top_k
+            candidates fetched from the store and returns as many as its own top_k.
+        filters (dict[str, Any] | None): Filters applied to every retrieval; input filters are AND-ed with them.
+        top_k (int | None): How many documents to fetch from the store; None leaves the document retriever's
+            top_k in place. With a document_reranker, the number of candidates it reranks.
+        alpha (float | None): The alpha parameter for hybrid retrieval. 0 is keyword-only, 1 is semantic-only.
+            None leaves the document retriever's own alpha in place.
     """
 
     group: Literal[NodeGroup.TOOLS] = NodeGroup.TOOLS
     action_type: ActionType = ActionType.SEMANTIC_SEARCH
     name: str = "vector-store-retriever"
-    description: str = "A node for retrieving relevant documents based on a query."
+    description: str = (
+        "Searches the indexed documents and returns the passages most relevant to a query, with their sources. "
+        "Use it to look up facts before answering; if the passages do not contain the answer, search again with "
+        "different wording or a narrower query."
+    )
     error_handling: ErrorHandling = Field(default_factory=lambda: ErrorHandling(timeout_seconds=600))
     text_embedder: TextEmbedder
     document_retriever: Retriever
-    document_reranker: Node | None = None
-    filters: dict[str, Any] = Field(default_factory=dict)
-    top_k: int | None = None
-    alpha: float = Field(
-        default=0.5,
+    document_reranker: Node | None = Field(
+        default=None,
+        description="Optional reranker for the retrieved documents. It reranks the top_k candidates fetched from "
+        "the store, and its own top_k sets how many documents the tool returns.",
+    )
+    filters: dict[str, Any] = Field(
+        default_factory=dict,
+        description="Filters applied to every retrieval. Filters given in the input are combined with them with AND.",
+    )
+    top_k: int | None = Field(
+        default=None,
+        description="How many documents to fetch from the store. Unset, the document retriever's top_k applies. "
+        "With a document_reranker, this is the number of candidates it reranks, and the reranker's own top_k "
+        "sets how many are returned.",
+    )
+    alpha: float | None = Field(
+        default=None,
         ge=0,
         le=1,
-        description="Default alpha for hybrid retrieval. 0 is keyword-only, 1 is semantic-only.",
+        description="Alpha for hybrid retrieval. 0 is keyword-only, 1 is semantic-only. "
+        "Unset, the document retriever's own alpha applies.",
     )
     similarity_threshold: float | None = Field(
         default=None,
@@ -408,6 +443,16 @@ class VectorStoreRetriever(Node):
         normalized = re.sub(r"[^0-9a-zA-Z]+", "_", normalized)
         return [token for token in normalized.lower().split("_") if token]
 
+    @staticmethod
+    def _child_output(result: RunnableResult, label: str) -> dict[str, Any]:
+        # A canceled child is a canceled run, not a retrieval failure the agent should retry.
+        if result.status == RunnableStatus.CANCELED:
+            raise CanceledException()
+        if result.status != RunnableStatus.SUCCESS:
+            error = result.error.message if result.error else "unknown error"
+            raise RuntimeError(f"{label} failed: {error}")
+        return result.output or {}
+
     def execute(
         self,
         input_data: VectorStoreRetrieverInputSchema,
@@ -429,7 +474,7 @@ class VectorStoreRetriever(Node):
         self.reset_run_state()
         self.run_on_node_execute_run(config.callbacks, **kwargs)
 
-        filters = input_data.filters or self.filters
+        filters = merge_filters(self.filters, input_data.filters)
         top_k = input_data.top_k or self.top_k
         similarity_threshold = (
             input_data.similarity_threshold
@@ -452,19 +497,16 @@ class VectorStoreRetriever(Node):
                 config=config,
                 **kwargs,
             )
-            if text_embedder_output.status != RunnableStatus.SUCCESS:
-                error = text_embedder_output.error.message if text_embedder_output.error else "unknown error"
-                raise RuntimeError(f"Text embedder failed: {error}")
+            embedding = self._child_output(text_embedder_output, "Text embedder").get("embedding")
             self._run_depends = [NodeDependency(node=self.text_embedder).to_dict(for_tracing=True)]
-            embedding = text_embedder_output.output.get("embedding")
 
             check_cancellation(config)
             document_retriever_output = self.document_retriever.run(
                 input_data={
                     "embedding": embedding,
                     **({"top_k": top_k} if top_k else {}),
-                    "filters": filters,
-                    "alpha": alpha,
+                    "filters": filters or {},
+                    **({"alpha": alpha} if alpha is not None else {}),
                     **({"query": query} if query is not None else {}),
                     **({"similarity_threshold": similarity_threshold} if similarity_threshold is not None else {}),
                     **({"max_vector_distance": max_vector_distance} if max_vector_distance is not None else {}),
@@ -473,11 +515,10 @@ class VectorStoreRetriever(Node):
                 config=config,
                 **kwargs,
             )
-            if document_retriever_output.status != RunnableStatus.SUCCESS:
-                error = document_retriever_output.error.message if document_retriever_output.error else "unknown error"
-                raise RuntimeError(f"Document retriever failed: {error}")
+            retrieved_documents = self._child_output(document_retriever_output, "Document retriever").get(
+                "documents", []
+            )
             self._run_depends = [NodeDependency(node=self.document_retriever).to_dict(for_tracing=True)]
-            retrieved_documents = document_retriever_output.output.get("documents", [])
             logger.info(f"Tool {self.name} - {self.id}: retrieved {len(retrieved_documents)} documents")
 
             if self.document_reranker and retrieved_documents:
@@ -493,13 +534,10 @@ class VectorStoreRetriever(Node):
                     config=config,
                     **kwargs,
                 )
-                if document_reranker_result.status != RunnableStatus.SUCCESS:
-                    error = (
-                        document_reranker_result.error.message if document_reranker_result.error else "unknown error"
-                    )
-                    raise RuntimeError(f"Document reranker failed: {error}")
+                retrieved_documents = self._child_output(document_reranker_result, "Document reranker").get(
+                    "documents", []
+                )
                 self._run_depends = [NodeDependency(node=self.document_reranker).to_dict(for_tracing=True)]
-                retrieved_documents = document_reranker_result.output.get("documents", [])
                 logger.info(
                     f"Tool {self.name} - {self.id}: Document_reranker finished. "
                     f"Documents: {docs_before_rerank} -> {len(retrieved_documents)}"
@@ -511,6 +549,9 @@ class VectorStoreRetriever(Node):
             )
 
             return {"content": result, "documents": retrieved_documents}
+        except (CanceledException, RunPausedException):
+            # Run control, not a retrieval failure: wrapped as a recoverable tool error, the agent would carry on.
+            raise
         except Exception as e:
             logger.error(
                 f"Tool {self.name} - {self.id}: execution error: {str(e)}",
@@ -520,4 +561,4 @@ class VectorStoreRetriever(Node):
                 f"Tool '{self.name}' failed to retrieve data using the specified action. "
                 f"Error: {str(e)}. Please analyze the error and take appropriate action.",
                 recoverable=True,
-            )
+            ) from e

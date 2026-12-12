@@ -2,7 +2,7 @@ import enum
 from copy import deepcopy
 
 from more_itertools import windowed
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from dynamiq.types import Document
 
@@ -28,6 +28,12 @@ SPLIT_STR_BY_SPLIT_TYPE = {
 }
 
 
+def validate_split_overlap(split_length: int, split_overlap: int) -> None:
+    """Reject an overlap that would keep consecutive splits from advancing through the units."""
+    if split_overlap >= split_length:
+        raise ValueError(f"split_overlap ({split_overlap}) must be smaller than split_length ({split_length}).")
+
+
 class DocumentSplitter(BaseModel):
     """
     Splits a list of text documents into a list of text documents with shorter texts.
@@ -42,6 +48,11 @@ class DocumentSplitter(BaseModel):
     split_by: DocumentSplitBy = DocumentSplitBy.PASSAGE
     split_length: int = Field(default=10, gt=0)
     split_overlap: int = Field(default=0, ge=0)
+
+    @model_validator(mode="after")
+    def check_split_overlap(self) -> "DocumentSplitter":
+        validate_split_overlap(self.split_length, self.split_overlap)
+        return self
 
     def run(self, documents: list[Document]) -> dict:
         """
@@ -73,13 +84,9 @@ class DocumentSplitter(BaseModel):
             text_splits = self._concatenate_units(
                 units, self.split_length, self.split_overlap
             )
-            if doc.metadata is None:
-                doc.metadata = {}
-            metadata = deepcopy(doc.metadata)
+            metadata = deepcopy(doc.metadata) if doc.metadata else {}
             metadata["source_id"] = doc.id
-            split_docs += [
-                Document(content=txt, metadata=metadata) for txt in text_splits
-            ]
+            split_docs += [Document(content=txt, metadata=deepcopy(metadata)) for txt in text_splits]
         return {"documents": split_docs}
 
     def _split_into_units(self, text: str, split_by: DocumentSplitBy) -> list[str]:

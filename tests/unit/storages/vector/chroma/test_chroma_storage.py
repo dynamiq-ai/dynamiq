@@ -4,9 +4,12 @@ from unittest.mock import MagicMock
 
 import numpy as np
 import pytest
-from chromadb.errors import NotFoundError
+from chromadb.errors import DuplicateIDError, NotFoundError
 
 from dynamiq.storages.vector.chroma.chroma import ChromaVectorStore
+from dynamiq.storages.vector.exceptions import VectorStoreDuplicateDocumentException
+from dynamiq.storages.vector.policies import DuplicatePolicy
+from dynamiq.types import Document
 
 
 @pytest.fixture
@@ -115,4 +118,176 @@ def test_old_format_filters_are_not_mutated_across_calls(store_and_collection):
             "$or": [{"tag": "green"}, {"tag": "oolong"}],
         },
         "where_document": {"$contains": "tea"},
+    }
+
+
+TOPIC_FILTER = {"field": "metadata.topic", "operator": "==", "value": "cats"}
+TOPIC_AND_YEAR_FILTER = {
+    "operator": "AND",
+    "conditions": [TOPIC_FILTER, {"field": "metadata.year", "operator": ">", "value": 2020}],
+}
+
+
+@pytest.mark.parametrize(
+    "filters, where",
+    [
+        pytest.param(TOPIC_FILTER, {"topic": {"$eq": "cats"}}, id="comparison"),
+        pytest.param(
+            TOPIC_AND_YEAR_FILTER, {"$and": [{"topic": {"$eq": "cats"}}, {"year": {"$gt": 2020}}]}, id="nested"
+        ),
+    ],
+)
+def test_metadata_prefixed_fields_filter_on_the_metadata_key(store_and_collection, filters, where):
+    store, collection = store_and_collection
+    collection.get.return_value = {"ids": [], "documents": [], "metadatas": []}
+
+    store.filter_documents(filters)
+    store.search_embeddings(query_embeddings=[[0.1, 0.2]], top_k=1, filters=filters)
+    store.delete_documents_by_filters(filters)
+
+    assert collection.get.call_args.kwargs["where"] == where
+    assert collection.query.call_args.kwargs["where"] == where
+    assert collection.delete.call_args.kwargs["where"] == where
+
+
+def test_metadata_id_filter_selects_document_ids(store_and_collection):
+    store, collection = store_and_collection
+
+    store.delete_documents_by_filters({"field": "metadata.id", "operator": "==", "value": "doc-1"})
+
+    assert collection.delete.call_args.kwargs["where"] is None
+    assert collection.delete.call_args.kwargs["ids"] == "doc-1"
+
+
+def test_write_documents_without_embeddings_raises_and_writes_nothing(store_and_collection):
+    store, collection = store_and_collection
+    documents = [Document(id="embedded", content="tea", embedding=[0.1, 0.2]), Document(id="plain", content="chess")]
+
+    with pytest.raises(ValueError, match="plain"):
+        store.write_documents(documents)
+
+    collection.add.assert_not_called()
+    collection.upsert.assert_not_called()
+
+
+class StoredChromaCollection:
+    """Keeps records the way a chromadb 1.x collection does.
+
+    add keeps a record whose id already exists; upsert replaces its content and embedding and merges its metadata, where
+    a None value removes the key; a call that names an id twice is rejected.
+    """
+
+    def __init__(self, records: dict[str, dict] | None = None):
+        self.records = records or {}
+        self.write_calls = 0
+
+    def _write(self, ids, documents, embeddings, metadatas, replace: bool):
+        if len(set(ids)) != len(ids):
+            raise DuplicateIDError("Expected IDs to be unique")
+        self.write_calls += 1
+        for record_id, content, embedding, metadata in zip(ids, documents, embeddings, metadatas or [None] * len(ids)):
+            if record_id in self.records and not replace:
+                continue
+            merged = {**self.records.get(record_id, {}).get("metadata", {}), **(metadata or {})}
+            self.records[record_id] = {
+                "content": content,
+                "embedding": list(embedding),
+                "metadata": {key: value for key, value in merged.items() if value is not None},
+            }
+
+    def add(self, ids, documents, embeddings, metadatas=None):
+        self._write(ids, documents, embeddings, metadatas, replace=False)
+
+    def upsert(self, ids, documents, embeddings, metadatas=None):
+        self._write(ids, documents, embeddings, metadatas, replace=True)
+
+    def get(self, ids, include):
+        found = [record_id for record_id in ids if record_id in self.records]
+        return {"ids": found, "metadatas": [self.records[record_id]["metadata"] or None for record_id in found]}
+
+
+def _store_on(collection: StoredChromaCollection) -> ChromaVectorStore:
+    client = MagicMock()
+    client.get_collection.return_value = collection
+    return ChromaVectorStore(client=client, index_name="docs")
+
+
+def _collection_holding_a() -> StoredChromaCollection:
+    return StoredChromaCollection(
+        {"a": {"content": "old", "embedding": [1.0, 0.0], "metadata": {"topic": "cats", "year": 2020}}}
+    )
+
+
+NEW_A = Document(id="a", content="new", embedding=[0.0, 1.0], metadata={"topic": "updated"})
+NEW_B = Document(id="b", content="b", embedding=[1.0, 1.0], metadata={"topic": "dogs"})
+
+
+@pytest.mark.parametrize("policy", [None, DuplicatePolicy.OVERWRITE, DuplicatePolicy.NONE])
+def test_write_documents_replaces_existing_documents(policy):
+    collection = _collection_holding_a()
+    store = _store_on(collection)
+
+    written = store.write_documents([NEW_A]) if policy is None else store.write_documents([NEW_A], policy=policy)
+
+    assert written == 1
+    assert collection.records["a"] == {"content": "new", "embedding": [0.0, 1.0], "metadata": {"topic": "updated"}}
+
+
+def test_write_documents_skips_existing_documents():
+    collection = _collection_holding_a()
+    store = _store_on(collection)
+
+    written = store.write_documents([NEW_A, NEW_B], policy=DuplicatePolicy.SKIP)
+
+    assert written == 1
+    assert collection.records["a"]["content"] == "old"
+    assert collection.records["b"]["content"] == "b"
+
+
+def test_write_documents_fails_on_existing_documents_and_writes_nothing():
+    collection = _collection_holding_a()
+    store = _store_on(collection)
+
+    with pytest.raises(VectorStoreDuplicateDocumentException, match="a"):
+        store.write_documents([NEW_B, NEW_A], policy=DuplicatePolicy.FAIL)
+
+    assert set(collection.records) == {"a"}
+
+
+def test_write_documents_keeps_the_last_of_repeated_ids():
+    collection = StoredChromaCollection()
+    store = _store_on(collection)
+    first = Document(id="x", content="first", embedding=[1.0, 0.0], metadata={"v": 1})
+    second = Document(id="x", content="second", embedding=[0.0, 1.0], metadata={"v": 2})
+
+    assert store.write_documents([first, second]) == 1
+    assert collection.records["x"]["content"] == "second"
+
+
+def test_write_documents_sends_documents_in_batches():
+    collection = StoredChromaCollection()
+    store = _store_on(collection)
+    documents = [Document(id=str(number), content="text", embedding=[1.0, 0.0]) for number in range(250)]
+
+    assert store.write_documents(documents) == 250
+    assert len(collection.records) == 250
+    assert collection.write_calls == 3
+
+
+def test_single_condition_groups_inside_filters_are_accepted(store_and_collection):
+    store, collection = store_and_collection
+    tenant = {"field": "tenant", "operator": "==", "value": "acme"}
+    sources = [{"field": "source", "operator": "==", "value": value} for value in ("a", "b")]
+
+    store.search_embeddings(
+        query_embeddings=[[0.1, 0.2]],
+        top_k=1,
+        filters={
+            "operator": "AND",
+            "conditions": [{"operator": "AND", "conditions": [tenant]}, {"operator": "OR", "conditions": sources}],
+        },
+    )
+
+    assert collection.query.call_args.kwargs["where"] == {
+        "$and": [{"tenant": {"$eq": "acme"}}, {"$or": [{"source": {"$eq": "a"}}, {"source": {"$eq": "b"}}]}]
     }

@@ -1,16 +1,34 @@
 import copy
 import csv
+import re
+from datetime import datetime, time
+from decimal import ROUND_HALF_UP, Decimal
 from io import BytesIO, StringIO
 from pathlib import Path
 from typing import Any, Literal
 
 from openpyxl import load_workbook
+from openpyxl.cell.read_only import EmptyCell, ReadOnlyCell
+from openpyxl.worksheet._read_only import ReadOnlyWorksheet
 
 from dynamiq.components.converters.base import BaseConverter
+from dynamiq.components.converters.text import decode_text_bytes, detect_text_encoding
 from dynamiq.components.converters.utils import build_source_metadata, get_filename_for_bytesio, normalize_table_headers
 from dynamiq.types import Document, DocumentCreationMode, DocumentType
 
-SUPPORTED_EXCEL_EXTENSIONS = {".csv", ".tsv", ".xlsx"}
+# openpyxl reads workbooks with macros (.xlsm) and templates (.xltx, .xltm) as it reads .xlsx.
+SUPPORTED_EXCEL_EXTENSIONS = {".csv", ".tsv", ".xlsm", ".xlsx", ".xltm", ".xltx"}
+# Excel writes ";" in locales whose decimal separator is ",", and "\t" for its text export.
+CANDIDATE_DELIMITERS = (",", ";", "\t")
+DELIMITER_SAMPLE_SIZE = 64 * 1024
+# The number formats rendered as Excel displays them: a percentage, thousands separators or a currency symbol before
+# the number, with the decimals the format shows, as in 0.0%, #,##0.00, "$"#,##0, \$#,##0 or [$€-407]#,##0.00.
+DISPLAYED_NUMBER_FORMAT_PATTERN = re.compile(
+    r'(?:"(?P<quoted_symbol>[^"]*)"|\[\$(?P<bracketed_symbol>[^\]-]*)[^\]]*\]|\\(?P<escaped_symbol>.)'
+    r"|(?P<plain_symbol>[$€£¥]))?\s*"
+    r"(?P<grouping>#,##)?0(?:\.(?P<decimals>0+))?(?:\s?(?P<percent>%))?(?:_.|\s)*"
+)
+CURRENCY_SYMBOL_GROUPS = ("quoted_symbol", "bracketed_symbol", "escaped_symbol", "plain_symbol")
 DelimitedDocumentCreationMode = Literal[
     DocumentCreationMode.ONE_DOC_PER_FILE,
     DocumentCreationMode.ONE_DOC_PER_ROW,
@@ -24,7 +42,7 @@ WorkbookDocumentCreationMode = Literal[
 
 class ExcelFileConverter(BaseConverter):
     """
-    A component for converting spreadsheet files (xlsx, csv, tsv) to Documents.
+    A component for converting spreadsheet files (xlsx, xlsm, xltx, xltm, csv, tsv) to Documents.
 
     Excel workbooks are read with openpyxl and every sheet is rendered as a markdown
     table (one section per sheet). CSV/TSV files are parsed with the stdlib csv module
@@ -80,7 +98,7 @@ class ExcelFileConverter(BaseConverter):
             )
 
         if extension in {".csv", ".tsv"}:
-            delimiter = "\t" if extension == ".tsv" else ","
+            delimiter = "\t" if extension == ".tsv" else self._sniff_delimiter(self._delimiter_sample(data)) or ","
             documents = self._create_delimited_documents(data, filepath, metadata, delimiter)
         else:
             delimiter = None if extension else self._detect_delimiter(data)
@@ -104,13 +122,13 @@ class ExcelFileConverter(BaseConverter):
         if self.delimited_document_creation_mode == DocumentCreationMode.ONE_DOC_PER_ROW:
             return self._create_delimited_row_documents(
                 filepath=filepath,
-                rows=self._read_delimited_rows(data, delimiter=delimiter),
+                rows=self._read_delimited_rows(data, delimiter=delimiter, source=filepath),
                 metadata=metadata,
                 content_type=content_type,
             )
         return self._create_documents(
             filepath=filepath,
-            content=self._convert_delimited(data, delimiter=delimiter),
+            content=self._convert_delimited(data, delimiter=delimiter, source=filepath),
             document_creation_mode=self.document_creation_mode,
             metadata=metadata,
         )
@@ -141,9 +159,7 @@ class ExcelFileConverter(BaseConverter):
         try:
             sections = []
             for worksheet in workbook.worksheets:
-                rows = [
-                    ["" if cell is None else str(cell) for cell in row] for row in worksheet.iter_rows(values_only=True)
-                ]
+                rows = self._sheet_rows(worksheet)
                 table = self._to_markdown_table(rows)
                 if table:
                     sections.append(f"## {worksheet.title}\n\n{table}" if len(workbook.worksheets) > 1 else table)
@@ -151,9 +167,41 @@ class ExcelFileConverter(BaseConverter):
         finally:
             workbook.close()
 
-    def _convert_delimited(self, data: bytes, delimiter: str) -> str:
+    @classmethod
+    def _sheet_rows(cls, worksheet: ReadOnlyWorksheet) -> list[list[str]]:
+        """Return the text of the cells of a sheet, row by row."""
+        # A read-only sheet only reads the used range its file declares, which some exporters write as A1 alone.
+        worksheet.reset_dimensions()
+        return [[cls._cell_text(cell) for cell in row] for row in worksheet.iter_rows()]
+
+    @staticmethod
+    def _cell_text(cell: ReadOnlyCell | EmptyCell) -> str:
+        """Return a cell value as text, as Excel displays it where the raw value would read differently."""
+        value = cell.value
+        if value is None:
+            return ""
+        if isinstance(value, datetime):
+            # openpyxl reads a date cell as a datetime at midnight.
+            return value.date().isoformat() if value.time() == time() else str(value)
+        if isinstance(value, bool) or not isinstance(value, int | float):
+            return str(value)
+
+        # Only the first section of a format applies to positive numbers; negative ones keep their minus sign.
+        number_format = DISPLAYED_NUMBER_FORMAT_PATTERN.fullmatch((cell.number_format or "").split(";")[0])
+        symbol = number_format and next(filter(None, map(number_format.group, CURRENCY_SYMBOL_GROUPS)), "")
+        if not number_format or not (number_format["percent"] or number_format["grouping"] or symbol):
+            # 15 significant digits, as Excel shows, without the noise of binary floating point.
+            return f"{value:.15g}" if isinstance(value, float) else str(value)
+
+        number = Decimal(repr(value)) * (100 if number_format["percent"] else 1)
+        number = number.quantize(Decimal(1).scaleb(-len(number_format["decimals"] or "")), rounding=ROUND_HALF_UP)
+        sign = "-" if number < 0 else ""
+        digits = format(abs(number), ",f" if number_format["grouping"] else "f")
+        return f"{sign}{symbol}{digits}{number_format['percent'] or ''}"
+
+    def _convert_delimited(self, data: bytes, delimiter: str, source: str | None = None) -> str:
         """Convert CSV/TSV content to a markdown table."""
-        return self._to_markdown_table(self._read_delimited_rows(data, delimiter))
+        return self._to_markdown_table(self._read_delimited_rows(data, delimiter, source))
 
     @classmethod
     def _create_workbook_row_documents(
@@ -167,9 +215,9 @@ class ExcelFileConverter(BaseConverter):
             documents: list[Document] = []
             for worksheet in workbook.worksheets:
                 indexed_rows = [
-                    (row_number, ["" if value is None else str(value) for value in row])
-                    for row_number, row in enumerate(worksheet.iter_rows(values_only=True), start=1)
-                    if any(value is not None and str(value).strip() for value in row)
+                    (row_number, row)
+                    for row_number, row in enumerate(cls._sheet_rows(worksheet), start=1)
+                    if any(cell.strip() for cell in row)
                 ]
                 if len(indexed_rows) < 2:
                     continue
@@ -208,10 +256,7 @@ class ExcelFileConverter(BaseConverter):
         try:
             documents: list[Document] = []
             for worksheet in workbook.worksheets:
-                rows = [
-                    ["" if value is None else str(value) for value in row]
-                    for row in worksheet.iter_rows(values_only=True)
-                ]
+                rows = cls._sheet_rows(worksheet)
                 content = cls._to_markdown_table(rows)
                 if not content:
                     continue
@@ -244,9 +289,9 @@ class ExcelFileConverter(BaseConverter):
         return result
 
     @staticmethod
-    def _read_delimited_rows(data: bytes, delimiter: str) -> list[list[str]]:
+    def _read_delimited_rows(data: bytes, delimiter: str, source: str | None = None) -> list[list[str]]:
         """Decode a delimited file and return logical rows, including multiline cells."""
-        text = data.decode("utf-8-sig", errors="replace")
+        text = decode_text_bytes(data, source)
         return list(csv.reader(StringIO(text), delimiter=delimiter))
 
     @classmethod
@@ -287,36 +332,42 @@ class ExcelFileConverter(BaseConverter):
             documents.append(Document(content="\n".join(fields), metadata=row_metadata))
         return documents
 
-    @staticmethod
-    def _detect_delimiter(data: bytes) -> str | None:
+    @classmethod
+    def _detect_delimiter(cls, data: bytes) -> str | None:
         """Detect extensionless CSV/TSV content without treating binary workbooks as text."""
         if b"\x00" in data[:8192]:
             return None
-        try:
-            text = data.decode("utf-8-sig")
-        except UnicodeDecodeError:
-            return None
+        return cls._sniff_delimiter(cls._delimiter_sample(data))
 
+    @staticmethod
+    def _delimiter_sample(data: bytes) -> str:
+        """Decode the start of a delimited file, enough to find its delimiter."""
+        sample = data[:DELIMITER_SAMPLE_SIZE]
+        # A character cut off at the end of the sample does not matter for finding the delimiter.
+        return sample.decode(detect_text_encoding(sample), errors="ignore")
+
+    @staticmethod
+    def _sniff_delimiter(text: str) -> str | None:
+        """Return the delimiter that splits the first lines into the same number of columns, if any does."""
         lines = [line for line in text.splitlines() if line.strip()]
         if len(lines) < 2:
             return None
 
         sample = "\n".join(lines[:10])
-        for delimiter in (",", "\t"):
+        best_delimiter, best_consistency = None, 0.0
+        for delimiter in CANDIDATE_DELIMITERS:
             rows = list(csv.reader(StringIO(sample), delimiter=delimiter))
             rows = [row for row in rows if any(cell.strip() for cell in row)]
             if len(rows) < 2:
                 continue
 
             widths = [len(row) for row in rows]
-            if max(widths) < 2:
-                continue
-
             most_common_width = max(set(widths), key=widths.count)
-            if most_common_width >= 2 and widths.count(most_common_width) / len(widths) >= 0.8:
-                return delimiter
+            consistency = widths.count(most_common_width) / len(widths)
+            if most_common_width >= 2 and consistency >= 0.8 and consistency > best_consistency:
+                best_delimiter, best_consistency = delimiter, consistency
 
-        return None
+        return best_delimiter
 
     @staticmethod
     def _to_markdown_table(rows: list[list[str]]) -> str:

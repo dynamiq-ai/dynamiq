@@ -88,6 +88,8 @@ class PPTXConverter(BaseConverter):
         docs = []
         if document_creation_mode == DocumentCreationMode.ONE_DOC_PER_FILE:
             text_all_slides = "\n".join(self._shapes_text(slide.shapes) for slide in elements.slides)
+            if not text_all_slides.strip():
+                raise ValueError(self._no_text_message(filepath))
             metadata = build_source_metadata(metadata, filepath)
             docs = [Document(content=text_all_slides, metadata=metadata)]
 
@@ -97,11 +99,23 @@ class PPTXConverter(BaseConverter):
 
             docs = []
             for page_number, text in enumerate(texts_per_page, start=1):
+                # A slide without text has nothing to index; the other slides keep their slide numbers.
+                if not text.strip():
+                    continue
                 page_metadata = copy.deepcopy(metadata)
                 page_metadata["page_number"] = page_number
                 docs.append(Document(content=text, metadata=page_metadata))
+            if not docs:
+                raise ValueError(self._no_text_message(filepath))
 
         return docs
+
+    @staticmethod
+    def _no_text_message(filepath: str) -> str:
+        return (
+            f"PPTX file '{filepath}' contains no extractable text. Its slides are empty or hold only pictures; "
+            "convert it with an OCR or LLM converter."
+        )
 
     @classmethod
     def _shapes_text(cls, shapes) -> str:

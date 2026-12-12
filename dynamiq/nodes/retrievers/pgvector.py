@@ -8,6 +8,7 @@ from dynamiq.nodes.retrievers.base import Retriever, RetrieverInputSchema
 from dynamiq.runnables import RunnableConfig
 from dynamiq.storages.vector import PGVectorStore
 from dynamiq.storages.vector.pgvector.pgvector import PGVectorStoreParams, PGVectorStoreRetrieverParams
+from dynamiq.storages.vector.utils import merge_filters
 from dynamiq.types.cancellation import check_cancellation
 
 
@@ -33,6 +34,9 @@ class PGVectorDocumentRetriever(Retriever, PGVectorStoreRetrieverParams):
 
     name: str = "pgvector-document-retriever"
     connection: PostgreSQL | None = None
+    # The node's other bases default this to "default", but an index name is unique in its schema, so a second
+    # table's vector index was never created. Left unset, the store names the index after its table.
+    index_name: str | None = None
     vector_store: PGVectorStore | None = None
     document_retriever: PGVectorDocumentRetrieverComponent | None = None
 
@@ -105,7 +109,7 @@ class PGVectorDocumentRetriever(Retriever, PGVectorStoreRetrieverParams):
         query_embedding = input_data.embedding
         content_key = input_data.content_key
         embedding_key = input_data.embedding_key
-        filters = input_data.filters or self.filters
+        filters = merge_filters(self.filters, input_data.filters)
         top_k = input_data.top_k or self.top_k
         similarity_threshold = (
             input_data.similarity_threshold

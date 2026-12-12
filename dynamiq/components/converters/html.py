@@ -1,4 +1,4 @@
-import copy
+import codecs
 import html as html_module
 import html.parser
 import re
@@ -10,9 +10,9 @@ from lxml import etree  # nosec
 from lxml import html as lxml_html  # nosec
 
 from dynamiq.components.converters.base import BaseConverter
-from dynamiq.components.converters.utils import get_filename_for_bytesio
+from dynamiq.components.converters.utils import build_source_metadata, get_filename_for_bytesio
 from dynamiq.types import Document, DocumentCreationMode
-
+from dynamiq.utils.logger import logger
 
 UNICODE_BOMS_WITH_NULL_BYTES = (
     b"\xff\xfe",
@@ -20,6 +20,47 @@ UNICODE_BOMS_WITH_NULL_BYTES = (
     b"\xff\xfe\x00\x00",
     b"\x00\x00\xfe\xff",
 )
+UNICODE_BOMS = (*UNICODE_BOMS_WITH_NULL_BYTES, codecs.BOM_UTF8)
+ENCODING_DECLARATION_PATTERN = re.compile(rb"<meta\b[^>]*charset|<\?xml\b[^>]*encoding", re.IGNORECASE)
+BLOCK_TAGS = (
+    "address",
+    "article",
+    "aside",
+    "dd",
+    "details",
+    "dl",
+    "dt",
+    "fieldset",
+    "figcaption",
+    "figure",
+    "footer",
+    "form",
+    "header",
+    "main",
+    "nav",
+    "section",
+    "summary",
+)
+# Elements that break the line, so the words on either side of them inside a table cell stay apart.
+CELL_BREAK_TAGS = {
+    *BLOCK_TAGS,
+    *(f"h{level}" for level in range(1, 7)),
+    "blockquote",
+    "br",
+    "div",
+    "hr",
+    "li",
+    "ol",
+    "p",
+    "pre",
+    "table",
+    "td",
+    "th",
+    "tr",
+    "ul",
+}
+# The HTML standard caps colspan at 1000; a larger value would only pad the row with empty cells.
+MAX_COLSPAN = 1000
 
 
 class HTMLConverter(BaseConverter):
@@ -93,13 +134,31 @@ class HTMLConverter(BaseConverter):
         if b"\x00" in html_content and not html_content.startswith(UNICODE_BOMS_WITH_NULL_BYTES):
             raise ValueError("File content is binary, not HTML")
 
+        parser = None
+        if not html_content.startswith(UNICODE_BOMS) and not ENCODING_DECLARATION_PATTERN.search(html_content):
+            # Without a BOM or a declaration libxml2 reads the bytes as Latin-1, which garbles UTF-8 text.
+            html_content = self._decode_undeclared(html_content).encode("utf-8")
+            parser = lxml_html.HTMLParser(encoding="utf-8")
+
         try:
             # Bytes input lets lxml resolve the charset and encoding declaration itself;
             # a str input makes it reject pages starting with <?xml ... encoding=...?>.
-            return lxml_html.fromstring(html_content)
+            return lxml_html.fromstring(html_content, parser=parser)
         except etree.ParserError:
             cleaned = self._clean_html(html_content.decode("utf-8", errors="replace"))
             return lxml_html.fromstring(cleaned)
+
+    @staticmethod
+    def _decode_undeclared(html_content: bytes) -> str:
+        """Decode a page that names no encoding: UTF-8 when the bytes are valid UTF-8, else Windows-1252."""
+        try:
+            return html_content.decode("utf-8")
+        except UnicodeDecodeError:
+            # Windows-1252 is what browsers assume for Western pages and a superset of Latin-1.
+            text = html_content.decode("cp1252", errors="replace")
+            if "\ufffd" in text:
+                logger.warning("HTML content is neither UTF-8 nor Windows-1252; undecodable bytes were replaced.")
+            return text
 
     @staticmethod
     def _clean_html(html_content: str) -> str:
@@ -137,9 +196,10 @@ class HTMLConverter(BaseConverter):
 
         markdown_content = re.sub(r"\n{4,}", "\n\n", markdown_content)
         markdown_content = markdown_content.strip()
+        if not markdown_content:
+            raise ValueError(f"HTML file '{filepath}' contains no extractable content.")
 
-        metadata = copy.deepcopy(metadata)
-        metadata["file_path"] = filepath
+        metadata = build_source_metadata(metadata, filepath)
 
         return [Document(content=markdown_content, metadata=metadata)]
 
@@ -189,6 +249,7 @@ class MarkdownConverter:
             "blockquote": self.handle_blockquote,
             "div": self.handle_block,
             "span": self.handle_inline,
+            **{tag: self.handle_block for tag in BLOCK_TAGS},
         }
 
         self.list_state = []
@@ -232,11 +293,27 @@ class MarkdownConverter:
             child_md = self.convert_element(child)
             if child_md:
                 result.append(child_md)
-            if child.tail and child.tail.strip():
-                result.append(child.tail)
+            if child.tail:
+                result.append(child.tail if child.tail.strip() else None)
 
-        separator = "\n" if add_linebreaks else ""
-        return separator.join([r for r in result if r and r.strip()])
+        if add_linebreaks:
+            return "\n".join([r for r in result if r and r.strip()])
+        return self._join_inline(result)
+
+    @staticmethod
+    def _join_inline(parts: list[str | None]) -> str:
+        """Join inline markdown, where None marks whitespace in the source that separates two words."""
+        joined = ""
+        pending_space = False
+        for part in parts:
+            if part is None:
+                pending_space = bool(joined)
+                continue
+            if pending_space and not joined[-1].isspace() and not part[0].isspace():
+                joined += " "
+            pending_space = False
+            joined += part
+        return joined
 
     def handle_document(self, element: lxml_html.HtmlElement) -> str:
         """Handle document element (html or body)"""
@@ -416,9 +493,34 @@ class MarkdownConverter:
         if not self.in_table:
             return ""
 
-        content = element.text_content()
-        self.current_row.append(content.strip())
+        content = " ".join(self._cell_text(element).split())
+        self.current_row.append(content.replace("|", "\\|"))
+        # A cell spanning several columns keeps the cells after it under their own headers.
+        self.current_row.extend([""] * (self._colspan(element) - 1))
         return ""
+
+    @classmethod
+    def _cell_text(cls, element: lxml_html.HtmlElement) -> str:
+        """Return the text of a cell, separating the text of block elements and line breaks with spaces."""
+        is_break = element.tag in CELL_BREAK_TAGS
+        parts = [" "] if is_break else []
+        if element.text and element.tag not in ("script", "style"):
+            parts.append(element.text)
+        for child in element:
+            if isinstance(child.tag, str):
+                parts.append(cls._cell_text(child))
+            if child.tail:
+                parts.append(child.tail)
+        if is_break:
+            parts.append(" ")
+        return "".join(parts)
+
+    @staticmethod
+    def _colspan(element: lxml_html.HtmlElement) -> int:
+        try:
+            return min(max(int(element.get("colspan", "1")), 1), MAX_COLSPAN)
+        except ValueError:
+            return 1
 
     def handle_blockquote(self, element: lxml_html.HtmlElement) -> str:
         """Handle blockquote elements"""

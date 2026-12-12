@@ -3,11 +3,14 @@ from unittest.mock import MagicMock, patch
 import pytest
 from pydantic import ValidationError
 
+from dynamiq import Workflow
+from dynamiq.connections import PostgreSQL
+from dynamiq.flows import Flow
 from dynamiq.nodes.writers.base import WriterInputSchema
 from dynamiq.nodes.writers.pgvector import PGVectorDocumentWriter
 from dynamiq.runnables import RunnableConfig
 from dynamiq.storages.vector.base import BaseWriterVectorStoreParams
-from dynamiq.storages.vector.pgvector.pgvector import PGVectorStore
+from dynamiq.storages.vector.pgvector.pgvector import PGVectorIndexMethod, PGVectorStore
 
 
 @pytest.fixture
@@ -66,3 +69,38 @@ def test_execute_with_missing_documents_key(pgvector_document_writer):
 
     with pytest.raises(ValidationError):
         pgvector_document_writer.execute(WriterInputSchema(), config)
+
+
+def test_language_and_index_method_reach_the_store_and_survive_a_yaml_round_trip(tmp_path):
+    with patch("dynamiq.connections.connections.PostgreSQL.connect", return_value=MagicMock()):
+        writer = PGVectorDocumentWriter(
+            id="writer",
+            connection=PostgreSQL(host="db", user="u", password="p", database="d"),
+            table_name="docs",
+            dimension=2,
+            language="german",
+            index_method=PGVectorIndexMethod.HNSW,
+        )
+        yaml_path = tmp_path / "workflow.yaml"
+        Workflow(flow=Flow(nodes=[writer])).to_yaml_file(yaml_path)
+        loaded = Workflow.from_yaml_file(str(yaml_path), init_components=True).flow.nodes[0]
+
+    for node in (writer, loaded):
+        assert node.vector_store.language == "german"
+        assert node.vector_store.index_method == PGVectorIndexMethod.HNSW
+
+
+def test_writers_of_different_tables_give_their_vector_indexes_different_names():
+    with patch("dynamiq.connections.connections.PostgreSQL.connect", return_value=MagicMock()):
+        index_names = {
+            PGVectorDocumentWriter(
+                connection=PostgreSQL(host="db", user="u", password="p", database="d"),
+                table_name=table_name,
+                dimension=2,
+                index_method=PGVectorIndexMethod.HNSW,
+            ).vector_store.index_name
+            for table_name in ("docs_a", "docs_b")
+        }
+
+    # An index name is unique in its schema, so CREATE INDEX IF NOT EXISTS skipped the second table's index.
+    assert len(index_names) == 2

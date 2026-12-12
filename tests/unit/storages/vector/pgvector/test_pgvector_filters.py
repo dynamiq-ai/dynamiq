@@ -58,10 +58,10 @@ def test_convert_filters_to_query_not_in_is_parenthesized_inside_and():
 @pytest.mark.parametrize(
     "operator, value, expected",
     [
-        ("in", [1, 2], "(metadata->>'page')::int = ANY(%s::int[])"),
-        ("in", [1.5, 2.5], "(metadata->>'page')::float = ANY(%s::float[])"),
+        ("in", [1, 2], "THEN metadata->>'page' END)::numeric = ANY(%s::numeric[])"),
+        ("in", [1.5, 2.5], "THEN metadata->>'page' END)::numeric = ANY(%s::numeric[])"),
         ("in", ["a", "b"], "(metadata->>'page')::text = ANY(%s::text[])"),
-        ("not in", [1, 2], "(metadata->>'page')::int IS NULL OR (metadata->>'page')::int != ALL(%s::int[])"),
+        ("not in", [1, 2], "THEN metadata->>'page' END)::numeric != ALL(%s::numeric[])"),
         ("in", [True], "(metadata->>'page')::bool = ANY(%s::bool[])"),
         ("in", [], "metadata->>'page' = ANY(%s::text[])"),
     ],
@@ -108,3 +108,25 @@ def test_unknown_dotted_field_is_rejected(field):
 def test_non_string_field_is_rejected():
     with pytest.raises(VectorStoreFilterException, match="must be a string"):
         _convert_filters_to_query({"field": 1, "operator": "==", "value": "v"})
+
+
+@pytest.mark.parametrize("operator", ["==", "!=", ">", ">=", "<", "<="])
+def test_numeric_filter_compares_stored_numbers_the_same_for_int_and_float_values(operator):
+    int_query, int_params = _convert_filters_to_query({"field": "rating", "operator": operator, "value": 3})
+    float_query, float_params = _convert_filters_to_query({"field": "rating", "operator": operator, "value": 3.0})
+
+    # Casting to the value's Python type failed the whole query on a stored 4.5 when the value was the int 3.
+    assert int_query.as_string(None) == float_query.as_string(None)
+    assert "::numeric" in int_query.as_string(None)
+    assert (int_params, float_params) == ((3,), (3.0,))
+
+
+def test_numeric_filter_casts_only_stored_values_that_hold_a_number():
+    query, _ = _convert_filters_to_query({"field": "rating", "operator": ">", "value": 3})
+
+    # A stored bool or word compares as NULL instead of failing the whole query on the cast.
+    assert query.as_string(None) == (
+        " WHERE (CASE WHEN (metadata->>'rating') ~ "
+        "'^[[:space:]]*[-+]?([0-9]+[.]?[0-9]*|[.][0-9]+)([eE][-+]?[0-9]+)?[[:space:]]*$' "
+        "THEN metadata->>'rating' END)::numeric > %s"
+    )

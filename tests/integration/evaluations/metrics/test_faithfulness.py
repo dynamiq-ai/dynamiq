@@ -276,3 +276,74 @@ def test_faithfulness_evaluator_with_list_of_lists(openai_node):
     for computed, expected, reason in zip(faithfulness_scores, expected_scores, reasonings):
         assert abs(computed - expected) < 0.01, f"Expected {expected}, got {computed}"
         assert isinstance(reason, str) and reason.strip() != "", "Reasoning is empty."
+
+
+def test_faithfulness_counts_statements_without_verdict_as_unfaithful(openai_node, llm_replies):
+    statements = [
+        "The Eiffel Tower is in Paris.",
+        "The Eiffel Tower was completed in 1889.",
+        "The Eiffel Tower is made of gold.",
+        "The Eiffel Tower is 1000 meters tall.",
+    ]
+    llm_replies(
+        {"statements": statements},
+        {
+            "results": [
+                {"statement": statements[0], "verdict": 1, "reason": "The context says so."},
+                {"statement": statements[1], "verdict": 1, "reason": "The context gives the year."},
+            ]
+        },
+    )
+
+    result = FaithfulnessEvaluator(llm=openai_node).run(
+        questions=["Tell me about the Eiffel Tower."],
+        answers=["The Eiffel Tower in Paris was completed in 1889, is made of gold and is 1000 meters tall."],
+        contexts=["The Eiffel Tower is a wrought-iron tower in Paris, completed in 1889."],
+    )
+
+    assert result.results[0].score == 0.5
+    assert "Faithful Statements = 2 out of 4" in result.results[0].reasoning
+
+
+def test_faithfulness_ignores_verdicts_beyond_the_statements(openai_node, llm_replies):
+    statements = ["The Eiffel Tower is in Paris.", "The Eiffel Tower is made of gold."]
+    llm_replies(
+        {"statements": statements},
+        {
+            "results": [
+                {"statement": statements[0], "verdict": 1, "reason": "The context says so."},
+                {"statement": statements[1], "verdict": 0, "reason": "The context says wrought iron."},
+                {"statement": "The Eiffel Tower is a tower.", "verdict": 1, "reason": "The context says so."},
+                {"statement": "The Eiffel Tower is in France.", "verdict": 1, "reason": "Paris is in France."},
+            ]
+        },
+    )
+
+    result = FaithfulnessEvaluator(llm=openai_node).run(
+        questions=["Tell me about the Eiffel Tower."],
+        answers=["The Eiffel Tower in Paris is made of gold."],
+        contexts=["The Eiffel Tower is a wrought-iron tower in Paris."],
+    )
+
+    assert result.results[0].score == 0.5
+
+
+def test_faithfulness_reads_textual_verdicts(openai_node, llm_replies):
+    statements = ["The Eiffel Tower is in Paris.", "The Eiffel Tower is made of gold."]
+    llm_replies(
+        {"statements": statements},
+        {
+            "results": [
+                {"statement": statements[0], "verdict": "Yes", "reason": "The context says so."},
+                {"statement": statements[1], "verdict": "no", "reason": "The context says wrought iron."},
+            ]
+        },
+    )
+
+    result = FaithfulnessEvaluator(llm=openai_node).run(
+        questions=["Tell me about the Eiffel Tower."],
+        answers=["The Eiffel Tower is in Paris and is made of gold."],
+        contexts=["The Eiffel Tower is a wrought-iron tower in Paris, completed in 1889."],
+    )
+
+    assert result.results[0].score == 0.5

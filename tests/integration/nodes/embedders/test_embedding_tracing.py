@@ -73,7 +73,9 @@ def test_workflow_with_openai_text_embedder(mock_embedding_executor_truncate_tra
     )
 
 
-def test_workflow_with_openai_document_embedder(mock_embedding_executor_truncate_tracing):
+def test_workflow_with_openai_document_embedder(
+    mock_embedding_executor_truncate_tracing, mock_embedding_tracing_output
+):
     connection = connections.OpenAI(
         id=str(uuid.uuid4()),
         api_key="api_key",
@@ -98,11 +100,12 @@ def test_workflow_with_openai_document_embedder(mock_embedding_executor_truncate
         config=RunnableConfig(callbacks=[tracing]),
     )
 
+    embedded = {"documents": [document[0].model_copy(update=mock_embedding_tracing_output)]}
     expected_result = RunnableResult(
         status=RunnableStatus.SUCCESS,
         input=input,
         output={
-            **input,
+            **embedded,
             "meta": {
                 "model": model,
                 "usage": {
@@ -137,7 +140,7 @@ def test_workflow_with_openai_document_embedder(mock_embedding_executor_truncate
     openai_run = tracing_runs[2]
     assert openai_run.parent_run_id == flow_run.id
     embedder_tracing_output = {
-        **input,
+        **embedded,
         "meta": {
             "model": "text-embedding-3-small",
             "usage": {"usage": {"completion_tokens": 0, "prompt_tokens": 6, "total_tokens": 6}},

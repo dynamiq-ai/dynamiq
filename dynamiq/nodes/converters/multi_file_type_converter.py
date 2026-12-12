@@ -752,7 +752,8 @@ class MultiFileTypeConverter(Node):
             return "csv"
         if isinstance(converter, ExcelFileConverter):
             return "text" if metadata.get("document_type") == DocumentType.TABLE_ROW.value else "markdown"
-        if isinstance(converter, (DOCXFileConverter, HTMLConverter)):
+        # The LLM converters transcribe pages and images as Markdown, so splitters can follow their headings.
+        if isinstance(converter, (DOCXFileConverter, HTMLConverter, LLMPDFConverter, LLMImageConverter)):
             return "markdown"
         if isinstance(converter, TextFileConverter) and source_type == FileType.MARKDOWN.value:
             return "markdown"

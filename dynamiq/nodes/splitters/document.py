@@ -1,9 +1,10 @@
 from typing import Any, ClassVar, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 from dynamiq.components.splitters.document import DocumentSplitBy
 from dynamiq.components.splitters.document import DocumentSplitter as DocumentSplitterComponent
+from dynamiq.components.splitters.document import validate_split_overlap
 from dynamiq.connections.managers import ConnectionManager
 from dynamiq.nodes.node import Node, NodeGroup, ensure_config
 from dynamiq.runnables import RunnableConfig
@@ -23,12 +24,12 @@ class DocumentSplitter(Node):
     and avoids exceeding the maximum context length of language models.
 
     Args:
-        split_by (Literal["word", "sentence", "page", "passage"], optional): Determines the unit by
-            which the document should be split. Defaults to "word".
+        split_by (Literal["word", "sentence", "page", "passage", "title", "character"], optional): Determines
+            the unit by which the document should be split. Defaults to "passage".
         split_length (int, optional): Maximum number of units (as defined by `split_by`) to include
-            in each split. Defaults to 200.
+            in each split. Defaults to 10.
         split_overlap (int, optional): Number of units that should overlap between consecutive
-            splits. Defaults to 0.
+            splits; smaller than `split_length`. Defaults to 0.
 
     Attributes:
         group (Literal[NodeGroup.SPLITTERS]): The group of the node.
@@ -46,6 +47,11 @@ class DocumentSplitter(Node):
     split_overlap: int = 0
     document_splitter: DocumentSplitterComponent = None
     input_schema: ClassVar[type[DocumentSplitterInputSchema]] = DocumentSplitterInputSchema
+
+    @model_validator(mode="after")
+    def check_split_overlap(self) -> "DocumentSplitter":
+        validate_split_overlap(self.split_length, self.split_overlap)
+        return self
 
     @property
     def to_dict_exclude_params(self):

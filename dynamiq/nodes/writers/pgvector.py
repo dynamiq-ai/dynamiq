@@ -23,6 +23,9 @@ class PGVectorDocumentWriter(Writer, PGVectorStoreWriterParams):
 
     name: str = "pgvector-document-writer"
     connection: PostgreSQL | str | None = None
+    # The node's other bases default this to "default", but an index name is unique in its schema, so a second
+    # table's vector index was never created. Left unset, the store names the index after its table.
+    index_name: str | None = None
     vector_store: PGVectorStore | None = None
 
     def __init__(self, **kwargs):

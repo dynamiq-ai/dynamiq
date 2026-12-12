@@ -121,9 +121,8 @@ class TestEmbedDocumentsAsync:
         docs = [Document(content="one"), Document(content="two")]
         result = await embedder.embed_documents_async(docs)
 
-        assert result["documents"] is docs
-        assert docs[0].embedding == [0.0]
-        assert docs[1].embedding == [1.0]
+        assert [doc.embedding for doc in result["documents"]] == [[0.0], [1.0]]
+        assert [doc.embedding for doc in docs] == [None, None]
         assert result["meta"]["model"] == "text-embedding-3-small"
 
     @pytest.mark.asyncio

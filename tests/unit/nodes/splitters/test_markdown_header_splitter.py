@@ -61,7 +61,7 @@ def test_markdown_header_splitter_ignores_headers_inside_indented_code_block():
 
 
 def test_markdown_header_splitter_allows_up_to_three_spaces_before_a_header():
-    splitter = MarkdownHeaderSplitter()
+    splitter = MarkdownHeaderSplitter(strip_headers=True)
     splitter.init_components()
     text = "   # Title\nbody"
 
@@ -73,7 +73,7 @@ def test_markdown_header_splitter_allows_up_to_three_spaces_before_a_header():
 
 
 def test_markdown_header_splitter_drops_closing_hashes_from_header_text():
-    splitter = MarkdownHeaderSplitter()
+    splitter = MarkdownHeaderSplitter(strip_headers=True)
     splitter.init_components()
     text = "# Guide #\nintro\n## Usage ##   \nRun it.\n### C# ###\nnotes\n#### Tips#\nmore"
 
@@ -87,7 +87,7 @@ def test_markdown_header_splitter_drops_closing_hashes_from_header_text():
 
 
 def test_markdown_header_splitter_header_of_only_closing_hashes_is_empty():
-    splitter = MarkdownHeaderSplitter()
+    splitter = MarkdownHeaderSplitter(strip_headers=True)
     splitter.init_components()
     text = "# Guide\nintro\n### ###\nnotes\n##\tUsage\t##\nRun it."
 
@@ -99,7 +99,7 @@ def test_markdown_header_splitter_header_of_only_closing_hashes_is_empty():
 
 
 def test_markdown_header_splitter_accepts_tab_after_header_marker():
-    splitter = MarkdownHeaderSplitter()
+    splitter = MarkdownHeaderSplitter(strip_headers=True)
     splitter.init_components()
     text = "# Guide\nintro\n##\tUsage\nRun it."
 
@@ -114,3 +114,18 @@ def test_markdown_header_splitter_uses_component_default_headers():
     splitter = MarkdownHeaderSplitter()
 
     assert splitter.headers_to_split_on == MarkdownHeaderSplitterComponent.DEFAULT_HEADERS_TO_SPLIT_ON
+
+
+def test_markdown_header_splitter_keeps_headings_in_chunks_by_default():
+    # Two sections with the same body differ only by their headings, so the headings must reach the embedded text.
+    text = "# Reset password\nOpen Settings and choose Security.\n# Delete account\nOpen Settings and choose Security."
+    splitter = MarkdownHeaderSplitter()
+    splitter.init_components()
+
+    chunks = splitter.execute(splitter.input_schema(documents=[Document(content=text)]))["documents"]
+
+    assert [chunk.content for chunk in chunks] == [
+        "# Reset password\nOpen Settings and choose Security.",
+        "# Delete account\nOpen Settings and choose Security.",
+    ]
+    assert [chunk.metadata["h1"] for chunk in chunks] == ["Reset password", "Delete account"]

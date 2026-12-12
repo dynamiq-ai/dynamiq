@@ -1,5 +1,6 @@
 import asyncio
 import base64
+import functools
 import inspect
 import ipaddress
 import math
@@ -9,12 +10,15 @@ from enum import Enum
 from io import BytesIO
 from json import JSONEncoder, loads
 from types import NoneType, UnionType
-from typing import Any, Union, get_args, get_origin
+from typing import TYPE_CHECKING, Any, Union, get_args, get_origin
 from uuid import UUID, uuid4
 
 from pydantic import BaseModel, PydanticUserError, RootModel
 
 from dynamiq.utils.files import DiskFile
+
+if TYPE_CHECKING:
+    import tiktoken
 
 TRUNCATE_EMBEDDINGS_LIMIT = 20
 TRUNCATE_LIST_LIMIT = 50
@@ -25,6 +29,9 @@ class UntruncatedList(list):
 
 
 CHARS_PER_TOKEN = 4
+# OpenAI's embedding models take at most 8191 tokens per input.
+EMBEDDING_MAX_INPUT_TOKENS = 8191
+FALLBACK_EMBEDDING_ENCODING = "cl100k_base"
 
 # Values for these keys are credentials; traces and logs must not persist them in cleartext.
 TRACING_REDACTED_KEYS = frozenset({"mcp_http_headers"})
@@ -64,47 +71,82 @@ class TruncationMethod(str, Enum):
     MIDDLE = "MIDDLE"
 
 
+@functools.lru_cache(maxsize=64)
+def get_token_encoding(model: str | None = None) -> "tiktoken.Encoding":
+    """
+    Return the tiktoken encoding of a model, or cl100k_base when tiktoken does not know the model.
+
+    A provider prefix such as "azure/" is ignored when the full name is unknown.
+    """
+    # Deferred: this module is imported by every other one, and tiktoken adds about 50 ms that only long inputs need.
+    import tiktoken
+
+    for name in (model, model.rsplit("/", 1)[-1]) if model else ():
+        try:
+            return tiktoken.encoding_for_model(name)
+        except KeyError:
+            continue
+    return tiktoken.get_encoding(FALLBACK_EMBEDDING_ENCODING)
+
+
 def truncate_text_for_embedding(
     text: str,
-    max_tokens: int = 8192,
+    max_tokens: int = EMBEDDING_MAX_INPUT_TOKENS,
     truncation_method: TruncationMethod | str = TruncationMethod.MIDDLE,
     truncation_message: str = "...[truncated for embedding]...",
+    model: str | None = None,
 ) -> str:
     """
     Truncate text for embedding models to prevent token limit exceeded errors.
 
+    Tokens are counted with the model's tiktoken encoding, or cl100k_base for a model tiktoken does not know.
+
     Args:
         text: The text to potentially truncate
-        max_tokens: Maximum allowed token count (default: 8192 for most embedding models)
+        max_tokens: Maximum allowed token count (default: 8191, the input limit of OpenAI's embedding models)
         truncation_method: Method to use for truncation (TruncationMethod.START/END/MIDDLE)
         truncation_message: Message to insert when truncating
+        model: The embedding model, whose encoding counts the tokens
 
     Returns:
-        Truncated text that should fit within the embedding model's token limits
+        Truncated text that fits within max_tokens tokens
     """
-    if not text:
+    # Every token holds at least one byte, so a text with no more bytes than max_tokens needs no tokenizer.
+    if not text or len(text.encode("utf-8")) <= max_tokens:
         return text
 
-    max_chars = max_tokens * CHARS_PER_TOKEN
-
-    if len(text) <= max_chars:
+    encoding = get_token_encoding(model)
+    tokens = encoding.encode(text, disallowed_special=())
+    if len(tokens) <= max_tokens:
         return text
 
-    truncation_msg_len = len(truncation_message)
+    message_tokens = len(encoding.encode(truncation_message, disallowed_special=()))
+    if max_tokens <= message_tokens:
+        return _decode_tokens(encoding, tokens[:max_tokens])
 
-    if max_chars <= truncation_msg_len:
-        simple_msg = "...[truncated]..."
-        if max_chars <= len(simple_msg):
-            return text[:max_chars]
-        return simple_msg
+    budget = max_tokens - message_tokens
+    while True:
+        if truncation_method == TruncationMethod.START or truncation_method == "START":
+            head, tail = 0, budget
+        elif truncation_method == TruncationMethod.END or truncation_method == "END":
+            head, tail = budget, 0
+        else:
+            head, tail = budget // 2, budget - budget // 2
+        truncated = (
+            _decode_tokens(encoding, tokens[:head])
+            + truncation_message
+            + _decode_tokens(encoding, tokens[len(tokens) - tail :])
+        )
+        # Text joined at a cut can tokenize into a few more tokens than its parts did.
+        overflow = len(encoding.encode(truncated, disallowed_special=())) - max_tokens
+        if overflow <= 0 or budget == 0:
+            return truncated
+        budget = max(budget - overflow, 0)
 
-    if truncation_method == TruncationMethod.START or truncation_method == "START":
-        return truncation_message + text[-(max_chars - truncation_msg_len) :]
-    elif truncation_method == TruncationMethod.END or truncation_method == "END":
-        return text[: max_chars - truncation_msg_len] + truncation_message
-    else:
-        half_length = (max_chars - truncation_msg_len) // 2
-        return text[:half_length] + truncation_message + text[-half_length:]
+
+def _decode_tokens(encoding: "tiktoken.Encoding", tokens: list[int]) -> str:
+    # A cut can split a character's bytes; dropping the partial character keeps the text free of replacement marks.
+    return encoding.decode_bytes(tokens).decode("utf-8", errors="ignore")
 
 
 def generate_uuid() -> str:

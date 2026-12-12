@@ -1,5 +1,11 @@
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
+if TYPE_CHECKING:
+    from dynamiq.types import Document
+
+
+# How many ids of documents without an embedding an error names.
+MISSING_EMBEDDING_IDS_SHOWN = 10
 
 DEFAULT_SEARCHABLE_TEXT_METADATA_FIELDS: tuple[str, ...] = (
     "filename",
@@ -35,6 +41,46 @@ def normalize_filters(filters: dict[str, Any] | None) -> dict[str, Any] | None:
         conditions.append({"field": field, "operator": operator, "value": value})
 
     return {"operator": "AND", "conditions": conditions}
+
+
+def _as_filter_group(filters: dict[str, Any]) -> dict[str, Any]:
+    """Normalize filters for merge_filters, wrapping a single comparison in an AND group."""
+    is_structured = ("operator" in filters and "conditions" in filters) or {"field", "operator", "value"}.issubset(
+        filters
+    )
+    # A store's native syntax, such as {"tenant": {"$eq": "acme"}}, would be misread as equality conditions.
+    if not is_structured and any(key.startswith("$") or isinstance(value, dict) for key, value in filters.items()):
+        raise ValueError(
+            f"Cannot combine filters {filters} with other filters: write them as Dynamiq filters, either "
+            '{"field": value} pairs or {"operator": ..., "conditions": [...]} groups.'
+        )
+    normalized = normalize_filters(filters)
+    if "conditions" not in normalized:
+        return {"operator": "AND", "conditions": [normalized]}
+    return normalized
+
+
+def merge_filters(configured: dict[str, Any] | None, requested: dict[str, Any] | None) -> dict[str, Any] | None:
+    """
+    Combine a node's configured filters with filters requested at run time, so that both apply.
+
+    Requested filters only narrow the configured ones, so a scope such as a tenant filter set on the node
+    cannot be dropped by a caller. Either side alone is returned unchanged. Otherwise both are normalized,
+    two AND groups are flattened into one, and any other pair is nested in an AND group.
+
+    Raises:
+        ValueError: If both are set and one is in a store's native syntax rather than Dynamiq's.
+    """
+    if not configured:
+        return requested or None
+    if not requested:
+        return configured
+
+    configured_group = _as_filter_group(configured)
+    requested_group = _as_filter_group(requested)
+    if configured_group["operator"] == requested_group["operator"] == "AND":
+        return {"operator": "AND", "conditions": [*configured_group["conditions"], *requested_group["conditions"]]}
+    return {"operator": "AND", "conditions": [configured_group, requested_group]}
 
 
 def create_file_id_filter(file_id: str) -> dict:
@@ -97,3 +143,22 @@ def create_pgvector_file_ids_filter(file_ids: list[str]) -> dict:
         dict: The filter conditions for pgvector.
     """
     return {"field": "metadata.file_id", "operator": "in", "value": file_ids}
+
+
+def raise_for_documents_without_embedding(documents: list["Document"]) -> None:
+    """
+    Raise if a document has no embedding, which a vector store would keep but never find by vector.
+
+    Args:
+        documents (list[Document]): The documents to write.
+
+    Raises:
+        ValueError: If any document has no embedding. The message names the first of them.
+    """
+    missing = [str(document.id) for document in documents if not document.embedding]
+    if not missing:
+        return
+    named = ", ".join(missing[:MISSING_EMBEDDING_IDS_SHOWN])
+    if len(missing) > MISSING_EMBEDDING_IDS_SHOWN:
+        named += f" and {len(missing) - MISSING_EMBEDDING_IDS_SHOWN} more"
+    raise ValueError(f"{len(missing)} document(s) have no embedding: {named}. Embed the documents before writing them.")

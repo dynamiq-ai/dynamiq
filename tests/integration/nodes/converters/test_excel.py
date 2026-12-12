@@ -1,4 +1,6 @@
+import re
 import zipfile
+from datetime import datetime
 from io import BytesIO
 
 import pytest
@@ -288,3 +290,112 @@ def test_multi_file_converter_detects_type_without_extension():
     assert documents[0]["metadata"]["file_type"] == "markdown"
     assert documents[1]["metadata"]["source_file_type"] == "text"
     assert documents[1]["metadata"]["file_type"] == "text"
+
+
+def test_excel_converter_decodes_windows_1252_csv():
+    buffer = BytesIO("Name,City,Amount\r\nJosé Núñez,Zürich,€1200\r\nRenée Lefèvre,Besançon,€80\r\n".encode("cp1252"))
+    buffer.name = "payees.csv"
+
+    content = run_and_get_documents(ExcelFileConverter(), [buffer])[0]["content"]
+
+    assert "| José Núñez | Zürich | €1200 |" in content
+    assert "| Renée Lefèvre | Besançon | €80 |" in content
+
+
+@pytest.mark.parametrize(
+    ("content", "expected"),
+    [
+        (
+            b"Name;Amount;Rate\r\nAlpha GmbH;1.234,50;12,5%\r\nBeta AG;99,00;7%\r\n",
+            "| Name | Amount | Rate |\n| --- | --- | --- |\n"
+            "| Alpha GmbH | 1.234,50 | 12,5% |\n| Beta AG | 99,00 | 7% |",
+        ),
+        (
+            b"Name\tAmount\nAlpha\t1,234.50\nBeta\t99.00\n",
+            "| Name | Amount |\n| --- | --- |\n| Alpha | 1,234.50 |\n| Beta | 99.00 |",
+        ),
+        (
+            b'id,comment\n1,"a; b; c"\n2,"d; e"\n',
+            "| id | comment |\n| --- | --- |\n| 1 | a; b; c |\n| 2 | d; e |",
+        ),
+    ],
+    ids=["semicolon", "tab", "comma-with-semicolons-in-quotes"],
+)
+def test_excel_converter_detects_the_csv_delimiter(content, expected):
+    buffer = BytesIO(content)
+    buffer.name = "export.csv"
+
+    assert run_and_get_documents(ExcelFileConverter(), [buffer])[0]["content"] == expected
+
+
+def build_xlsx_with_wrong_dimension(filename: str = "export.xlsx") -> BytesIO:
+    """Build a workbook whose sheet declares its used range as A1 only, as some exporters write it."""
+    source = build_xlsx_bytesio(filename)
+    output = BytesIO()
+    with zipfile.ZipFile(source) as archive_in, zipfile.ZipFile(output, "w") as archive_out:
+        for item in archive_in.infolist():
+            data = archive_in.read(item.filename)
+            if item.filename == "xl/worksheets/sheet1.xml":
+                data = re.sub(rb'<dimension ref="[^"]*"/>', b'<dimension ref="A1"/>', data)
+            archive_out.writestr(item, data)
+    output.seek(0)
+    output.name = filename
+    return output
+
+
+@pytest.mark.parametrize(
+    ("mode", "expected"),
+    [
+        (DocumentCreationMode.ONE_DOC_PER_FILE, ["| name | age |\n| --- | --- |\n| Alice | 30 |\n| Bob | 25 |"]),
+        (DocumentCreationMode.ONE_DOC_PER_SHEET, ["| name | age |\n| --- | --- |\n| Alice | 30 |\n| Bob | 25 |"]),
+        (
+            DocumentCreationMode.ONE_DOC_PER_ROW,
+            ["Sheet: People\nname: Alice\nage: 30", "Sheet: People\nname: Bob\nage: 25"],
+        ),
+    ],
+)
+def test_excel_converter_reads_cells_outside_the_declared_dimension(mode, expected):
+    converter = ExcelFileConverter(workbook_document_creation_mode=mode)
+
+    documents = run_and_get_documents(converter, [build_xlsx_with_wrong_dimension()])
+
+    assert [document["content"] for document in documents] == expected
+
+
+@pytest.mark.parametrize("filename", ["macros.xlsm", "template.xltx", "macro_template.xltm"])
+def test_multi_file_converter_converts_macro_and_template_workbooks(filename):
+    documents = run_and_get_documents(MultiFileTypeConverter(), [build_xlsx_bytesio(filename)])
+
+    assert documents[0]["content"] == "| name | age |\n| --- | --- |\n| Alice | 30 |\n| Bob | 25 |"
+
+
+def test_excel_converter_renders_cell_values_as_excel_displays_them():
+    workbook = ExcelWorkbook()
+    sheet = workbook.active
+    sheet.title = "Q1"
+    sheet.append(["Growth", "Ratio", "Report date", "Posted at", "Revenue", "Budget", "Change", "Units", "Code"])
+    sheet.append(
+        [
+            0.125,
+            0.08410000000000001,
+            datetime(2024, 3, 31),
+            datetime(2024, 3, 31, 14, 30),
+            1234567.891,
+            1500,
+            -0.004,
+            42,
+            "A-7",
+        ]
+    )
+    for column, number_format in {"A": "0.0%", "E": "#,##0.00", "F": '"$"#,##0', "G": "0%"}.items():
+        sheet[f"{column}2"].number_format = number_format
+    buffer = BytesIO()
+    workbook.save(buffer)
+    buffer.seek(0)
+    buffer.name = "results.xlsx"
+
+    content = run_and_get_documents(ExcelFileConverter(), [buffer])[0]["content"]
+
+    assert content.splitlines()[-1] == (
+        "| 12.5% | 0.0841 | 2024-03-31 | 2024-03-31 14:30:00 | 1,234,567.89 | $1,500 | 0% | 42 | A-7 |"
+    )

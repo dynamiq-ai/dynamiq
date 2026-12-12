@@ -127,3 +127,42 @@ def test_token_splitter_keeps_replacement_character_from_source():
     assert "\ufffd" in "".join(chunk for chunk, _, _ in spans)
     for chunk, start_index, end_index in spans:
         assert chunk == text[start_index:end_index]
+
+
+def test_token_splitter_emits_no_whitespace_only_chunks():
+    # Layout-mode PDF text: a run of blank, space-filled lines longer than a whole chunk.
+    text = "Page 1 text about refunds." + ("\n" + " " * 120) * 400 + "Page 2 text about invoices."
+    splitter = TokenSplitter()
+    splitter.init_components()
+
+    chunks = splitter.execute(splitter.input_schema(documents=[Document(content=text)]))["documents"]
+
+    assert all(chunk.content.strip() for chunk in chunks)
+    assert set(text.split()) <= set(" ".join(chunk.content for chunk in chunks).split())
+
+
+@pytest.mark.parametrize("parent_chunk_size", [None, 64])
+def test_token_splitter_strips_chunk_edges_and_keeps_start_index(parent_chunk_size):
+    text = "alpha beta gamma delta epsilon zeta eta theta"
+    splitter = TokenSplitter(chunk_size=4, chunk_overlap=0, parent_chunk_size=parent_chunk_size)
+    splitter.init_components()
+
+    chunks = splitter.execute(splitter.input_schema(documents=[Document(content=text)]))["documents"]
+    child_chunks = [chunk for chunk in chunks if not chunk.metadata.get("is_parent")]
+
+    assert [chunk.content for chunk in child_chunks] == ["alpha beta gamma delta", "epsilon zeta eta", "theta"]
+    for chunk in chunks:
+        start_index = chunk.metadata["start_index"]
+        assert text[start_index : start_index + len(chunk.content)] == chunk.content
+    if parent_chunk_size:
+        assert all("parent_chunk_id" in chunk.metadata for chunk in child_chunks)
+
+
+def test_token_splitter_keeps_chunk_edges_without_strip_whitespace():
+    splitter = TokenSplitter(chunk_size=4, chunk_overlap=0, strip_whitespace=False)
+    splitter.init_components()
+    document = Document(content="alpha beta gamma delta epsilon zeta eta theta")
+
+    chunks = splitter.execute(splitter.input_schema(documents=[document]))["documents"]
+
+    assert [chunk.content for chunk in chunks] == ["alpha beta gamma delta", " epsilon zeta eta", " theta"]

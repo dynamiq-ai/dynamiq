@@ -1,5 +1,19 @@
-from dynamiq.nodes.retrievers.retriever import VectorStoreRetriever
+import uuid
+from unittest.mock import MagicMock, patch
+
+import pytest
+
+from dynamiq import connections
+from dynamiq.checkpoints.types import RunPausedException
+from dynamiq.nodes.agents.exceptions import ToolExecutionException
+from dynamiq.nodes.embedders import OpenAITextEmbedder
+from dynamiq.nodes.retrievers import WeaviateDocumentRetriever
+from dynamiq.nodes.retrievers.retriever import VectorStoreRetriever, VectorStoreRetrieverInputSchema
+from dynamiq.runnables import RunnableConfig, RunnableResult, RunnableStatus
+from dynamiq.runnables.base import RunnableResultError
+from dynamiq.storages.vector import WeaviateVectorStore
 from dynamiq.types import Document
+from dynamiq.types.cancellation import CanceledException, CancellationConfig, CancellationToken
 
 
 def _retriever(**kwargs) -> VectorStoreRetriever:
@@ -135,3 +149,134 @@ def test_format_content_strips_outer_content_whitespace_only():
     )
 
     assert "Content:\nFirst paragraph.\n\nSecond paragraph.\n--- End Source 1 ---" in content
+
+
+def _wired_retriever(**kwargs) -> VectorStoreRetriever:
+    store = MagicMock(spec=WeaviateVectorStore)
+    store.client = MagicMock()
+    return VectorStoreRetriever(
+        text_embedder=OpenAITextEmbedder(connection=connections.OpenAI(id=str(uuid.uuid4()), api_key="key")),
+        document_retriever=WeaviateDocumentRetriever(vector_store=store, index_name="idx"),
+        **kwargs,
+    )
+
+
+def _success(output: dict) -> RunnableResult:
+    return RunnableResult(status=RunnableStatus.SUCCESS, input={}, output=output)
+
+
+def test_cancel_during_embedding_ends_the_run_canceled():
+    token = CancellationToken()
+
+    def embed_and_cancel(self, input_data, **kwargs):
+        token.cancel()
+        return _success({"embedding": [0.1]})
+
+    retriever_run = MagicMock(return_value=_success({"documents": []}))
+    with (
+        patch.object(OpenAITextEmbedder, "run", embed_and_cancel),
+        patch.object(WeaviateDocumentRetriever, "run", retriever_run),
+    ):
+        result = _wired_retriever().run(
+            input_data={"query": "q"}, config=RunnableConfig(cancellation=CancellationConfig(token=token))
+        )
+
+    assert result.status == RunnableStatus.CANCELED
+    assert result.error.type is CanceledException
+    retriever_run.assert_not_called()
+
+
+def test_canceled_child_run_ends_the_run_canceled():
+    canceled = RunnableResult(
+        status=RunnableStatus.CANCELED,
+        input={},
+        output=None,
+        error=RunnableResultError(type=CanceledException, message="canceled"),
+    )
+    with (
+        patch.object(OpenAITextEmbedder, "run", return_value=_success({"embedding": [0.1]})),
+        patch.object(WeaviateDocumentRetriever, "run", return_value=canceled),
+    ):
+        result = _wired_retriever().run(input_data={"query": "q"})
+
+    assert result.status == RunnableStatus.CANCELED
+    assert result.error.type is CanceledException
+
+
+def test_pause_raised_inside_the_retrieval_is_not_turned_into_a_tool_error():
+    with patch.object(OpenAITextEmbedder, "run", side_effect=RunPausedException("waiting for input")):
+        result = _wired_retriever().run(input_data={"query": "q"})
+
+    assert result.status == RunnableStatus.FAILURE
+    assert result.error.type is RunPausedException
+    assert result.error.recoverable is False
+
+
+def test_child_failure_stays_a_recoverable_tool_error_with_its_cause():
+    failed = RunnableResult(
+        status=RunnableStatus.FAILURE,
+        input={},
+        output=None,
+        error=RunnableResultError(type=ValueError, message="index missing"),
+    )
+    with (
+        patch.object(OpenAITextEmbedder, "run", return_value=_success({"embedding": [0.1]})),
+        patch.object(WeaviateDocumentRetriever, "run", return_value=failed),
+    ):
+        with pytest.raises(ToolExecutionException) as error:
+            _wired_retriever().execute(VectorStoreRetrieverInputSchema(query="q"), config=RunnableConfig())
+
+    assert error.value.recoverable is True
+    assert "index missing" in str(error.value)
+    assert error.value.__cause__ is not None
+    assert "index missing" in str(error.value.__cause__)
+
+
+def _hybrid_alpha_reaching_the_store(retriever_kwargs: dict, tool_kwargs: dict, input_data: dict) -> float:
+    store = MagicMock(spec=WeaviateVectorStore)
+    store.client = MagicMock()
+    store._hybrid_retrieval.return_value = []
+    tool = VectorStoreRetriever(
+        text_embedder=OpenAITextEmbedder(connection=connections.OpenAI(id=str(uuid.uuid4()), api_key="key")),
+        document_retriever=WeaviateDocumentRetriever(vector_store=store, index_name="idx", **retriever_kwargs),
+        **tool_kwargs,
+    )
+    with patch.object(OpenAITextEmbedder, "run", return_value=_success({"embedding": [0.1]})):
+        result = tool.run(input_data={"query": "q"} | input_data)
+
+    assert result.status == RunnableStatus.SUCCESS
+    return store._hybrid_retrieval.call_args.kwargs["alpha"]
+
+
+@pytest.mark.parametrize(
+    "retriever_kwargs, tool_kwargs, input_data, expected",
+    [
+        ({"alpha": 1.0}, {}, {}, 1.0),
+        ({}, {}, {}, 0.5),
+        ({"alpha": 1.0}, {"alpha": 0.2}, {}, 0.2),
+        ({"alpha": 1.0}, {"alpha": 0.2}, {"alpha": 0.0}, 0.0),
+    ],
+    ids=["store-retriever-alpha", "default", "tool-alpha", "input-alpha"],
+)
+def test_alpha_applies_the_most_specific_setting(retriever_kwargs, tool_kwargs, input_data, expected):
+    assert _hybrid_alpha_reaching_the_store(retriever_kwargs, tool_kwargs, input_data) == expected
+
+
+def test_input_filters_narrow_the_tool_filters_instead_of_replacing_them():
+    retriever_run = MagicMock(return_value=_success({"documents": []}))
+    with (
+        patch.object(OpenAITextEmbedder, "run", return_value=_success({"embedding": [0.1]})),
+        patch.object(WeaviateDocumentRetriever, "run", retriever_run),
+    ):
+        result = _wired_retriever(filters={"tenant": "acme"}).run(
+            input_data={"query": "q", "filters": {"source": "wiki"}}
+        )
+
+    assert result.status == RunnableStatus.SUCCESS
+    assert retriever_run.call_args.kwargs["input_data"]["filters"] == {
+        "operator": "AND",
+        "conditions": [
+            {"field": "tenant", "operator": "==", "value": "acme"},
+            {"field": "source", "operator": "==", "value": "wiki"},
+        ],
+    }

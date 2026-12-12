@@ -3,7 +3,7 @@ from io import BytesIO
 from pathlib import Path
 from typing import Any, Literal
 
-from charset_normalizer import from_bytes
+from charset_normalizer import CharsetMatch, from_bytes
 
 from dynamiq.components.converters.base import BaseConverter
 from dynamiq.components.converters.utils import build_source_metadata, get_filename_for_bytesio
@@ -20,9 +20,68 @@ _BOM_ENCODINGS: list[tuple[bytes, str]] = [
 ]
 
 
+# Windows and Excel save Western European text in Windows-1252, which charset_normalizer often scores no better than,
+# or below, code pages that decode the same bytes to other letters (cp1250, cp1257, cp775).
+WINDOWS_1252 = "cp1252"
+# DOS, classic Mac OS, EBCDIC and HP code pages, which few files written today use.
+_RARELY_USED_CODE_PAGES = frozenset(
+    {
+        "cp037",
+        "cp273",
+        "cp424",
+        "cp437",
+        "cp500",
+        "cp720",
+        "cp737",
+        "cp775",
+        "cp850",
+        "cp852",
+        "cp855",
+        "cp856",
+        "cp857",
+        "cp858",
+        "cp860",
+        "cp861",
+        "cp862",
+        "cp863",
+        "cp864",
+        "cp865",
+        "cp866",
+        "cp869",
+        "cp875",
+        "cp1006",
+        "cp1026",
+        "cp1125",
+        "cp1140",
+        "hp_roman8",
+        "mac_cyrillic",
+        "mac_greek",
+        "mac_iceland",
+        "mac_latin2",
+        "mac_roman",
+        "mac_turkish",
+    }
+)
+
+
+def _decodes_as(match: CharsetMatch, encoding: str) -> bool:
+    return encoding == match.encoding or encoding in match.could_be_from_charset
+
+
+def _windows_1252_is_likeliest(data: bytes, matches: list[CharsetMatch]) -> bool:
+    """Whether Windows-1252 decodes the bytes with no more chaos than any other encoding still in common use."""
+    if not any(_decodes_as(match, WINDOWS_1252) for match in matches):
+        # charset_normalizer stops early once multi-byte encodings look plausible, so it may not have tried cp1252.
+        matches = [*matches, *from_bytes(data, cp_isolation=[WINDOWS_1252])]
+    contenders = [match for match in matches if match.encoding not in _RARELY_USED_CODE_PAGES] or matches
+    lowest_chaos = min(match.chaos for match in contenders)
+    return any(_decodes_as(match, WINDOWS_1252) for match in contenders if match.chaos <= lowest_chaos)
+
+
 def detect_encoding(data: bytes) -> str:
     """
     Detect the encoding of the data using charset_normalizer.
+    Windows-1252 wins a tie with the other encodings in common use.
     If detection fails, fallback to "utf-8".
     """
     try:
@@ -30,7 +89,7 @@ def detect_encoding(data: bytes) -> str:
         best = result.best()
 
         if best and best.encoding:
-            encoding = best.encoding
+            encoding = WINDOWS_1252 if _windows_1252_is_likeliest(data, list(result)) else best.encoding
 
             try:
                 data.decode(encoding)
@@ -47,30 +106,43 @@ def detect_encoding(data: bytes) -> str:
     return "utf-8"
 
 
-def decode_text_bytes(data: bytes) -> str:
+def detect_text_encoding(data: bytes) -> str:
     """
-    Decode raw bytes to text: BOM, then strict UTF-8, then charset detection, then UTF-8
-    with ``errors="replace"``. Always returns a string.
+    Choose the encoding of text: the one its BOM names, then UTF-8 when the bytes are valid UTF-8,
+    then charset detection. The bytes may be the start of a longer text: a character cut off at
+    their end does not rule out UTF-8.
     """
     for bom, encoding in _BOM_ENCODINGS:
         if data.startswith(bom):
-            try:
-                return data.decode(encoding)
-            except UnicodeDecodeError:
-                break
+            return encoding
 
+    # UTF-16 or UTF-32 text without a BOM is valid UTF-8 when its characters are ASCII, but then most bytes are NUL.
+    if data.count(b"\x00") * 4 < len(data):
+        try:
+            codecs.getincrementaldecoder("utf-8")().decode(data, final=False)
+            return "utf-8"
+        except UnicodeDecodeError:
+            pass
+    return detect_encoding(data)
+
+
+def decode_text_bytes(data: bytes, source: str | None = None) -> str:
+    """
+    Decode raw bytes to text in the encoding ``detect_text_encoding`` chooses, replacing
+    the bytes that do not decode and dropping NUL characters. Always returns a string.
+
+    Args:
+        data: The bytes to decode.
+        source: The file the bytes come from, named in the warning logged when bytes are replaced.
+    """
+    encoding = detect_text_encoding(data)
     try:
-        return data.decode("utf-8")
+        text = data.decode(encoding)
     except UnicodeDecodeError:
-        pass
-
-    encoding = detect_encoding(data)
-    try:
-        return data.decode(encoding)
-    except UnicodeDecodeError:
-        pass
-
-    return data.decode("utf-8", errors="replace")
+        logger.warning(f"{source or 'Text'} is not valid {encoding}; undecodable bytes were replaced with U+FFFD.")
+        text = data.decode(encoding, errors="replace")
+    # NUL is not a text character, and stores such as PostgreSQL reject text that holds it.
+    return text.replace("\x00", "")
 
 
 class TextFileConverter(BaseConverter):
@@ -119,8 +191,7 @@ class TextFileConverter(BaseConverter):
             with open(file, "rb") as f:
                 data = f.read()
 
-        encoding = self._detect_encoding(data)
-        content = data.decode(encoding, errors="replace")
+        content = decode_text_bytes(data, source=filepath)
 
         return self._create_documents(
             filepath=filepath,

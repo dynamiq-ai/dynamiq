@@ -459,3 +459,69 @@ def test_workflow_with_csv_converter_corrupted_file(
     assert response.output[csv_converter.id]["status"] == RunnableStatus.FAILURE.value
     assert "error" in response.output[csv_converter.id]
     assert response.output[output_node.id]["status"] == RunnableStatus.SKIP.value
+
+
+WINDOWS_1252_CSV = "Name,City,Amount\r\nJosé Núñez,Zürich,€1200\r\nRenée Lefèvre,Besançon,€80\r\n".encode("cp1252")
+
+
+def test_csv_loader_decodes_windows_1252_file_paths(tmp_path):
+    path = tmp_path / "payees.csv"
+    path.write_bytes(WINDOWS_1252_CSV)
+
+    result = CSVConverter().run(input_data={"file_paths": [str(path)]})
+
+    assert result.status == RunnableStatus.SUCCESS
+    assert [document["content"] for document in result.output["documents"]] == [
+        "Name: José Núñez\nCity: Zürich\nAmount: €1200",
+        "Name: Renée Lefèvre\nCity: Besançon\nAmount: €80",
+    ]
+
+
+def test_csv_loader_decodes_windows_1252_files():
+    buffer = BytesIO(WINDOWS_1252_CSV)
+    buffer.name = "payees.csv"
+
+    result = CSVConverter().run(input_data={"files": [buffer]})
+
+    assert result.status == RunnableStatus.SUCCESS
+    assert [document["content"] for document in result.output["documents"]] == [
+        "Name: José Núñez\nCity: Zürich\nAmount: €1200",
+        "Name: Renée Lefèvre\nCity: Besançon\nAmount: €80",
+    ]
+
+
+def test_csv_loader_decodes_utf16_without_byte_order_mark():
+    buffer = BytesIO("Name,City\r\nAnna,Oslo\r\nBjorn,Bergen\r\n".encode("utf-16-le"))
+    buffer.name = "people.csv"
+
+    result = CSVConverter().run(input_data={"files": [buffer]})
+
+    assert result.status == RunnableStatus.SUCCESS
+    assert [document["content"] for document in result.output["documents"]] == [
+        "Name: Anna\nCity: Oslo",
+        "Name: Bjorn\nCity: Bergen",
+    ]
+
+
+@pytest.mark.parametrize("input_type", ["file_paths", "files"])
+def test_csv_loader_keeps_no_rows_of_a_file_that_fails(tmp_path, input_type):
+    contents = {
+        "broken.csv": b'id,name\n1,FIRST_ROW_OF_BROKEN_FILE\n2,"bad"quote\n',
+        "valid.csv": b"id,name\n1,Valid\n",
+    }
+    if input_type == "file_paths":
+        sources = []
+        for name, content in contents.items():
+            (tmp_path / name).write_bytes(content)
+            sources.append(str(tmp_path / name))
+    else:
+        sources = []
+        for name, content in contents.items():
+            buffer = BytesIO(content)
+            buffer.name = name
+            sources.append(buffer)
+
+    result = CSVConverter().run(input_data={input_type: sources})
+
+    assert result.status == RunnableStatus.SUCCESS
+    assert [document["content"] for document in result.output["documents"]] == ["id: 1\nname: Valid"]

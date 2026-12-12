@@ -14,6 +14,7 @@ from dynamiq.components.splitters.language import Language
 from dynamiq.components.splitters.markdown_header import MarkdownHeaderSplitterComponent
 from dynamiq.components.splitters.recursive_character import RecursiveCharacterSplitterComponent
 from dynamiq.types import Document, DocumentContentNormalization, DocumentType
+from dynamiq.utils.file_types import FileType
 from dynamiq.utils.logger import logger
 
 
@@ -137,7 +138,7 @@ class AutoSplitterComponent(BaseModel):
     json_convert_lists: bool = False
 
     markdown_headers_to_split_on: list[tuple[str, str]] | None = None
-    markdown_strip_headers: bool = True
+    markdown_strip_headers: bool = False
     markdown_return_each_line: bool = False
 
     html_headers_to_split_on: list[tuple[str, str]] | None = None
@@ -178,8 +179,7 @@ class AutoSplitterComponent(BaseModel):
         strategy, explicit = self._select_strategy(document)
         working_document = self._prepare_document(document, strategy)
         try:
-            output = self._get_splitter(strategy, working_document).run(documents=[working_document])
-            chunks = output["documents"]
+            chunks = self._run_strategy(strategy, working_document)
         except Exception as exc:
             if explicit or not self.fallback_on_error or strategy == self.fallback_strategy:
                 raise
@@ -192,7 +192,22 @@ class AutoSplitterComponent(BaseModel):
             )
             strategy = self.fallback_strategy
             working_document = document
-            chunks = self._get_splitter(strategy, working_document).run(documents=[working_document])["documents"]
+            chunks = self._run_strategy(strategy, working_document)
+        else:
+            if (
+                not explicit
+                and strategy != self.fallback_strategy
+                and self._drops_text(strategy, working_document, chunks)
+            ):
+                logger.warning(
+                    "AutoSplitter strategy %s leaves text of document %s out of every chunk; falling back to %s.",
+                    strategy.value,
+                    document.id,
+                    self.fallback_strategy.value,
+                )
+                strategy = self.fallback_strategy
+                working_document = document
+                chunks = self._run_strategy(strategy, working_document)
 
         if self.refine_structured_chunks and strategy in {
             AutoSplitterStrategy.MARKDOWN_HEADER,
@@ -207,6 +222,25 @@ class AutoSplitterComponent(BaseModel):
                 metadata[self.splitter_metadata_key] = strategy.value
                 chunk.metadata = metadata
         return chunks
+
+    def _run_strategy(self, strategy: AutoSplitterStrategy, document: Document) -> list[Document]:
+        return self._get_splitter(strategy, document).run(documents=[document])["documents"]
+
+    def _drops_text(self, strategy: AutoSplitterStrategy, document: Document, chunks: list[Document]) -> bool:
+        """Whether a Markdown split left words of the document out of every chunk's content and header metadata.
+
+        A heading followed by another heading of its level, or by the end of the document, has no chunk to carry it.
+        """
+        if strategy != AutoSplitterStrategy.MARKDOWN_HEADER:
+            return False
+        header_keys = [key for _, key in self._get_splitter(strategy, document).headers_to_split_on]
+        placed_words: set[str] = set()
+        for chunk in chunks:
+            placed_words.update(_words(chunk.content))
+            for key in header_keys:
+                if (header := (chunk.metadata or {}).get(key)) is not None:
+                    placed_words.update(_words(str(header)))
+        return not _words(document.content) <= placed_words
 
     def _prepare_document(self, document: Document, strategy: AutoSplitterStrategy) -> Document:
         if not self.repair_flattened_markdown or strategy != AutoSplitterStrategy.MARKDOWN_HEADER:
@@ -304,10 +338,14 @@ class AutoSplitterComponent(BaseModel):
         if features.extension in _EXTENSION_TO_LANGUAGE:
             return AutoSplitterStrategy.CODE, False
 
-        if self.infer_from_content and _looks_like_html(content):
+        # A PDF or a presentation is never HTML, so a word in angle brackets is prose there. Its text is Markdown when
+        # the Textract, Unstructured or LLM converters wrote it, but one line starting with "# " is more likely prose,
+        # such as "# of seats", so Markdown takes two headings there.
+        min_markdown_headings = 2 if features.is_plain_text_source else 1
+        if self.infer_from_content and not features.is_non_html_source and _looks_like_html(content):
             return AutoSplitterStrategy.HTML_SECTION, False
         if self.infer_from_content and (
-            _looks_like_markdown(content)
+            _looks_like_markdown(content, min_headings=min_markdown_headings)
             or (self.repair_flattened_markdown and _looks_like_flattened_markdown(content))
         ):
             return AutoSplitterStrategy.MARKDOWN_HEADER, False
@@ -406,7 +444,20 @@ class _DocumentFeatures(BaseModel):
     file_type: str | None = None
     extension: str | None = None
     content_type: str | None = None
+    source_file_type: str | None = None
     metadata: dict[str, Any] = Field(default_factory=dict)
+
+    @property
+    def is_plain_text_source(self) -> bool:
+        return self.extension in _PLAIN_TEXT_SOURCE_EXTENSIONS or self.source_file_type in _PLAIN_TEXT_SOURCE_TYPES
+
+    @property
+    def is_non_html_source(self) -> bool:
+        return (
+            self.is_plain_text_source
+            or self.extension in _MARKDOWN_SOURCE_EXTENSIONS
+            or self.source_file_type in _MARKDOWN_SOURCE_TYPES
+        )
 
     @classmethod
     def from_document(cls, document: Document) -> "_DocumentFeatures":
@@ -419,11 +470,13 @@ class _DocumentFeatures(BaseModel):
 
         file_type = metadata.get("file_type") or metadata.get("document_type") or metadata.get("type")
         content_type = metadata.get("content_type") or metadata.get("mime_type") or metadata.get("mimetype")
+        source_file_type = metadata.get("source_file_type")
 
         return cls(
             file_type=_normalize_token(file_type) if file_type else None,
             extension=_normalize_extension(extension) if extension else None,
             content_type=_normalize_token(content_type) if content_type else None,
+            source_file_type=_normalize_token(source_file_type) if source_file_type else None,
             metadata=metadata,
         )
 
@@ -479,6 +532,40 @@ _STRATEGY_ALIASES = {
 }
 
 _PLAIN_TEXT_FILE_TYPES = {"csv", "text", DocumentType.TABLE.value, DocumentType.TABLE_ROW.value}
+
+# Sources by file extension, or by the source_file_type MultiFileTypeConverter stamps. The PDF and presentation
+# converters emit plain text; the document and spreadsheet converters emit Markdown; none of them emits HTML.
+_PLAIN_TEXT_SOURCE_EXTENSIONS = {"odp", "pdf", "ppt", "pptx"}
+_PLAIN_TEXT_SOURCE_TYPES = {FileType.PDF.value, FileType.PRESENTATION.value, FileType.PPTX_PRESENTATION.value}
+_MARKDOWN_SOURCE_EXTENSIONS = {"csv", "doc", "docx", "ods", "odt", "rtf", "tsv", "xls", "xlsm", "xlsx"}
+_MARKDOWN_SOURCE_TYPES = {FileType.DOCUMENT.value, FileType.DOCX_DOCUMENT.value, FileType.SPREADSHEET.value}
+
+_HTML_ELEMENTS = frozenset(
+    {
+        "a", "abbr", "acronym", "address", "applet", "area", "article", "aside", "audio", "b", "base", "basefont",
+        "bdi", "bdo", "bgsound", "big", "blink", "blockquote", "body", "br", "button", "canvas", "caption", "center",
+        "cite", "code", "col", "colgroup", "data", "datalist", "dd", "del", "details", "dfn", "dialog", "dir", "div",
+        "dl", "dt", "em", "embed", "fieldset", "figcaption", "figure", "font", "footer", "form", "frame", "frameset",
+        "h1", "h2", "h3", "h4", "h5", "h6", "head", "header", "hgroup", "hr", "html", "i", "iframe", "image", "img",
+        "input", "ins", "isindex", "kbd", "keygen", "label", "legend", "li", "link", "listing", "main", "map", "mark",
+        "marquee", "math", "menu", "menuitem", "meta", "meter", "multicol", "nav", "nextid", "nobr", "noembed",
+        "noframes", "noscript", "object", "ol", "optgroup", "option", "output", "p", "param", "picture", "plaintext",
+        "pre", "progress", "q", "rb", "rp", "rt", "rtc", "ruby", "s", "samp", "script", "search", "section", "select",
+        "slot", "small", "source", "spacer", "span", "strike", "strong", "style", "sub", "summary", "sup", "svg",
+        "table", "tbody", "td", "template", "textarea", "tfoot", "th", "thead", "time", "title", "tr", "track", "tt",
+        "u", "ul", "var", "video", "wbr", "xmp",
+    }
+)  # fmt: skip
+_HTML_DOCUMENT_TAG = re.compile(r"<(?:!doctype\s+html|html|head|body)\b", re.IGNORECASE)
+_HTML_BLOCK_TAG = re.compile(
+    r"<(/?)(article|aside|blockquote|dd|div|dl|dt|footer|h[1-6]|header|li|main|nav|ol|p|pre|section|table|td|th|tr|ul)"
+    r"\b[^<>]*>",
+    re.IGNORECASE,
+)
+_MIN_BALANCED_HTML_BLOCKS = 3
+_TAG_NAME = re.compile(r"</?([A-Za-z][\w:.-]*)")
+# Comments and elements whose content is not HTML elements, so a "<" inside them opens no tag.
+_OPAQUE_HTML_START = re.compile(r"<!--|<(script|style|textarea|title|xmp|svg|math)\b", re.IGNORECASE)
 
 _EXTENSION_TO_LANGUAGE = {
     "c": Language.C,
@@ -546,18 +633,53 @@ def _normalize_extension(value: Any) -> str:
 
 
 def _looks_like_html(text: str) -> bool:
-    return (
-        re.search(
-            r"<\s*(?:!doctype\s+html|html|body|h[1-6]|p|div|section|article|table|ul|ol|pre|code)\b",
-            text[:4000],
-            re.IGNORECASE,
-        )
-        is not None
+    """Whether the text is an HTML document or fragment that the HTML parser can split without losing words.
+
+    A tag name in prose, such as "<div>" or "<user>", is not enough: the text needs an html, head or body tag or a
+    doctype, or several block elements that are opened and closed. Text with a tag that is not an HTML element, such
+    as "<install_dir>" or the "<y and y>" of "x<y and y>z", is not routed either, since the parser would drop it.
+    """
+    sample = text[:4000]
+    if _HTML_DOCUMENT_TAG.search(sample) is None and _balanced_html_blocks(sample) < _MIN_BALANCED_HTML_BLOCKS:
+        return False
+    return all(
+        name in _HTML_ELEMENTS or "-" in name or ":" in name
+        for name in (match.group(1).lower() for match in _TAG_NAME.finditer(_without_opaque_html(text)))
     )
 
 
-def _looks_like_markdown(text: str) -> bool:
-    return re.search(r"(?m)^\s{0,3}#{1,6}\s+\S", text[:4000]) is not None
+def _balanced_html_blocks(text: str) -> int:
+    opened: dict[str, int] = {}
+    closed: dict[str, int] = {}
+    for match in _HTML_BLOCK_TAG.finditer(text):
+        counts = closed if match.group(1) else opened
+        name = match.group(2).lower()
+        counts[name] = counts.get(name, 0) + 1
+    return sum(min(count, closed.get(name, 0)) for name, count in opened.items())
+
+
+def _without_opaque_html(text: str) -> str:
+    """Drop comments and the content of script, style and similar elements, which may hold a "<" that opens no tag."""
+    parts: list[str] = []
+    position = 0
+    while (start := _OPAQUE_HTML_START.search(text, position)) is not None:
+        parts.append(text[position : start.start()])
+        element = start.group(1)
+        end_pattern = r"-->" if element is None else rf"</{re.escape(element)}\s*>"
+        end = re.compile(end_pattern, re.IGNORECASE).search(text, start.end())
+        if end is None:
+            return "".join(parts)
+        position = end.end()
+    parts.append(text[position:])
+    return "".join(parts)
+
+
+def _words(text: str) -> set[str]:
+    return set(re.findall(r"\w+", text))
+
+
+def _looks_like_markdown(text: str, min_headings: int = 1) -> bool:
+    return len(re.findall(r"(?m)^\s{0,3}#{1,6}\s+\S", text[:4000])) >= min_headings
 
 
 def _looks_like_flattened_markdown(text: str) -> bool:

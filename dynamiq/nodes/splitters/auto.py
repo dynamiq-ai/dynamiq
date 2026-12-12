@@ -56,7 +56,11 @@ class AutoSplitter(BaseSplitterNode):
         default=None,
         description="Pairs of (markdown-prefix, metadata-key) for MarkdownHeaderSplitter.",
     )
-    markdown_strip_headers: bool = Field(default=True, description="Drop Markdown header lines from chunks.")
+    markdown_strip_headers: bool = Field(
+        default=False,
+        description="Drop Markdown header lines from chunks. Kept by default, because a chunk's heading is "
+        "often what tells its text apart from similar text in other sections.",
+    )
     markdown_return_each_line: bool = Field(default=False, description="Emit one Markdown chunk per non-empty line.")
 
     html_headers_to_split_on: list[tuple[str, str]] | None = Field(

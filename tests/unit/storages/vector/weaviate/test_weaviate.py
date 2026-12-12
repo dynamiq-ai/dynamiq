@@ -3,10 +3,13 @@ from unittest.mock import MagicMock, patch
 
 import httpx
 import pytest
-from weaviate.classes.config import DataType
+from weaviate.classes.config import DataType, Tokenization, Vectorizers
 from weaviate.exceptions import UnexpectedStatusCodeError
+from weaviate.util import generate_uuid5
 
+from dynamiq.nodes.dry_run import DryRunMixin
 from dynamiq.storages.vector.exceptions import VectorStoreException
+from dynamiq.storages.vector.policies import DuplicatePolicy
 from dynamiq.storages.vector.weaviate.weaviate import WeaviateVectorStore
 from dynamiq.types import Document
 
@@ -373,3 +376,108 @@ def test_collection_name_that_differs_only_in_case_raises() -> None:
 
     with pytest.raises(UnexpectedStatusCodeError):
         store._create_collection("DOcs", tenant_name=None)
+
+
+def test_created_collection_compares_ids_whole() -> None:
+    store = WeaviateVectorStore.__new__(WeaviateVectorStore)
+    store.content_key = "content"
+    store.client = MagicMock()
+
+    store._create_collection("Docs", tenant_name=None)
+
+    properties = {prop.name: prop for prop in store.client.collections.create.call_args.kwargs["properties"]}
+    assert properties["file_id"].dataType == DataType.TEXT
+    assert properties["file_id"].tokenization == Tokenization.FIELD
+    assert properties["_original_id"].tokenization == Tokenization.FIELD
+
+
+class WordTokenizedCollection:
+    """Stands in for a collection whose file_id property Weaviate created on the first write.
+
+    Such a property is tokenized into words, so a file_id filter for "report-2024" matches every object below: each
+    stored file id holds the words "report" and "2024". Filters on object ids match those ids.
+    """
+
+    def __init__(self, file_ids: dict[str, str]):
+        self.objects = {generate_uuid5(doc_id): file_id for doc_id, file_id in file_ids.items()}
+        self.query = MagicMock()
+        self.query.fetch_objects.side_effect = self._fetch_objects
+        self.data = MagicMock()
+        self.data.delete_many.side_effect = self._delete_many
+
+    def _fetch_objects(self, **kwargs):
+        return SimpleNamespace(
+            objects=[
+                SimpleNamespace(uuid=uuid, properties={"file_id": file_id}) for uuid, file_id in self.objects.items()
+            ]
+        )
+
+    def _delete_many(self, where):
+        if getattr(where, "target", None) == "_id":
+            matched = [uuid for uuid in where.value if uuid in self.objects]
+        else:
+            matched = list(self.objects)
+        for uuid in matched:
+            del self.objects[uuid]
+        return SimpleNamespace(successful=len(matched), failed=0, matches=len(matched))
+
+
+FILE_IDS = {"a": "report-2024", "b": "report-2024-v2", "c": "REPORT-2024", "d": "2024 report"}
+
+
+@pytest.mark.parametrize(
+    "delete",
+    [
+        pytest.param(lambda store: store.delete_documents_by_file_id("report-2024"), id="one-file-id"),
+        pytest.param(lambda store: store.delete_documents_by_file_ids(["report-2024"]), id="file-ids"),
+    ],
+)
+def test_file_id_deletes_keep_documents_of_other_files(delete) -> None:
+    store = WeaviateVectorStore.__new__(WeaviateVectorStore)
+    store._collection = WordTokenizedCollection(FILE_IDS)
+
+    delete(store)
+
+    assert sorted(store._collection.objects.values()) == ["2024 report", "REPORT-2024", "report-2024-v2"]
+
+
+def test_file_id_deletes_go_in_batches() -> None:
+    store = WeaviateVectorStore.__new__(WeaviateVectorStore)
+    store._collection = WordTokenizedCollection(FILE_IDS)
+
+    store.delete_documents_by_file_ids(["report-2024", "2024 report", "other"], batch_size=2)
+
+    assert store._collection.query.fetch_objects.call_count == 2
+    assert sorted(store._collection.objects.values()) == ["REPORT-2024", "report-2024-v2"]
+
+
+def _store_with_vectorizer(vectorizer: Vectorizers) -> WeaviateVectorStore:
+    store = WeaviateVectorStore.__new__(WeaviateVectorStore)
+    DryRunMixin.__init__(store)
+    store.content_key = "content"
+    store._tenant_name = None
+    store._collection = MagicMock()
+    store._collection.config.get.return_value = SimpleNamespace(
+        vectorizer=None, vector_config={"default": SimpleNamespace(vectorizer=SimpleNamespace(vectorizer=vectorizer))}
+    )
+    store.client = MagicMock()
+    store.client.collections.get.return_value.batch.dynamic.return_value.__enter__.return_value.number_errors = 0
+    return store
+
+
+@pytest.mark.parametrize("policy", [DuplicatePolicy.NONE, DuplicatePolicy.SKIP])
+def test_write_documents_without_embeddings_raises_and_writes_nothing(policy) -> None:
+    # Collections Dynamiq creates take the vectors it sends and have no vectorizer to make one.
+    store = _store_with_vectorizer(Vectorizers.NONE)
+
+    with pytest.raises(ValueError, match="plain"):
+        store.write_documents([Document(id="plain", content="tea", metadata={"topic": "tea"})], policy=policy)
+
+    store.client.collections.get.assert_not_called()
+    store._collection.data.insert.assert_not_called()
+
+
+def test_write_documents_without_embeddings_to_a_collection_that_vectorizes() -> None:
+    store = _store_with_vectorizer(Vectorizers.TEXT2VEC_OPENAI)
+
+    assert store.write_documents([Document(id="plain", content="tea", metadata={"topic": "tea"})]) == 1
