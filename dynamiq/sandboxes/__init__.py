@@ -13,6 +13,7 @@ __all__ = [
     "DaytonaSandbox",
     "E2BSandbox",
     "E2BDesktopSandbox",
+    "FlooSandbox",
 ]
 
 if TYPE_CHECKING:
@@ -22,6 +23,7 @@ if TYPE_CHECKING:
     from .daytona import DaytonaSandbox
     from .e2b import E2BSandbox
     from .e2b_desktop import E2BDesktopSandbox
+    from .floo import FlooSandbox
     from .exceptions import SandboxConnectionError
 
 _LAZY_EXPORTS = {
@@ -34,6 +36,7 @@ _LAZY_EXPORTS = {
     "DaytonaSandbox": ".daytona",
     "E2BSandbox": ".e2b",
     "E2BDesktopSandbox": ".e2b_desktop",
+    "FlooSandbox": ".floo",
     "SandboxConnectionError": ".exceptions",
 }
 
