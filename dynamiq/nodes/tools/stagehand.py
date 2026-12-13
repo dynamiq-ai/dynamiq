@@ -15,7 +15,7 @@ from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, field_validator,
 from stagehand import APIStatusError, AsyncStagehand, AuthenticationError, InternalServerError, PermissionDeniedError
 from steel import AsyncSteel
 
-from dynamiq.connections import Browserbase, BrowserUse, SteelBrowser, SteelBrowserEnvironment
+from dynamiq.connections import Browserbase, BrowserUse, ExistingChromium, SteelBrowser, SteelBrowserEnvironment
 from dynamiq.connections.managers import ConnectionManager
 from dynamiq.nodes import NodeGroup
 from dynamiq.nodes.agents.exceptions import ToolExecutionException
@@ -243,7 +243,7 @@ class Stagehand(ConnectionNode):
     group: Literal[NodeGroup.TOOLS] = NodeGroup.TOOLS
     name: str = "stagehand-browser"
     description: str = DESCRIPTION_STAGEHAND
-    connection: Browserbase | SteelBrowser | BrowserUse
+    connection: Browserbase | SteelBrowser | BrowserUse | ExistingChromium
     model_name: str
     fallback_model_name: str | None = Field(
         default=None,
@@ -307,6 +307,15 @@ class Stagehand(ConnectionNode):
     _clone_init_methods_names: ClassVar[list[str]] = ["reset_clone_resources", "init_loop", "init_call_lock"]
 
     @model_validator(mode="after")
+    def validate_existing_chromium_options(self):
+        if isinstance(self.connection, ExistingChromium):
+            if self.browser_context_id is not None or self.is_return_live_view_url_enabled:
+                raise ValueError(
+                    "ExistingChromium uses the operator's browser profile and does not provide a live view URL."
+                )
+        return self
+
+    @model_validator(mode="after")
     def warn_on_cross_provider_fallback(self):
         """Warn when the fallback model cannot authenticate with the configured provider key.
 
@@ -362,14 +371,28 @@ class Stagehand(ConnectionNode):
         """Check if the current connection is an instance of Browser Use Cloud connection."""
         return isinstance(self.connection, BrowserUse)
 
+    def _is_existing_chromium_connection(self) -> bool:
+        return isinstance(getattr(self, "connection", None), ExistingChromium)
+
+    def _browser_error_detail(self, error: Exception) -> str:
+        if self._is_existing_chromium_connection():
+            return type(error).__name__
+        return str(error)
+
     def _uses_local_stagehand_server(self) -> bool:
-        """Steel and Browser Use browsers are driven over CDP by Stagehand's bundled local server."""
-        return self._is_steel_browser_connection() or self._is_browser_use_connection()
+        """Drive the configured browser over CDP using Stagehand's bundled local server."""
+        return (
+            self._is_steel_browser_connection()
+            or self._is_browser_use_connection()
+            or self._is_existing_chromium_connection()
+        )
 
     def is_clone_safe_for_parallel(self) -> bool:
         """Don't clone under browser sharing: a clone would open a SECOND session on the shared
         Context, diverging and clobbering on persist. One instance keeps one session per turn;
         ``execute`` serializes the calls."""
+        if self._is_existing_chromium_connection():
+            return False
         if active_browser_session() is None or self._uses_local_stagehand_server():
             return True
         return False
@@ -620,7 +643,9 @@ class Stagehand(ConnectionNode):
         return buffer.getvalue()
 
     def _get_local_browser_cdp_url(self) -> str:
-        """CDP URL of the browser driven by the local Stagehand server (Steel or Browser Use)."""
+        """CDP URL of the browser driven by the local Stagehand server."""
+        if isinstance(self.connection, ExistingChromium):
+            return self._cdp_url or self.connection.get_cdp_url()
         if self._is_browser_use_connection():
             return self._browser_use_session["cdpUrl"]
         return self._get_steel_browser_cdp_url()
@@ -632,8 +657,8 @@ class Stagehand(ConnectionNode):
                 self._steel_client = AsyncSteel(steel_api_key=self.connection.api_key)
             elif self.connection.environment == SteelBrowserEnvironment.SELF_HOSTED:
                 self._steel_client = AsyncSteel(base_url=self.connection.base_url)
-        elif self._is_browser_use_connection():
-            pass  # The Browser Use API client is created on first use.
+        elif self._is_browser_use_connection() or self._is_existing_chromium_connection():
+            pass  # The local Stagehand server is started on first use.
         else:
             self._browserbase_client = AsyncBrowserbase(api_key=self.connection.browserbase_api_key)
         self.init_loop()
@@ -682,6 +707,11 @@ class Stagehand(ConnectionNode):
             raise
 
     async def upload_files(self, files: list[io.BytesIO]):
+        if self._is_existing_chromium_connection():
+            raise ToolExecutionException(
+                "ExistingChromium has no provider file storage. Use the 'upload' action with a file chooser.",
+                recoverable=False,
+            )
         if self._is_browser_use_connection():
             raise ToolExecutionException(
                 "Session file uploads are not supported for Browser Use; use the 'upload' action.", recoverable=False
@@ -715,7 +745,7 @@ class Stagehand(ConnectionNode):
         Filtered to the keywords sessions.start actually accepts: a stray or 0.4-era key would
         otherwise raise a TypeError outside the tool's error handling.
         """
-        supplied = dict(self.connection.extra_config or {})
+        supplied = dict(getattr(self.connection, "extra_config", None) or {})
         options = {k: v for k, v in supplied.items() if k in _SESSION_START_OPTIONS}
         dropped = sorted(set(supplied) - set(options))
         if dropped:
@@ -772,21 +802,36 @@ class Stagehand(ConnectionNode):
                         self.id,
                         anthropic_base_url,
                     )
-                # The bundled local Stagehand server drives the Steel / Browser Use browser over CDP.
+                model_api_key = self.connection.model_api_key
+                if self._is_existing_chromium_connection() and not model_api_key:
+                    raise ToolExecutionException(
+                        "Set DYNAMIQ_STAGEHAND_MODEL_API_KEY on the Stagehand worker.", recoverable=False
+                    )
                 self.client = AsyncStagehand(
                     server="local",
-                    model_api_key=self.connection.model_api_key,
+                    model_api_key=model_api_key,
                     timeout=self.timeout,
                     local_ready_timeout_s=30.0,
                 )
             if self._stagehand_session is None:
                 self._cdp_url = self._get_local_browser_cdp_url()
-                self._stagehand_session = await self.client.sessions.start(
-                    model_name=self.model_name,
-                    browser={"type": "local", "cdp_url": self._cdp_url},
-                    **self._session_start_options(),
-                )
-                if self._is_browser_use_connection():
+                try:
+                    self._stagehand_session = await self.client.sessions.start(
+                        model_name=self.model_name,
+                        browser={"type": "local", "cdp_url": self._cdp_url},
+                        **self._session_start_options(),
+                    )
+                except Exception as exc:
+                    if not self._is_existing_chromium_connection():
+                        raise
+                    self._cdp_url = None
+                    raise ToolExecutionException(
+                        f"Could not attach Stagehand to existing Chromium ({self._browser_error_detail(exc)}).",
+                        recoverable=not isinstance(exc, (AuthenticationError, PermissionDeniedError)),
+                    ) from None
+                if self._is_existing_chromium_connection():
+                    self._session_id = self._stagehand_session.data.session_id
+                elif self._is_browser_use_connection():
                     self._session_id = self._browser_use_session.get("id")
                 else:
                     self._session_id = getattr(self._steel_browser_session, "id", None)
@@ -876,7 +921,7 @@ class Stagehand(ConnectionNode):
                 else:
                     await resource.stop()
             except Exception as exc:
-                logger.debug(f"Stagehand playwright cleanup ({attr}) failed: {exc}")
+                logger.debug(f"Stagehand playwright cleanup ({attr}) failed: {self._browser_error_detail(exc)}")
         self._pw_page = None
         self._pw_browser = None
         self._playwright = None
@@ -934,7 +979,7 @@ class Stagehand(ConnectionNode):
             fobj.content_type = "image/png"
             return fobj
         except Exception as e:
-            logger.warning(f"Stagehand screenshot capture failed: {e}")
+            logger.warning(f"Stagehand screenshot capture failed: {self._browser_error_detail(e)}")
             return None
 
     def execute(
@@ -971,6 +1016,8 @@ class Stagehand(ConnectionNode):
         Retrieve the downloads archive for the given session.
         Retries until content is non-empty or timeout.
         """
+        if self._is_existing_chromium_connection():
+            return b""
         if self._is_browser_use_connection():
             return await self._download_browser_use_files_archive(session_id)
         if self._is_steel_browser_connection():
@@ -1106,7 +1153,9 @@ class Stagehand(ConnectionNode):
         # Our CDP connection points at the dead browser; a stale handle can still report
         # connected, so drop it rather than let _ensure_page reuse it.
         await self._close_playwright()
-        return ToolExecutionException(f"Browser session expired, retry will start a new one: {exc}", recoverable=True)
+        return ToolExecutionException(
+            f"Browser session expired, retry will start a new one: {self._browser_error_detail(exc)}", recoverable=True
+        )
 
     async def _start_session(self, shared_browser: "SharedSession | None") -> None:
         """Attach this turn to a live browser session, creating or resuming one as needed.
@@ -1166,6 +1215,7 @@ class Stagehand(ConnectionNode):
         )
 
         session = self._stagehand_session
+        is_existing_chromium = self._is_existing_chromium_connection()
         files = []
         try:
             payload = self._build_call_kwargs(getattr(input_data, "model_extra", {}) or {}, input_data.action_type)
@@ -1256,13 +1306,19 @@ class Stagehand(ConnectionNode):
         except (AuthenticationError, PermissionDeniedError) as e:
             # Bad credentials cannot be fixed by retrying the same call. Must precede the generic
             # APIStatusError clause below, which would otherwise swallow them as retryable.
-            raise ToolExecutionException(f"Error message: {e}", recoverable=False)
+            raise ToolExecutionException(f"Error message: {self._browser_error_detail(e)}", recoverable=False) from (
+                None if is_existing_chromium else e
+            )
         except APIStatusError as e:
             if not self._is_session_gone(e):
-                raise ToolExecutionException(f"Error message: {e}", recoverable=True)
-            raise await self._session_expired_error(e, shared_browser)
+                raise ToolExecutionException(f"Error message: {self._browser_error_detail(e)}", recoverable=True) from (
+                    None if is_existing_chromium else e
+                )
+            raise await self._session_expired_error(e, shared_browser) from (None if is_existing_chromium else e)
         except Exception as e:
-            raise ToolExecutionException(f"Error message: {e}", recoverable=True)
+            raise ToolExecutionException(f"Error message: {self._browser_error_detail(e)}", recoverable=True) from (
+                None if is_existing_chromium else e
+            )
 
         screenshot = None
         if self.is_return_screenshot_bytes_enabled and input_data.action_type in (
@@ -1294,17 +1350,17 @@ class Stagehand(ConnectionNode):
                     try:
                         self._run_in_loop(self._stagehand_session.end(), timeout=_CLEANUP_TIMEOUT)
                     except Exception as exc:
-                        logger.warning(f"Stagehand session end failed: {exc}")
+                        logger.warning(f"Stagehand session end failed: {self._browser_error_detail(exc)}")
                 if self._pw_browser is not None or self._playwright is not None:
                     try:
                         self._run_in_loop(self._close_playwright(), timeout=_CLEANUP_TIMEOUT)
                     except Exception as exc:
-                        logger.warning(f"Stagehand playwright close failed: {exc}")
+                        logger.warning(f"Stagehand playwright close failed: {self._browser_error_detail(exc)}")
                 if self.client is not None and hasattr(self.client, "close"):
                     try:
                         self._run_in_loop(self.client.close(), timeout=_CLEANUP_TIMEOUT)
                     except Exception as exc:
-                        logger.warning(f"Stagehand client close failed: {exc}")
+                        logger.warning(f"Stagehand client close failed: {self._browser_error_detail(exc)}")
 
             if not self._loop_alive():
                 pass
@@ -1331,7 +1387,7 @@ class Stagehand(ConnectionNode):
             elif self._browserbase_client and hasattr(self._browserbase_client, "close"):
                 self._run_in_loop(self._browserbase_client.close(), timeout=_CLEANUP_TIMEOUT)
         except Exception as e:
-            logger.warning(f"Stagehand close() failed: {e}")
+            logger.warning(f"Stagehand close() failed: {self._browser_error_detail(e)}")
         finally:
             self.client = None
             self._stagehand_session = None
