@@ -1059,11 +1059,18 @@ class Agent(AgentIterativeCheckpointMixin, Node):
                     videos.append(item)
 
             other_files = []
+            has_workspace = bool(self.sandbox_backend or self.file_store_backend)
             for file in input_data.files or []:
                 if is_image_file(file):
                     images.append(file)
+                    # The model sees it, and code and file tools need the file too. Media the model cannot
+                    # take is added to the files further down.
+                    if has_workspace and self.llm.is_vision_supported:
+                        other_files.append(file)
                 elif is_video_file(file):
                     videos.append(file)
+                    if has_workspace and self.llm.is_video_input_supported:
+                        other_files.append(file)
                 else:
                     other_files.append(file)
 
