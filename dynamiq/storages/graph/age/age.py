@@ -46,20 +46,48 @@ class ApacheAgeGraphStore(BaseGraphStore):
         self,
         query: str,
         parameters: dict[str, Any] | None = None,
+        routing: str | None = None,
         **kwargs: Any,
     ) -> tuple[list[Any], dict[str, Any], list[str]]:
+        """Run a Cypher query through AGE's ``cypher()`` function.
+
+        AGE accepts the graph name and the query only as constants written into the SQL, so they are
+        inlined (the graph name is validated, the query is dollar-quoted). Only the parameters are bound.
+
+        Args:
+            query: Cypher text.
+            parameters: Values for ``$name`` placeholders in the query.
+            routing: 'r' or 'read' runs the query in a read-only transaction.
+        """
         self._ensure_age_loaded()
         params = parameters or {}
         safe_graph = self._validate_label(self.graph_name)
-        sql = "SELECT ag_catalog.agtype_to_json(result) AS result " "FROM cypher(%s, %s, %s::agtype) AS (result agtype)"
+        # agtype_to_json rejects scalars such as integers, so each value is wrapped in a one-item list.
+        statement = sql.SQL(
+            "SELECT ag_catalog.agtype_to_json(ag_catalog.agtype_build_list(result)) AS result "
+            "FROM cypher({graph}, {query}, %s::agtype) AS (result agtype)"
+        ).format(
+            graph=sql.Literal(safe_graph),
+            # psycopg reads % as a placeholder marker, so a literal % in the query must be doubled.
+            query=sql.SQL(self._to_dollar_quoted(query).replace("%", "%%")),
+        )
+        read_only = isinstance(routing, str) and routing.strip().lower() in {"r", "read"}
         with self.client.cursor() as cursor:
-            cursor.execute(sql, (safe_graph, query, json.dumps(params)))
-            rows = cursor.fetchall()
+            if read_only:
+                with self.client.transaction():
+                    cursor.execute("SET TRANSACTION READ ONLY")
+                    cursor.execute(statement, (json.dumps(params),))
+                    rows = cursor.fetchall()
+            else:
+                cursor.execute(statement, (json.dumps(params),))
+                rows = cursor.fetchall()
 
         records: list[Any] = []
         for row in rows:
             value = row["result"] if isinstance(row, dict) else row[0]
-            records.append(value)
+            if isinstance(value, str):
+                value = json.loads(value)
+            records.append(value[0])
 
         summary = {"query": query, "counters": {}, "result_available_after": None}
         return records, summary, []
