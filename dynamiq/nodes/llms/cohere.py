@@ -131,14 +131,21 @@ class Cohere(BaseLLM):
         return messages
 
     def update_completion_params(self, params: dict[str, Any]) -> dict[str, Any]:
-        """Forward Cohere's request-level ``strict_tools`` flag when strict is on.
+        """Forward Cohere's request-level ``strict_tools`` flag when strict is on, and turn citations off with tools.
 
         LiteLLM doesn't expose ``strict_tools`` as a supported Cohere param, so we
         inject it via ``extra_body`` — LiteLLM's HTTP handler merges ``extra_body``
         into the request body, reaching Cohere's Chat API V2. Only sent when strict
         is requested and tools are present.
+
+        After tool results, Command models cite them with ``<co>...</co: 0:[0]>`` markup, which Cohere removes from
+        text replies but leaves in tool-call arguments, such as an agent's final answer. A request with tools
+        therefore asks for no citations.
         """
         params = super().update_completion_params(params)
-        if self.strict_tools and params.get("tools"):
-            params.setdefault("extra_body", {})["strict_tools"] = True
+        if params.get("tools"):
+            extra_body = params.setdefault("extra_body", {})
+            if self.strict_tools:
+                extra_body["strict_tools"] = True
+            extra_body["citation_options"] = {"mode": "OFF"}
         return params

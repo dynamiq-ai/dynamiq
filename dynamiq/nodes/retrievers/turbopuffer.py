@@ -10,6 +10,7 @@ from dynamiq.nodes.retrievers.base import Retriever, RetrieverInputSchema
 from dynamiq.runnables import RunnableConfig
 from dynamiq.storages.vector import TurbopufferVectorStore
 from dynamiq.storages.vector.turbopuffer import TurbopufferRetrieverVectorStoreParams
+from dynamiq.storages.vector.utils import merge_filters
 from dynamiq.types.cancellation import check_cancellation
 
 
@@ -110,7 +111,7 @@ class TurbopufferDocumentRetriever(Retriever, TurbopufferRetrieverVectorStorePar
 
         output = self.document_retriever.run(
             input_data.embedding,
-            filters=input_data.filters or self.filters,
+            filters=merge_filters(self.filters, input_data.filters),
             top_k=input_data.top_k or self.top_k,
             content_key=input_data.content_key,
             query=input_data.query,
