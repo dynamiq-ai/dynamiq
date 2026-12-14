@@ -558,3 +558,22 @@ def test_fallback_failure_reports_the_first_converters_reason_too():
     assert result.status == RunnableStatus.FAILURE
     assert "no extractable text" in result.error.message
     assert "OCR service unavailable" in result.error.message
+
+
+class _EmptyConverter(Node):
+    group: Literal[NodeGroup.CONVERTERS] = NodeGroup.CONVERTERS
+    name: str = "empty-converter"
+
+    def execute(self, input_data, config: RunnableConfig | None = None, **kwargs) -> dict[str, Any]:
+        return {"documents": []}
+
+
+@pytest.mark.parametrize("fallback", [_FailingConverter(), _EmptyConverter()], ids=["fails", "finds-nothing"])
+def test_file_with_nothing_to_extract_is_skipped_when_the_fallback_cannot_read_it_either(fallback):
+    node = MultiFileTypeConverter(fallback_converter=fallback)
+    node.init_components()
+
+    result = node.run(input_data={"files": [_txt("Travel policy", "good.txt"), _txt("", "empty.txt")]})
+
+    assert result.status == RunnableStatus.SUCCESS
+    assert [document.content for document in result.output["documents"]] == ["Travel policy"]

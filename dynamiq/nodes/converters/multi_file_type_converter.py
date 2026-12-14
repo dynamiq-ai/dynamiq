@@ -617,7 +617,8 @@ class MultiFileTypeConverter(Node):
                 f"{fallback_converter_result.error.to_dict()}"
             )
             reason = fallback_converter_result.error.message if fallback_converter_result.error else "unknown error"
-            raise ValueError(f"{fallback_converter_name} execution failed: {reason}")
+            error_cls = FileSkippedError if self._is_skipped_file_error(fallback_converter_result.error) else ValueError
+            raise error_cls(f"{fallback_converter_name} execution failed: {reason}")
         return fallback_converter_result.output, run_depends
 
     def _process_single_file(
@@ -850,6 +851,14 @@ class MultiFileTypeConverter(Node):
             raise
         except Exception as e:
             logger.error(f"Fallback converter also failed: {str(e)}")
+            # A file its own converter found nothing in is skipped, as it is without a fallback, when the fallback
+            # cannot read it either; so is a file only the fallback tried and found nothing in.
+            if isinstance(first_error, FileSkippedError) or (first_error is None and isinstance(e, FileSkippedError)):
+                skips = [error for error in (first_error, e) if isinstance(error, FileSkippedError)]
+                reasons = [self._skip_reason(error) for error in skips]
+                if not isinstance(e, FileSkippedError):
+                    reasons.append(f"The fallback converter failed: {e}")
+                raise FileSkippedError(" ".join(reasons)) from e
             first = f"First error: {first_error}. " if first_error else ""
             raise ValueError(f"All conversion attempts failed. {first}Last error: {str(e)}")
 
