@@ -382,7 +382,10 @@ def _verdicts(*values):
 def test_factual_correctness_recall_is_the_share_of_context_claims_covered(openai_node):
     evaluator = FactualCorrectnessEvaluator(llm=openai_node, mode="recall")
     evaluator._claim_decomposer.run = MagicMock(
-        side_effect=[{"results": [{"claims": ["A.", "A again.", "A once more."]}]}, {"results": [{"claims": ["A.", "B."]}]}]
+        side_effect=[
+            {"results": [{"claims": ["A.", "A again.", "A once more."]}]},
+            {"results": [{"claims": ["A.", "B."]}]},
+        ]
     )
     # All three answer claims are supported, but the answer covers only one of the two context claims.
     evaluator._nli_evaluator.run = MagicMock(side_effect=[_verdicts("1", "1", "1"), _verdicts("1", "0")])
@@ -395,7 +398,10 @@ def test_factual_correctness_recall_is_the_share_of_context_claims_covered(opena
 def test_factual_correctness_f1_uses_context_claim_recall(openai_node):
     evaluator = FactualCorrectnessEvaluator(llm=openai_node, mode="f1", beta=1.0)
     evaluator._claim_decomposer.run = MagicMock(
-        side_effect=[{"results": [{"claims": ["A.", "A again.", "A once more."]}]}, {"results": [{"claims": ["A.", "B."]}]}]
+        side_effect=[
+            {"results": [{"claims": ["A.", "A again.", "A once more."]}]},
+            {"results": [{"claims": ["A.", "B."]}]},
+        ]
     )
     evaluator._nli_evaluator.run = MagicMock(side_effect=[_verdicts("1", "1", "1"), _verdicts("1", "0")])
 

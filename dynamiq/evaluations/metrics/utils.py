@@ -11,8 +11,9 @@ def parse_binary_verdict(value: Any) -> bool:
     Read a binary verdict returned by an LLM judge.
 
     Accepts booleans, the numbers 0 and 1 (also as strings such as "1" or "1.0"), and "true"/"false" or "yes"/"no"
-    in any letter case, with or without a closing "." or "!". Any other value counts as a negative verdict and is logged, so a malformed reply can only
-    lower the score of its own sample and does not abort the other samples of a run.
+    in any letter case, with or without a closing "." or "!". Any other value counts as a negative verdict and is
+    logged, so a malformed reply can only lower the score of its own sample and does not abort the other samples of a
+    run.
 
     Args:
         value: The verdict as parsed from the LLM's JSON output.

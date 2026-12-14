@@ -390,7 +390,14 @@ def test_deletion_filters_that_select_every_document_are_refused(filters):
         {"operator": "NOT", "conditions": [{"field": "file_id", "operator": "in", "value": []}]},
         {"operator": "NOT", "conditions": [{"field": "tags", "operator": "contains_any", "value": []}]},
     ],
-    ids=["empty-and", "nested-empty-and", "or-of-everything", "not-in-nothing", "not-of-in-nothing", "not-of-any-nothing"],
+    ids=[
+        "empty-and",
+        "nested-empty-and",
+        "or-of-everything",
+        "not-in-nothing",
+        "not-of-in-nothing",
+        "not-of-any-nothing",
+    ],
 )
 def test_delete_by_filters_that_select_every_document_deletes_nothing(monkeypatch, store_cls, filters):
     # A conditions list built from an empty selection would otherwise empty the collection.

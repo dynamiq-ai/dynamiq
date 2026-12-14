@@ -106,7 +106,10 @@ def test_ranking_leaves_the_input_documents_scores_unchanged():
 
 
 def test_ranked_documents_do_not_share_metadata_with_the_input_documents():
-    documents = [Document(id="doc", content="Doc", score=0.8, metadata={"date": "01 January, 2999"}), Document(content="x")]
+    documents = [
+        Document(id="doc", content="Doc", score=0.8, metadata={"date": "01 January, 2999"}),
+        Document(content="x"),
+    ]
 
     ranked = _rank(documents, top_k=2)
     ranked[0].metadata["rank"] = 1
