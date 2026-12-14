@@ -1,4 +1,3 @@
-from collections import defaultdict
 from typing import TYPE_CHECKING, Any, Optional
 
 from chromadb.errors import ChromaError, NotFoundError
@@ -6,7 +5,13 @@ from chromadb.errors import ChromaError, NotFoundError
 from dynamiq.connections import Chroma
 from dynamiq.nodes.dry_run import DryRunMixin
 from dynamiq.storages.vector.base import BaseVectorStore
-from dynamiq.storages.vector.exceptions import VectorStoreException
+from dynamiq.storages.vector.exceptions import (
+    VectorStoreDuplicateDocumentException,
+    VectorStoreException,
+    VectorStoreFilterException,
+)
+from dynamiq.storages.vector.policies import DuplicatePolicy
+from dynamiq.storages.vector.utils import normalize_filters, raise_for_documents_without_embedding
 from dynamiq.types import Document
 from dynamiq.types.dry_run import DryRunConfig
 from dynamiq.utils.logger import logger
@@ -25,10 +30,12 @@ CHROMA_OPERATOR_MAPPING = {
     "<=": "$lte",
     "in": "$in",
     "not in": "$nin",
-    # Chroma metadata is scalar-only, so 'contains any' maps to `$in` (value is one of the
-    # given values) — the union/membership check Chroma can express.
     "contains_any": "$in",
 }
+WRITE_BATCH_SIZE = 100
+METADATA_FIELD_PREFIX = "metadata."
+# The filter field _normalize_filters reads as the document ids rather than a metadata key.
+DOCUMENT_IDS_FIELD = "metadata.id"
 
 
 def _embedding_to_list(embedding: Any) -> list[float]:
@@ -96,18 +103,25 @@ class ChromaVectorStore(BaseVectorStore, DryRunMixin):
         """
         return self._collection.count()
 
-    def write_documents(self, documents: list[Document]) -> int:
+    def write_documents(self, documents: list[Document], policy: DuplicatePolicy = DuplicatePolicy.OVERWRITE) -> int:
         """
-        Write (or overwrite) documents into the store.
+        Write (or overwrite) documents into the store, in batches of WRITE_BATCH_SIZE.
 
-        This method processes a list of documents and writes them into the vector store.
+        A document whose id the collection already holds is handled by the policy:
+        - `OVERWRITE` (default) and `NONE`: its content, embedding and metadata are replaced.
+        - `SKIP`: it is kept and the new document is not written.
+        - `FAIL`: nothing is written and an error is raised.
+        When the documents repeat an id, the last of them is written, or the first with `SKIP` and `FAIL`.
 
         Args:
             documents (list[Document]): A list of Document objects to be written into the document
                 store.
+            policy (DuplicatePolicy): How to handle documents whose ids already exist. Defaults to OVERWRITE.
 
         Raises:
-            ValueError: If an item in the documents list is not an instance of the Document class.
+            ValueError: If an item in the documents list is not an instance of the Document class, or a document has
+                no embedding.
+            VectorStoreDuplicateDocumentException: If the policy is FAIL and a document already exists.
 
         Returns:
             int: The number of documents successfully written to the document store.
@@ -118,19 +132,73 @@ class ChromaVectorStore(BaseVectorStore, DryRunMixin):
                     "param 'documents' must contain a list of objects of type Document"
                 )
                 raise ValueError(msg)
+        # Without an embedding, chromadb embeds the content with its own default model, which needs onnxruntime and
+        # makes vectors that queries embedded by Dynamiq do not match.
+        raise_for_documents_without_embedding(documents)
 
-            data = {"ids": [doc.id], "documents": [doc.content]}
+        keeps_existing = policy in (DuplicatePolicy.SKIP, DuplicatePolicy.FAIL)
+        # chromadb rejects a call that names an id twice.
+        unique: dict[str, Document] = {}
+        for doc in documents:
+            if keeps_existing:
+                unique.setdefault(doc.id, doc)
+            else:
+                unique[doc.id] = doc
+        documents = list(unique.values())
 
-            if doc.metadata:
-                data["metadatas"] = [doc.metadata]
+        if policy == DuplicatePolicy.FAIL and (existing := self._existing_ids([doc.id for doc in documents])):
+            raise VectorStoreDuplicateDocumentException(
+                f"Documents {existing} already exist in collection '{self.index_name}'."
+            )
 
-            if doc.embedding:
-                data["embeddings"] = [doc.embedding]
+        written = 0
+        for start in range(0, len(documents), WRITE_BATCH_SIZE):
+            batch = documents[start : start + WRITE_BATCH_SIZE]
+            if keeps_existing:
+                # add keeps a record whose id exists, so a document another writer adds meanwhile is not replaced.
+                existing = set(self._existing_ids([doc.id for doc in batch]))
+                batch = [doc for doc in batch if doc.id not in existing]
+                if not batch:
+                    continue
+                self._collection.add(**self._batch_data(batch, [doc.metadata or None for doc in batch]))
+            else:
+                self._collection.upsert(**self._batch_data(batch, self._replacing_metadatas(batch)))
+            self._track_documents([doc.id for doc in batch])
+            written += len(batch)
 
-            self._collection.add(**data)
-            self._track_documents([doc.id])
+        return written
 
-        return len(documents)
+    def _existing_ids(self, ids: list[str]) -> list[str]:
+        """Return the ids the collection already holds."""
+        existing: list[str] = []
+        for start in range(0, len(ids), WRITE_BATCH_SIZE):
+            existing.extend(self._collection.get(ids=ids[start : start + WRITE_BATCH_SIZE], include=[])["ids"])
+        return existing
+
+    def _replacing_metadatas(self, documents: list[Document]) -> list[dict[str, Any] | None]:
+        """Return metadata that replaces, rather than merges into, the metadata of documents that exist.
+
+        upsert merges metadata into an existing record's, as update does, and removes only keys set to None.
+        """
+        existing = self._collection.get(ids=[doc.id for doc in documents], include=["metadatas"])
+        old_metadata_by_id = {_id: (md or {}) for _id, md in zip(existing["ids"], existing["metadatas"])}
+        metadatas: list[dict[str, Any] | None] = []
+        for doc in documents:
+            new_metadata = doc.metadata or {}
+            stale_keys = {key: None for key in old_metadata_by_id.get(doc.id, {}) if key not in new_metadata}
+            # Chroma rejects an empty metadata dict; None writes none.
+            metadatas.append({**stale_keys, **new_metadata} or None)
+        return metadatas
+
+    @staticmethod
+    def _batch_data(documents: list[Document], metadatas: list[dict[str, Any] | None]) -> dict[str, list]:
+        """Return the arguments of an add or upsert call that writes the documents."""
+        return {
+            "ids": [doc.id for doc in documents],
+            "documents": [doc.content for doc in documents],
+            "embeddings": [doc.embedding for doc in documents],
+            "metadatas": metadatas,
+        }
 
     def replace_document_metadata(self, document_ids: str | list[str], metadata: dict[str, Any]) -> None:
         """
@@ -210,8 +278,14 @@ class ChromaVectorStore(BaseVectorStore, DryRunMixin):
             raise ValueError("No filters provided. No documents will be deleted.")
         else:
             ids, where, where_document = self._normalize_filters(filters)
-            # chromadb 1.x rejects empty filters, which mean no filter.
-            self._collection.delete(ids=ids or None, where=where or None, where_document=where_document or None)
+            if ids == []:
+                return
+            if ids is None and not where and not where_document:
+                raise VectorStoreFilterException(
+                    f"Filters {filters!r} select every document, so nothing was deleted. "
+                    "Use delete_documents(delete_all=True) to delete all documents."
+                )
+            self._collection.delete(ids=ids, where=where or None, where_document=where_document or None)
 
     def delete_collection(self, collection_name: str | None = None):
         """
@@ -254,12 +328,15 @@ class ChromaVectorStore(BaseVectorStore, DryRunMixin):
                 include=["embeddings", "documents", "metadatas", "distances"],
             )
         else:
-            chroma_filters = self._normalize_filters(filters=filters)
+            ids, where, where_document = self._normalize_filters(filters=filters)
+            if ids == []:
+                return [[] for _ in query_embeddings]
             results = self._collection.query(
                 query_embeddings=query_embeddings,
+                ids=ids,
                 n_results=top_k,
-                where=chroma_filters[1] or None,
-                where_document=chroma_filters[2] or None,
+                where=where or None,
+                where_document=where_document or None,
                 include=["embeddings", "documents", "metadatas", "distances"],
             )
 
@@ -310,9 +387,11 @@ class ChromaVectorStore(BaseVectorStore, DryRunMixin):
         """
         if filters:
             ids, where, where_document = self._normalize_filters(filters)
+            if ids == []:
+                return []
             kwargs: dict[str, Any] = {"where": where or None}
 
-            if ids:
+            if ids is not None:
                 kwargs["ids"] = ids
             if where_document:
                 kwargs["where_document"] = where_document
@@ -336,9 +415,7 @@ class ChromaVectorStore(BaseVectorStore, DryRunMixin):
         return self._get_result_to_documents(result)
 
     @staticmethod
-    def _normalize_filters(
-        filters: dict[str, Any]
-    ) -> tuple[list[str], dict[str, Any], dict[str, Any]]:
+    def _normalize_filters(filters: dict[str, Any]) -> tuple[list[str] | None, dict[str, Any], dict[str, Any]]:
         """
         Translate filters to Chroma filters.
 
@@ -346,8 +423,9 @@ class ChromaVectorStore(BaseVectorStore, DryRunMixin):
             filters (Dict[str, Any]): The filters to normalize.
 
         Returns:
-            Tuple[List[str], Dict[str, Any], Dict[str, Any]]: A tuple containing:
-                - A list of document IDs
+            Tuple[List[str] | None, Dict[str, Any], Dict[str, Any]]: A tuple containing:
+                - The document IDs to select, None when the filters select no IDs, or an empty list when no
+                  document can match
                 - A dictionary of 'where' conditions
                 - A dictionary of 'where_document' conditions
 
@@ -359,20 +437,49 @@ class ChromaVectorStore(BaseVectorStore, DryRunMixin):
             raise TypeError("'filters' parameter must be a dictionary")
 
         if "operator" in filters or "conditions" in filters:
+            filters = normalize_filters(filters)
+            if filters is None:
+                return None, {}, {}
             processed_filters = ChromaVectorStore._process_filter_node(filters)
         else:
             return ChromaVectorStore._process_old_filters(filters)
 
-        ids = []
+        ids = None
         where_document = {}
 
-        if "metadata.id" in processed_filters:
-            ids = processed_filters["metadata.id"].get("$eq", [])
-            del processed_filters["metadata.id"]
+        if DOCUMENT_IDS_FIELD in processed_filters:
+            ids = ChromaVectorStore._document_ids(processed_filters.pop(DOCUMENT_IDS_FIELD))
 
         if "content" in processed_filters:
-            where_document["$contains"] = processed_filters["content"].get("$eq", "")
-            del processed_filters["content"]
+            where_document["$contains"] = ChromaVectorStore._contained_text(processed_filters.pop("content"))
+
+        if ChromaVectorStore._matches_nothing(processed_filters):
+            return [], {}, {}
+
+        # Filters combined with others arrive as clauses of a top-level $and. Chroma takes the document ids and the
+        # text condition apart from the metadata conditions and ANDs them, so those clauses move there unchanged.
+        if isinstance(processed_filters.get("$and"), list):
+            metadata_clauses = []
+            for clause in ChromaVectorStore._and_clauses(processed_filters["$and"]):
+                if set(clause) == {"content"}:
+                    if where_document:
+                        raise ValueError("Chroma filters content with one condition only.")
+                    where_document["$contains"] = ChromaVectorStore._contained_text(clause["content"])
+                elif set(clause) == {DOCUMENT_IDS_FIELD}:
+                    selected = ChromaVectorStore._document_ids(clause[DOCUMENT_IDS_FIELD])
+                    ids = selected if ids is None else [document_id for document_id in ids if document_id in selected]
+                elif ChromaVectorStore._matches_nothing(clause):
+                    return [], {}, {}
+                else:
+                    metadata_clauses.append(clause)
+            if metadata_clauses:
+                processed_filters["$and"] = metadata_clauses
+            else:
+                del processed_filters["$and"]
+
+        # Chroma has no metadata key for the document ids or text, so a condition on them left inside an OR or NOT
+        # would compare a key no document holds.
+        ChromaVectorStore._raise_for_nested_id_or_content(processed_filters)
 
         where = processed_filters
 
@@ -400,42 +507,104 @@ class ChromaVectorStore(BaseVectorStore, DryRunMixin):
         return ids, where, where_document
 
     @staticmethod
-    def _process_old_filters(
-        filters: dict[str, Any]
-    ) -> tuple[list[str], dict[str, Any], dict[str, Any]]:
+    def _document_ids(condition: dict[str, Any]) -> list[str]:
         """
-        Process filters in the old format.
-        """
-        filters = dict(filters)
-        ids = []
-        where = defaultdict(list)
-        where_document = defaultdict(list)
-        keys_to_remove = []
+        Return the document IDs that an ID comparison selects.
 
-        for field, value in filters.items():
+        Raises:
+            ValueError: If the comparison is not `==` or `in`, the only ones Chroma can apply to IDs.
+        """
+        if "$eq" in condition:
+            value = condition["$eq"]
+            return list(value) if isinstance(value, list) else [value]
+        if "$in" in condition:
+            return list(condition["$in"])
+        raise ValueError(f"Chroma filters document IDs only with '==' or 'in', not {condition}.")
+
+    @staticmethod
+    def _contained_text(condition: dict[str, Any]) -> str:
+        """
+        Return the text that a content comparison requires the document to contain.
+
+        Raises:
+            ValueError: If the comparison is not `==`, the only one Chroma can apply to content.
+        """
+        if "$eq" not in condition:
+            raise ValueError(f"Chroma filters content only with '==', which matches contained text, not {condition}.")
+        return condition["$eq"]
+
+    @staticmethod
+    def _and_clauses(clauses: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """Return the clauses of an $and, with those of each $and nested in it in their place."""
+        flat = []
+        for clause in clauses:
+            if set(clause) == {"$and"} and isinstance(clause["$and"], list):
+                flat.extend(ChromaVectorStore._and_clauses(clause["$and"]))
+            else:
+                flat.append(clause)
+        return flat
+
+    @staticmethod
+    def _matches_nothing(clause: dict[str, Any]) -> bool:
+        """Whether a clause is a metadata `in` an empty list, which Chroma rejects and no document matches."""
+        if len(clause) != 1:
+            return False
+        condition = next(iter(clause.values()))
+        return (
+            isinstance(condition, dict)
+            and set(condition) == {"$in"}
+            and isinstance(condition["$in"], (list, tuple))
+            and not condition["$in"]
+        )
+
+    @staticmethod
+    def _raise_for_nested_id_or_content(clause: dict[str, Any]) -> None:
+        """
+        Raise if a document ID or content condition is left among the metadata conditions.
+
+        Raises:
+            ValueError: If such a condition sits inside an OR or NOT group, where Chroma cannot apply it.
+        """
+        for key, value in clause.items():
+            if key in (DOCUMENT_IDS_FIELD, "content"):
+                raise ValueError(
+                    "Chroma filters document IDs and content only in conditions that every document must match, "
+                    f"not inside OR or NOT groups: {clause}."
+                )
+            if key.startswith("$") and isinstance(value, list):
+                for nested in value:
+                    ChromaVectorStore._raise_for_nested_id_or_content(nested)
+
+    @staticmethod
+    def _process_old_filters(filters: dict[str, Any]) -> tuple[list[str] | None, dict[str, Any], dict[str, Any]]:
+        """
+        Translate filters given as `{"field": value}` pairs or in Chroma's own syntax.
+
+        A list value matches any of its items, `id` selects document IDs and `content` text the document contains.
+        Several pairs must all match.
+        """
+        ids = None
+        matches_nothing = False
+        clauses = []
+        where_document = {}
+        # As in structured filters, "metadata.topic" names the metadata key "topic".
+        for field, value in ((key.removeprefix("metadata."), value) for key, value in filters.items()):
             if field == "content":
-                keys_to_remove.append(field)
                 where_document["$contains"] = value
             elif field == "id":
-                keys_to_remove.append(field)
-                ids.append(value)
+                ids = list(value) if isinstance(value, (list, tuple)) else [value]
             elif isinstance(value, (list, tuple)):
-                keys_to_remove.append(field)
-                if len(value) == 0:
-                    continue
-                if len(value) == 1:
-                    where[field] = value[0]
-                    continue
-                for v in value:
-                    where["$or"].append({field: v})
+                if value:
+                    clauses.append(ChromaVectorStore._membership_clause(field, list(value)))
+                else:
+                    matches_nothing = True
+            else:
+                clauses.append({field: value})
 
-        for k in keys_to_remove:
-            del filters[k]
-
-        final_where = dict(filters)
-        final_where.update(dict(where))
-
-        return ids, final_where, dict(where_document)
+        if matches_nothing:
+            ids = []
+        where = clauses[0] if len(clauses) == 1 else ({"$and": clauses} if clauses else {})
+        return ids, where, where_document
 
     @staticmethod
     def _process_filter_node(node: dict[str, Any]) -> dict[str, Any]:
@@ -474,6 +643,9 @@ class ChromaVectorStore(BaseVectorStore, DryRunMixin):
             ChromaVectorStore._process_filter_node(condition)
             for condition in node["conditions"]
         ]
+        # Chroma rejects an $and or $or with fewer than two clauses, and one clause means the same on its own.
+        if operator in ("and", "or") and len(conditions) == 1:
+            return conditions[0]
         return {f"${operator}": conditions}
 
     @staticmethod
@@ -494,12 +666,35 @@ class ChromaVectorStore(BaseVectorStore, DryRunMixin):
         operator = node["operator"]
         value = node["value"]
 
+        # "id" names the document ids, as in {"id": [...]} pairs and in the other stores' filters.
+        if field == "id":
+            field = DOCUMENT_IDS_FIELD
+        # Chroma stores metadata keys without the "metadata." prefix that filters of other stores accept.
+        elif field.startswith(METADATA_FIELD_PREFIX) and field != DOCUMENT_IDS_FIELD:
+            field = field.removeprefix(METADATA_FIELD_PREFIX)
+
         chroma_operator = CHROMA_OPERATOR_MAPPING.get(operator)
 
         if chroma_operator is None:
             raise ValueError(f"Unsupported operator: {operator}")
+        if chroma_operator in ("$in", "$nin") and field not in (DOCUMENT_IDS_FIELD, "content"):
+            return ChromaVectorStore._membership_clause(field, value, negated=chroma_operator == "$nin")
 
         return {field: {chroma_operator: value}}
+
+    @staticmethod
+    def _membership_clause(field: str, values: list[Any], negated: bool = False) -> dict[str, Any]:
+        """
+        Build a clause matching a field that holds one of the values, as a single value or as an item of a list.
+
+        `$in` and `$nin` compare a single value, and `$contains` and `$not_contains` look for an item of a list, so
+        both are used.
+        """
+        if not isinstance(values, list) or not values:
+            return {field: {"$nin" if negated else "$in": values}}
+        if negated:
+            return {"$and": [{field: {"$nin": values}}, *({field: {"$not_contains": value}} for value in values)]}
+        return {"$or": [{field: {"$in": values}}, *({field: {"$contains": value}} for value in values)]}
 
     def get_documents_by_id(self, ids: list[str], include_embeddings: bool = False) -> list[Document]:
         """

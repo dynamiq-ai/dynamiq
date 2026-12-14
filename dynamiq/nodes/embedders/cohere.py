@@ -35,7 +35,6 @@ class CohereDocumentEmbedder(DocumentEmbedder):
         description="Cohere embedding task. Use search_document for chunks stored in a RAG index.",
     )
     batch_size: int = Field(default=32, ge=1, le=96)
-    meta_fields_to_embed: list[str] = Field(default_factory=list)
     truncate: Literal["NONE", "START", "END"] = Field(
         default="NONE",
         description="Cohere provider truncation policy. NONE fails instead of silently dropping content.",
@@ -78,9 +77,9 @@ class CohereDocumentEmbedder(DocumentEmbedder):
                 client=self.client,
                 input_type=self.input_type,
                 batch_size=self.batch_size,
-                meta_fields_to_embed=self.meta_fields_to_embed,
                 truncate=self.truncate,
                 dimensions=self.dimensions,
+                **self.document_text_params,
             )
 
 

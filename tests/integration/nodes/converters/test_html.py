@@ -323,6 +323,23 @@ def test_html_converter_pads_narrow_colspan_header_row():
     assert "| Title |  |  |\n| --- | --- | --- |\n| a | b | c |" in _convert_html(content, "colspan.html")
 
 
+def test_html_converter_keeps_the_table_width_when_a_cell_spans_all_columns():
+    # colspan="100" is a common way to write "span every column".
+    content = (
+        b"<table><tr><th>Part</th><th>Qty</th><th>Price</th></tr>"
+        b"<tr><td colspan='100'>Fasteners</td></tr><tr><td>Bolt</td><td>4</td><td>0.10</td></tr></table>"
+    )
+
+    assert _convert_html(content, "parts.html") == (
+        "| Part | Qty | Price |\n| --- | --- | --- |\n| Fasteners |  |  |\n| Bolt | 4 | 0.10 |"
+    )
+
+
+def test_html_converter_drops_a_table_with_only_empty_header_cells():
+    content = b"<p>Before</p><table><tr><th></th><th> </th></tr></table><p>After</p>"
+    assert _convert_html(content, "empty_table.html") == "Before\n\nAfter"
+
+
 def test_html_converter_skips_leading_empty_row():
     content = b"<table><tr></tr><tr><td>A</td><td>B</td></tr><tr><td>1</td><td>2</td></tr></table>"
     assert "| A | B |\n| --- | --- |\n| 1 | 2 |" in _convert_html(content, "empty_row.html")
@@ -412,7 +429,130 @@ def test_workflow_with_html_node_empty_file(request, workflow, html_node, output
     html_result = result.output[html_node.id]
     assert html_result["status"] == RunnableStatus.FAILURE.value
     assert "error" in html_result
-    assert "Document is empty" in html_result["error"]["message"]
+    assert "contains no extractable content" in html_result["error"]["message"]
 
     output_result = result.output[output_node.id]
     assert output_result["status"] == RunnableStatus.SKIP.value
+
+
+def test_html_without_text_fails_naming_the_file():
+    html_buffer = BytesIO(b'<html><body><div id="root"></div><script>render()</script></body></html>')
+    html_buffer.name = "app.html"
+
+    wf_html = Workflow(flow=Flow(nodes=[HTMLConverter()]))
+    response = wf_html.run(input_data={"files": [html_buffer]})
+
+    assert response.status == RunnableStatus.FAILURE
+    error = response.output[wf_html.flow.nodes[0].id]["error"]["message"]
+    assert "'app.html' contains no extractable content" in error
+
+
+@pytest.mark.parametrize("empty_page", [b"", b"  \n\t ", b"<!-- generated page -->"], ids=["empty", "blank", "comment"])
+def test_empty_html_is_skipped_without_losing_the_other_files(empty_page):
+    files = []
+    for name, body in [
+        ("a.html", b"<p>Travel policy</p>"),
+        ("empty.html", empty_page),
+        ("b.html", b"<p>Expense policy</p>"),
+    ]:
+        buffer = BytesIO(body)
+        buffer.name = name
+        files.append(buffer)
+    converter = HTMLConverter()
+    converter.init_components()
+
+    result = converter.run(input_data={"files": files})
+
+    assert result.status == RunnableStatus.SUCCESS
+    assert [document.content for document in result.output["documents"]] == ["Travel policy", "Expense policy"]
+
+
+def test_html_without_text_is_skipped_without_losing_the_other_files():
+    files = []
+    for name, body in [
+        ("a.html", b"<html><body><p>Travel policy</p></body></html>"),
+        ("app.html", b'<html><body><div id="root"></div><script>render()</script></body></html>'),
+        ("b.html", b"<html><body><p>Expense policy</p></body></html>"),
+    ]:
+        buffer = BytesIO(body)
+        buffer.name = name
+        files.append(buffer)
+    converter = HTMLConverter()
+    converter.init_components()
+
+    result = converter.run(input_data={"files": files})
+
+    assert result.status == RunnableStatus.SUCCESS
+    assert [(document.metadata["file_path"], document.content) for document in result.output["documents"]] == [
+        ("a.html", "Travel policy"),
+        ("b.html", "Expense policy"),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("encoding", "text"),
+    [("utf-8", "Policy — the state’s café, ¥1,200 or €9"), ("cp1252", "Politique — l’état du café, €9")],
+)
+def test_html_without_charset_declaration_keeps_non_ascii_text(encoding, text):
+    content = f"<html><head><title>T</title></head><body><p>{text}</p></body></html>".encode(encoding)
+
+    assert text in _convert_html(content, "undeclared.html")
+
+
+@pytest.mark.parametrize(
+    "markup",
+    [
+        '<script>var tag = "<meta charset";</script>',
+        "<!-- <meta charset=utf-8> -->",
+        "</head><body><pre>&lt;meta charset</pre><code><meta charset</code>",
+    ],
+    ids=["script", "comment", "body"],
+)
+def test_html_charset_text_outside_the_head_markup_is_not_a_declaration(markup):
+    content = f"<html><head><title>T</title>{markup}</head><body><p>café</p></body></html>".encode()
+
+    assert "café" in _convert_html(content, "undeclared.html")
+
+
+def test_html_charset_declared_late_in_the_head_is_honoured():
+    head = "<style>" + "p { margin: 0 }\n" * 100 + "</style>"
+    content = f'<html><head>{head}<meta charset="iso-8859-1"></head><body><p>café</p></body></html>'.encode(
+        "iso-8859-1"
+    )
+
+    assert "café" in _convert_html(content, "late_charset.html")
+
+
+@pytest.mark.parametrize(
+    ("content", "expected"),
+    [
+        (
+            b"<div><span>Effective</span> <span>2024-05-01</span> <strong>Policy</strong> <em>HR-12</em></div>",
+            "Effective 2024-05-01 **Policy** *HR-12*",
+        ),
+        (b"<div><span>Deductible</span>\n  <span>$500</span></div>", "Deductible $500"),
+        (b"<div>Line one<br>Line two</div>", "Line one\nLine two"),
+        (b"<div>Mc<b>Donald</b> farm</div>", "Mc**Donald** farm"),
+        (b"<dl><dt>Deductible</dt><dd>$500</dd><dt>Copay</dt><dd>$20</dd></dl>", "Deductible\n\n$500\n\nCopay\n\n$20"),
+        (b"<section>Members</section><article>keep rates</article>", "Members\n\nkeep rates"),
+    ],
+)
+def test_html_converter_keeps_word_boundaries_between_elements(content, expected):
+    assert _convert_html(content, "words.html") == expected
+
+
+def test_html_converter_keeps_table_cell_boundaries_and_columns():
+    content = (
+        b"<table><tr><th>Plan</th><th>Coverage</th><th>Notes</th></tr>"
+        b"<tr><td>Gold</td><td>90%</td><td>In network<br>Out of network</td></tr>"
+        b"<tr><td>Silver | Basic</td><td>70%</td><td><p>Para A.</p><p>Para B.</p></td></tr>"
+        b"<tr><td colspan='2'>Bronze</td><td>Mc<b>Donald</b> plan</td></tr></table>"
+    )
+
+    assert _convert_html(content, "table.html") == (
+        "| Plan | Coverage | Notes |\n"
+        "| --- | --- | --- |\n"
+        "| Gold | 90% | In network Out of network |\n"
+        "| Silver \\| Basic | 70% | Para A. Para B. |\n"
+        "| Bronze |  | McDonald plan |"
+    )

@@ -3,6 +3,7 @@ from typing import Any
 from pydantic import BaseModel, PrivateAttr, field_validator, model_validator
 from dynamiq.evaluations import BaseEvaluator
 from dynamiq.evaluations.llm_evaluator import LLMEvaluator
+from dynamiq.evaluations.metrics.utils import parse_binary_verdict
 from dynamiq.nodes.llms import BaseLLM
 from dynamiq.utils.logger import logger
 
@@ -278,7 +279,8 @@ class FactualCorrectnessEvaluator(BaseEvaluator):
             verdicts_raw = result["results"]
             verdicts = []
             for item in verdicts_raw:
-                verdict = int(item["verdict"])
+                # A malformed item counts as unsupported instead of failing every sample of the run.
+                verdict = int(parse_binary_verdict(item.get("verdict") if isinstance(item, dict) else None))
                 verdicts.append(verdict)
             verdicts_list.append(verdicts)
         output_data = VerifyClaimsOutput(verdicts_list=verdicts_list)
@@ -299,6 +301,11 @@ class FactualCorrectnessEvaluator(BaseEvaluator):
         """
         precision = tp / (tp + fp + 1e-8) if (tp + fp) > 0 else 0.0
         recall = tp / (tp + fn + 1e-8) if (tp + fn) > 0 else 0.0
+        return self._fbeta_from_rates(precision, recall, beta)
+
+    @staticmethod
+    def _fbeta_from_rates(precision: float, recall: float, beta: float) -> float:
+        """F-beta from precision (share of answer claims supported) and recall (share of context claims covered)."""
         if (precision + recall) == 0:
             return 0.0
         score = (1 + beta**2) * precision * recall / (beta**2 * precision + recall + 1e-8)
@@ -313,6 +320,8 @@ class FactualCorrectnessEvaluator(BaseEvaluator):
         tp: int,
         fp: int,
         fn: int,
+        precision: float,
+        recall: float,
         score: float,
         mode: str,
         beta: float,
@@ -333,6 +342,8 @@ class FactualCorrectnessEvaluator(BaseEvaluator):
             tp (int): True positive count.
             fp (int): False positive count.
             fn (int): False negative count.
+            precision (float): Share of answer claims supported by the context.
+            recall (float): Share of context claims covered by the answer.
             score (float): Computed score.
             mode (str): Evaluation mode.
             beta (float): Beta value.
@@ -369,18 +380,14 @@ class FactualCorrectnessEvaluator(BaseEvaluator):
             )
         lines.append("")
         if mode == "precision":
-            precision = tp / (tp + fp + 1e-8)
             lines.extend([f"Precision = TP/(TP+FP) = {precision:.2f}"])
         elif mode == "recall":
-            recall = tp / (tp + fn + 1e-8)
-            lines.extend([f"Recall = TP/(TP+FN) = {recall:.2f}"])
+            lines.extend([f"Recall = covered context claims/context claims = {recall:.2f}"])
         else:
-            precision = tp / (tp + fp + 1e-8)
-            recall = tp / (tp + fn + 1e-8) if (tp + fn) > 0 else 0.0
             lines.extend(
                 [
                     f"Precision = TP/(TP+FP) = {precision:.2f}",
-                    f"Recall = TP/(TP+FN) = {recall:.2f}",
+                    f"Recall = covered context claims/context claims = {recall:.2f}",
                     f"F-beta Score (beta={beta:.2f}) = {score:.2f}",
                 ]
             )
@@ -430,8 +437,10 @@ class FactualCorrectnessEvaluator(BaseEvaluator):
             context_verdicts = []
         else:
             context_verdicts = context_verdicts_list[0]
+        # Verdicts follow the order of the claims; a claim the judge returned no verdict for counts as unsupported.
+        context_verdicts = context_verdicts[: len(answer_claims)]
         tp = sum(context_verdicts)
-        fp = len(context_verdicts) - tp
+        fp = len(answer_claims) - tp
 
         # For recall or F1, verify context claims against answer.
         if evaluation_mode not in ("precision", "PRECISION"):
@@ -442,20 +451,24 @@ class FactualCorrectnessEvaluator(BaseEvaluator):
                         f"No verdicts returned when verifying context claims against answer for answer: {answer}"
                     )
                 answer_verdicts = []
-                fn = 0
             else:
-                answer_verdicts = answer_verdicts_list[0]
-                fn = sum(1 - v for v in answer_verdicts)
+                answer_verdicts = answer_verdicts_list[0][: len(context_claims)]
+            # A context claim the judge returned no verdict for counts as not covered.
+            fn = len(context_claims) - sum(answer_verdicts)
         else:
             answer_verdicts = []
             fn = 0
 
+        precision = tp / (tp + fp + 1e-8) if (tp + fp) > 0 else 0.0
+        # Recall is over the context claims: an answer that repeats one fact in several claims must not
+        # inflate how much of the context it covers.
+        recall = sum(answer_verdicts) / len(context_claims) if context_claims else 0.0
         if evaluation_mode == "precision":
-            computed_score = tp / (tp + fp + 1e-8)
+            computed_score = precision
         elif evaluation_mode == "recall":
-            computed_score = tp / (tp + fn + 1e-8)
+            computed_score = recall
         else:
-            computed_score = self.fbeta_score(tp, fp, fn, beta_value)
+            computed_score = self._fbeta_from_rates(precision, recall, beta_value)
 
         reasoning_text = self._build_reasoning(
             answer_claims=answer_claims,
@@ -465,6 +478,8 @@ class FactualCorrectnessEvaluator(BaseEvaluator):
             tp=tp,
             fp=fp,
             fn=fn,
+            precision=precision,
+            recall=recall,
             score=computed_score,
             mode=evaluation_mode,
             beta=beta_value,
