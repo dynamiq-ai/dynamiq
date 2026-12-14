@@ -1,5 +1,7 @@
 import json
 import re
+import threading
+import weakref
 from typing import Any, ClassVar
 
 from psycopg import sql
@@ -9,6 +11,17 @@ from dynamiq.storages.graph.base import BaseGraphStore
 from dynamiq.utils.logger import logger
 
 LABEL_PATTERN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+
+# Stores of concurrent runs share a connection through ConnectionManager. A read-only query runs as several
+# statements inside one transaction, and a statement another thread sends in between would run inside it, so every
+# query on a connection runs under that connection's lock.
+_connection_locks: "weakref.WeakKeyDictionary[Any, threading.Lock]" = weakref.WeakKeyDictionary()
+_connection_locks_guard = threading.Lock()
+
+
+def _connection_lock(conn: Any) -> threading.Lock:
+    with _connection_locks_guard:
+        return _connection_locks.setdefault(conn, threading.Lock())
 
 
 class ApacheAgeGraphStore(BaseGraphStore):
@@ -72,7 +85,7 @@ class ApacheAgeGraphStore(BaseGraphStore):
             query=sql.SQL(self._to_dollar_quoted(query).replace("%", "%%")),
         )
         read_only = isinstance(routing, str) and routing.strip().lower() in {"r", "read"}
-        with self.client.cursor() as cursor:
+        with _connection_lock(self.client), self.client.cursor() as cursor:
             if read_only:
                 with self.client.transaction():
                     cursor.execute("SET TRANSACTION READ ONLY")
@@ -121,7 +134,7 @@ class ApacheAgeGraphStore(BaseGraphStore):
         if self._age_loaded:
             return
         try:
-            with self.client.cursor() as cursor:
+            with _connection_lock(self.client), self.client.cursor() as cursor:
                 cursor.execute("LOAD 'age';")
                 cursor.execute('SET search_path = ag_catalog, "$user", public;')
             self._age_loaded = True
@@ -130,7 +143,7 @@ class ApacheAgeGraphStore(BaseGraphStore):
             raise
 
     def _ensure_graph_exists(self) -> None:
-        with self.client.cursor() as cursor:
+        with _connection_lock(self.client), self.client.cursor() as cursor:
             cursor.execute(
                 "SELECT 1 FROM ag_catalog.ag_graph WHERE name = %s",
                 (self.graph_name,),
@@ -142,7 +155,7 @@ class ApacheAgeGraphStore(BaseGraphStore):
 
     def _get_labels(self, *, kind: str) -> list[str]:
         graph_id_column = self._get_graph_id_column()
-        with self.client.cursor() as cursor:
+        with _connection_lock(self.client), self.client.cursor() as cursor:
             query = sql.SQL(
                 """
                 SELECT l.name AS label
@@ -242,7 +255,7 @@ class ApacheAgeGraphStore(BaseGraphStore):
         return f"${tag}$\n{query}\n${tag}$"
 
     def _get_graph_id_column(self) -> str:
-        with self.client.cursor() as cursor:
+        with _connection_lock(self.client), self.client.cursor() as cursor:
             cursor.execute(
                 """
                 SELECT column_name

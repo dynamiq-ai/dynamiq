@@ -1,4 +1,5 @@
 import json
+import threading
 from unittest.mock import MagicMock
 
 import pytest
@@ -72,3 +73,40 @@ def test_age_run_cypher_uses_read_only_transaction_for_read_routing(routing):
 
     client.transaction.assert_called_once()
     assert cursor.execute.call_args_list[0].args == ("SET TRANSACTION READ ONLY",)
+
+
+def test_age_run_cypher_waits_for_a_read_only_transaction_on_the_shared_connection():
+    client = MagicMock()
+    cursor = MagicMock()
+    client.cursor.return_value.__enter__.return_value = cursor
+    cursor.fetchall.return_value = []
+    reader = ApacheAgeGraphStore(client=client, graph_name="graph")
+    writer = ApacheAgeGraphStore(client=client, graph_name="graph")
+
+    executed = []
+    reader_in_transaction = threading.Event()
+    finish_reader = threading.Event()
+
+    def execute(statement, *args):
+        executed.append(threading.current_thread().name)
+        if threading.current_thread().name == "reader" and statement == "SET TRANSACTION READ ONLY":
+            reader_in_transaction.set()
+            finish_reader.wait(timeout=5)
+
+    cursor.execute.side_effect = execute
+    read = threading.Thread(
+        name="reader", target=reader.run_cypher, args=("MATCH (n) RETURN n AS result",), kwargs={"routing": "r"}
+    )
+    write = threading.Thread(name="writer", target=writer.run_cypher, args=("CREATE (n) RETURN n AS result",))
+
+    read.start()
+    assert reader_in_transaction.wait(timeout=5)
+    write.start()
+    write.join(timeout=0.2)
+    assert write.is_alive()
+    assert "writer" not in executed
+
+    finish_reader.set()
+    read.join(timeout=5)
+    write.join(timeout=5)
+    assert executed == ["reader", "reader", "writer"]
