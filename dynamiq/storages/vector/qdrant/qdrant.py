@@ -345,9 +345,6 @@ class QdrantVectorStore(BaseVectorStore, DryRunMixin):
             msg = "Filter must be a dictionary or an instance of `qdrant_client.http.models.Filter`"
             raise ValueError(msg)
 
-        if filters and not isinstance(filters, rest.Filter) and "operator" not in filters:
-            raise ValueError("Filter must contain an 'operator' key")
-
         return list(
             self.get_documents_generator(
                 filters,

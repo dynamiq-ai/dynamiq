@@ -108,11 +108,17 @@ def get_default_encoding() -> "tiktoken.Encoding":
     """Return litellm's cl100k_base tiktoken encoding, read from the tokenizer files litellm ships.
 
     tiktoken downloads an encoding that is not in its cache. Loading this one points tiktoken's cache at litellm's files
-    (``TIKTOKEN_CACHE_DIR``), as litellm does when it first counts tokens, so nothing is downloaded.
+    (``TIKTOKEN_CACHE_DIR``), as litellm does when it first counts tokens, so nothing is downloaded. The module is
+    internal to litellm, so if a litellm release moves it, tiktoken loads cl100k_base itself, from its cache or the web.
     """
     get_litellm()
-    # Deferred: importing the module loads tiktoken and reads the encoding file.
-    from litellm.litellm_core_utils.default_encoding import encoding
+    try:
+        # Deferred: importing the module loads tiktoken and reads the encoding file.
+        from litellm.litellm_core_utils.default_encoding import encoding
+    except (ImportError, AttributeError):
+        import tiktoken
+
+        return tiktoken.get_encoding("cl100k_base")
 
     return encoding
 

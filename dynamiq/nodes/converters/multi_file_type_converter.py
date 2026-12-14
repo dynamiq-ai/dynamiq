@@ -10,6 +10,7 @@ from uuid import uuid4
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from dynamiq.components.converters.base import FileSkippedError
 from dynamiq.components.converters.text import detect_text_encoding
 from dynamiq.components.converters.utils import build_source_metadata
 from dynamiq.connections.managers import ConnectionManager
@@ -26,6 +27,7 @@ from dynamiq.nodes.extractors.extractors import EXTENSION_MAP, FileType, FileTyp
 from dynamiq.nodes.node import ErrorHandling, Node, NodeDependency, ensure_config
 from dynamiq.nodes.types import NodeGroup
 from dynamiq.runnables import RunnableConfig, RunnableStatus
+from dynamiq.runnables.base import RunnableResultError
 from dynamiq.types import Document, DocumentType
 from dynamiq.types.cancellation import CanceledException, check_cancellation
 
@@ -57,6 +59,9 @@ DEFAULT_TIMEOUT_SECONDS = 600.0
 
 # How often the main thread polls for cancellation while parallel conversions run.
 _CANCELLATION_POLL_INTERVAL = 0.05
+
+# The generic wording converters put before the per-file reasons when no file yielded a document.
+_NO_DOCUMENTS_MESSAGE = "No documents were created from the provided inputs. Please check your files and try again."
 
 
 class _SkippedAfterFailure(Exception):
@@ -322,9 +327,12 @@ class MultiFileTypeConverter(Node):
 
         all_documents: list[Document] = []
         collected_run_depends: list[dict] = []
-        for documents, run_depends in results:
+        skipped: list[str] = []
+        for documents, run_depends, skip_reason in results:
             all_documents.extend(documents)
             collected_run_depends.extend(run_depends)
+            if skip_reason:
+                skipped.append(skip_reason)
 
         # Surface the union of every per-file converter as this node's dependency chain so
         # downstream tracing reflects all sub-converters that ran, not just the last one.
@@ -332,9 +340,7 @@ class MultiFileTypeConverter(Node):
             self._run_depends = collected_run_depends
 
         if len(all_documents) == 0:
-            raise ValueError(
-                "No documents were created from the provided inputs. Please check your files and try again."
-            )
+            raise ValueError(" ".join([_NO_DOCUMENTS_MESSAGE, *skipped]))
 
         count_file_paths = len(file_paths) if file_paths else 0
         count_files = len(files) if files else 0
@@ -411,10 +417,10 @@ class MultiFileTypeConverter(Node):
         base_run_depends: list[dict],
         config: RunnableConfig,
         **kwargs,
-    ) -> list[tuple[list, list[dict]]]:
+    ) -> list[tuple[list, list[dict], str | None]]:
         """Convert work items concurrently, preserving input order and first-failure semantics.
 
-        Returns a list aligned with ``work_items`` of ``(documents, run_depends)`` tuples.
+        Returns a list aligned with ``work_items`` of ``(documents, run_depends, skip_reason)`` tuples.
         Results are collected in submission order and the first worker exception is re-raised,
         matching the sequential "fail on first error" behavior. The main thread polls for
         cancellation so a cancel signal stops pending files without waiting for the whole batch.
@@ -437,7 +443,7 @@ class MultiFileTypeConverter(Node):
         first_failure = len(work_items)
         failure_lock = threading.Lock()
 
-        def convert(index: int, file: BytesIO, filename: str, meta: dict) -> tuple[list, list[dict]]:
+        def convert(index: int, file: BytesIO, filename: str, meta: dict) -> tuple[list, list[dict], str | None]:
             nonlocal first_failure
             if index > first_failure:
                 raise _SkippedAfterFailure(filename)
@@ -502,21 +508,26 @@ class MultiFileTypeConverter(Node):
         base_run_depends: list[dict],
         config: RunnableConfig,
         **kwargs,
-    ) -> tuple[list, list[dict]]:
+    ) -> tuple[list, list[dict], str | None]:
         """Convert a single work item on a worker thread.
 
         Each call uses a private copy of ``base_run_depends`` so concurrent workers never race
         on shared state. Returns the produced documents alongside the dependency chain the
-        sub-converters generated, which the caller folds back into ``self._run_depends``.
+        sub-converters generated, which the caller folds back into ``self._run_depends``, and
+        the reason the file was skipped, if it was.
         """
         check_cancellation(config)
         run_depends = list(base_run_depends)
         try:
             documents, run_depends = self._process_single_file(file, filename, meta, run_depends, config, **kwargs)
+        except FileSkippedError as e:
+            # Like the base converters: a file with nothing to extract fails the run only if no other file yields any.
+            logger.warning(f"Skipped file {filename}: {str(e)}")
+            return [], run_depends, str(e)
         except Exception as e:
             logger.error(f"Failed to process file {filename}: {str(e)}")
             raise
-        return documents, run_depends
+        return documents, run_depends, None
 
     def call_file_type_extractor(
         self,
@@ -571,8 +582,16 @@ class MultiFileTypeConverter(Node):
                 f"{converter_result.error.to_dict()}"
             )
             reason = converter_result.error.message if converter_result.error else "unknown error"
-            raise ValueError(f"{converter_name} execution failed: {reason}")
+            error_cls = FileSkippedError if self._is_skipped_file_error(converter_result.error) else ValueError
+            raise error_cls(f"{converter_name} execution failed: {reason}")
         return converter_result.output, run_depends
+
+    @staticmethod
+    def _is_skipped_file_error(error: RunnableResultError | None) -> bool:
+        """Whether a converter failed only because its file yielded no documents, not on a real error."""
+        if error is None:
+            return False
+        return issubclass(error.type, FileSkippedError)
 
     def call_fallback_converter(
         self, fallback_converter: Node, input_data: dict, run_depends: list[dict], config: RunnableConfig, **run_kwargs
@@ -670,7 +689,7 @@ class MultiFileTypeConverter(Node):
                     logger.warning(f"Failed to convert with {converter_name}: {str(e)}")
                     if self.fallback_converter:
                         return self._convert_with_fallback_converter(
-                            file, filename, metadata, run_depends, config, **kwargs
+                            file, filename, metadata, run_depends, config, first_error=e, **kwargs
                         )
                     else:
                         raise
@@ -683,10 +702,19 @@ class MultiFileTypeConverter(Node):
 
         except CanceledException:
             raise
+        except FileSkippedError as e:
+            raise FileSkippedError(f"{filename}: {self._skip_reason(e)}") from e
         except Exception as e:
             error_msg = f"Failed to convert document {filename}: {str(e)}"
             logger.error(error_msg)
             raise ValueError(error_msg)
+
+    @staticmethod
+    def _skip_reason(error: FileSkippedError) -> str:
+        """The converter's reason for skipping a file, without the generic no-documents wording around it."""
+        message = str(error)
+        _, _, reason = message.partition(_NO_DOCUMENTS_MESSAGE)
+        return reason.strip() or message
 
     def _select_converter(self, file: BytesIO, filename: str, detected_type: FileType | None) -> Node | None:
         """Prefer extension-specific converters before the broader file-type mapping."""
@@ -765,7 +793,14 @@ class MultiFileTypeConverter(Node):
         return "text"
 
     def _convert_with_fallback_converter(
-        self, file: BytesIO, filename: str, metadata: dict, run_depends: list[dict], config: RunnableConfig, **kwargs
+        self,
+        file: BytesIO,
+        filename: str,
+        metadata: dict,
+        run_depends: list[dict],
+        config: RunnableConfig,
+        first_error: Exception | None = None,
+        **kwargs,
     ) -> tuple[list, list[dict]]:
         """
         Try to convert using the fallback converter.
@@ -776,6 +811,7 @@ class MultiFileTypeConverter(Node):
             metadata: Metadata for the file
             run_depends: The dependency chain local to this file.
             config: Runtime configuration
+            first_error: Why the file's own converter failed, if one was tried
             **kwargs: Additional arguments
 
         Returns:
@@ -814,7 +850,8 @@ class MultiFileTypeConverter(Node):
             raise
         except Exception as e:
             logger.error(f"Fallback converter also failed: {str(e)}")
-            raise ValueError(f"All conversion attempts failed. Last error: {str(e)}")
+            first = f"First error: {first_error}. " if first_error else ""
+            raise ValueError(f"All conversion attempts failed. {first}Last error: {str(e)}")
 
     @staticmethod
     def _normalize_metadata(

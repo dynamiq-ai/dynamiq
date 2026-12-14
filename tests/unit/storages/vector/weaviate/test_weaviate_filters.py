@@ -156,6 +156,13 @@ def test_matches_whole_text_values(filters, matches):
     assert matches_whole_text_values(filters, properties, free_text_fields={"content"}) is matches
 
 
+def test_text_of_a_case_sensitive_property_compares_with_case():
+    not_upper = {"field": "_original_id", "operator": "!=", "value": "DOC-1"}
+
+    assert matches_whole_text_values(not_upper, {"_original_id": "doc-1"}, case_sensitive_fields={"_original_id"})
+    assert not matches_whole_text_values(not_upper, {"_original_id": "doc-1"})
+
+
 def test_a_date_with_an_offset_compares_at_its_utc_time():
     converted = convert_filters({"field": "created_at", "operator": ">=", "value": "2024-01-01T10:00:00+02:00"})
 

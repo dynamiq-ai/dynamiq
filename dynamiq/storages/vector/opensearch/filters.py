@@ -200,6 +200,10 @@ def _whole_strings(field: str, values: list[str]) -> dict[str, Any]:
         dict[str, Any]: A filter matching documents whose field holds one of the strings.
     """
     keyword = f"{field}.keyword"
+    # Top-level fields, such as the content, are analyzed text without the sub-field, on which `terms` would match
+    # single words, so they compare the sub-field only and match nothing.
+    if not field.startswith("metadata.") and field != DOCUMENT_ID_FIELD:
+        return {"terms": {keyword: values}}
     on_field = [{"terms": {field: values}}]
     on_field += [
         {"match": {field: {"query": value, "operator": "and", "lenient": True}}}
@@ -344,10 +348,7 @@ def _contains_any(field: str, value: Any) -> dict[str, Any]:
         msg = f"{field}'s value must be a list when using 'contains_any' comparator in OpenSearch"
         raise VectorStoreFilterException(msg)
 
-    if value and all(isinstance(v, str) for v in value):
-        return _whole_strings(field, value)
-
-    return {"terms": {field: value}}
+    return _any_of(field, value)
 
 
 def _not_equal(field: str, value: Any) -> dict[str, Any]:
@@ -387,10 +388,27 @@ def _in(field: str, value: Any) -> dict[str, Any]:
         msg = f"{field}'s value must be a list when using 'in' or 'not in' comparators in OpenSearch"
         raise VectorStoreFilterException(msg)
 
-    if value and all(isinstance(v, str) for v in value):
-        return _whole_strings(field, value)
+    return _any_of(field, value)
 
-    return {"terms": {field: value}}
+
+def _any_of(field: str, values: list[Any]) -> dict[str, Any]:
+    """
+    Creates a filter for a field holding one of the values, comparing strings whole and other values as they are.
+
+    Args:
+        field (str): The field to compare.
+        values (list[Any]): The values to compare against.
+
+    Returns:
+        dict[str, Any]: A filter matching documents whose field holds one of the values.
+    """
+    strings = [v for v in values if isinstance(v, str)]
+    others = [v for v in values if not isinstance(v, str)]
+    if not strings:
+        return {"terms": {field: values}}
+    if not others:
+        return _whole_strings(field, strings)
+    return {"bool": {"should": [_whole_strings(field, strings), {"terms": {field: others}}], "minimum_should_match": 1}}
 
 
 def _not_in(field: str, value: Any) -> dict[str, Any]:

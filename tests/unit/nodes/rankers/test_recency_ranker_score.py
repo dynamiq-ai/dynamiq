@@ -103,3 +103,13 @@ def test_ranking_leaves_the_input_documents_scores_unchanged():
 
     assert [doc.score for doc in ranked] == [pytest.approx(0.8), pytest.approx(0.08)]
     assert [doc.score for doc in documents] == [0.8, 0.8]
+
+
+def test_ranked_documents_do_not_share_metadata_with_the_input_documents():
+    documents = [Document(id="doc", content="Doc", score=0.8, metadata={"date": "01 January, 2999"}), Document(content="x")]
+
+    ranked = _rank(documents, top_k=2)
+    ranked[0].metadata["rank"] = 1
+
+    assert documents[0].metadata == {"date": "01 January, 2999"}
+    assert ranked[1].metadata is None

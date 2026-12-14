@@ -22,6 +22,9 @@ UNICODE_BOMS_WITH_NULL_BYTES = (
 )
 UNICODE_BOMS = (*UNICODE_BOMS_WITH_NULL_BYTES, codecs.BOM_UTF8)
 ENCODING_DECLARATION_PATTERN = re.compile(rb"<meta\b[^>]*charset|<\?xml\b[^>]*encoding", re.IGNORECASE)
+# Markup whose text is not markup to the parser, so a "<meta charset" inside it declares nothing.
+NON_MARKUP_PATTERN = re.compile(rb"<!--.*?-->|<(script|style)\b.*?</\1\s*>", re.IGNORECASE | re.DOTALL)
+BODY_START_PATTERN = re.compile(rb"<body\b", re.IGNORECASE)
 BLOCK_TAGS = (
     "address",
     "article",
@@ -139,7 +142,7 @@ class HTMLConverter(BaseConverter):
             raise ValueError("File content is binary, not HTML")
 
         parser = None
-        if not html_content.startswith(UNICODE_BOMS) and not ENCODING_DECLARATION_PATTERN.search(html_content):
+        if not html_content.startswith(UNICODE_BOMS) and not self._declares_encoding(html_content):
             # Without a BOM or a declaration libxml2 reads the bytes as Latin-1, which garbles UTF-8 text.
             html_content = self._decode_undeclared(html_content).encode("utf-8")
             parser = lxml_html.HTMLParser(encoding="utf-8")
@@ -151,6 +154,14 @@ class HTMLConverter(BaseConverter):
         except etree.ParserError:
             cleaned = self._clean_html(html_content.decode("utf-8", errors="replace"))
             return lxml_html.fromstring(cleaned)
+
+    @staticmethod
+    def _declares_encoding(html_content: bytes) -> bool:
+        """Whether the page's head declares an encoding; text in scripts, styles, comments and the body does not."""
+        markup = NON_MARKUP_PATTERN.sub(b"", html_content)
+        body_start = BODY_START_PATTERN.search(markup)
+        head = markup[: body_start.start()] if body_start else markup
+        return ENCODING_DECLARATION_PATTERN.search(head) is not None
 
     @staticmethod
     def _decode_undeclared(html_content: bytes) -> str:
@@ -473,6 +484,9 @@ class MarkdownConverter:
         width = max(
             max((index + 1 for index, cell in enumerate(row) if cell), default=0) for row in [self.table_headers, *rows]
         )
+        if width == 0:
+            self.in_table = False
+            return ""
         header = self.table_headers[:width] + [""] * (width - len(self.table_headers))
         result = ["| " + " | ".join(header) + " |", "| " + " | ".join(["---"] * width) + " |"]
         for row in rows:

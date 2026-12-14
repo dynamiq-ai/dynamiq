@@ -304,8 +304,20 @@ def test_a_filter_that_constrains_nothing_converts_to_no_filter(convert):
         {"operator": "OR", "conditions": [_eq("source", "a"), _EMPTY_AND]},
         {"field": "file_id", "operator": "not in", "value": []},
         {"operator": "OR", "conditions": [_eq("source", "a"), {"field": "file_id", "operator": "not in", "value": []}]},
+        {"field": "file_id", "operator": "not in", "value": ()},
+        {"operator": "NOT", "conditions": [{"field": "file_id", "operator": "in", "value": []}]},
+        {"operator": "not", "conditions": [{"field": "tags", "operator": "contains_any", "value": ()}]},
     ],
-    ids=["empty-and", "nested-empty", "or-with-an-unconstrained-alternative", "not-in-nothing", "or-not-in-nothing"],
+    ids=[
+        "empty-and",
+        "nested-empty",
+        "or-with-an-unconstrained-alternative",
+        "not-in-nothing",
+        "or-not-in-nothing",
+        "not-in-empty-tuple",
+        "not-of-in-nothing",
+        "not-of-contains-any-nothing",
+    ],
 )
 def test_filters_that_constrain_nothing_normalize_to_none(filters):
     assert normalize_filters(filters) is None
@@ -323,6 +335,19 @@ def test_filters_that_constrain_nothing_normalize_to_none(filters):
 def test_normalize_filters_rejects_a_group_that_matches_nothing(filters):
     with pytest.raises(VectorStoreFilterException, match="matches nothing"):
         normalize_filters(filters)
+
+
+def test_normalize_filters_rejects_a_not_of_a_condition_that_matches_nothing_beside_others():
+    with pytest.raises(VectorStoreFilterException, match="matches nothing beside others"):
+        normalize_filters(
+            {"operator": "NOT", "conditions": [{"field": "file_id", "operator": "in", "value": []}, _eq("source", "a")]}
+        )
+
+
+def test_merge_filters_joins_the_conditions_of_a_lowercase_and_group():
+    merged = merge_filters({"operator": "and", "conditions": [_eq("source", "a")]}, {"topic": "b"})
+
+    assert merged == {"operator": "AND", "conditions": [_eq("source", "a"), _eq("topic", "b")]}
 
 
 def test_merge_filters_with_a_side_that_constrains_nothing_keeps_the_other():
@@ -362,8 +387,10 @@ def test_deletion_filters_that_select_every_document_are_refused(filters):
         {"operator": "AND", "conditions": [_EMPTY_AND]},
         {"operator": "OR", "conditions": [_EMPTY_AND]},
         {"field": "file_id", "operator": "not in", "value": []},
+        {"operator": "NOT", "conditions": [{"field": "file_id", "operator": "in", "value": []}]},
+        {"operator": "NOT", "conditions": [{"field": "tags", "operator": "contains_any", "value": []}]},
     ],
-    ids=["empty-and", "nested-empty-and", "or-of-everything", "not-in-nothing"],
+    ids=["empty-and", "nested-empty-and", "or-of-everything", "not-in-nothing", "not-of-in-nothing", "not-of-any-nothing"],
 )
 def test_delete_by_filters_that_select_every_document_deletes_nothing(monkeypatch, store_cls, filters):
     # A conditions list built from an empty selection would otherwise empty the collection.

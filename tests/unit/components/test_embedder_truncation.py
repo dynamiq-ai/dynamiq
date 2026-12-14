@@ -120,6 +120,42 @@ def test_truncation_of_long_text_without_spaces_stays_fast(method):
     assert "[truncated for embedding]" in truncated
 
 
+@pytest.mark.parametrize("method", list(TruncationMethod))
+def test_truncation_of_one_long_run_of_a_letter_stays_fast(method):
+    # One run is one pretoken, and its tokenizing time grows with the square of its length.
+    text = "a" * 500_000
+    encoding = tiktoken.get_encoding("cl100k_base")
+
+    started = time.perf_counter()
+    truncated = truncate_text_for_embedding(text, max_tokens=8191, truncation_method=method)
+    elapsed = time.perf_counter() - started
+
+    assert elapsed < 5
+    assert "...[truncated for embedding]..." in truncated
+    # A run of "a" tokenizes 8 to a token; tokenizing the result whole would itself take seconds.
+    kept = len(truncated) - len("...[truncated for embedding]...")
+    message_tokens = len(encoding.encode("...[truncated for embedding]..."))
+    assert 8 * (8000 - message_tokens) < kept <= 8 * (8191 - message_tokens)
+
+
+def test_text_that_fits_but_is_long_is_kept_whole():
+    # Runs of spaces tokenize 128 to a token: 70,000 spaces are about 550 tokens.
+    text = "start" + " " * 70_000 + "end"
+
+    assert truncate_text_for_embedding(text, max_tokens=8191, truncation_method=TruncationMethod.START) == text
+
+
+def test_truncated_text_of_long_runs_fits_the_token_limit():
+    text = ("契約書の条項" * 500 + " " * 3000 + "=" * 5000 + " word") * 40
+    encoding = tiktoken.get_encoding("cl100k_base")
+
+    for method in TruncationMethod:
+        truncated = truncate_text_for_embedding(text, max_tokens=2000, truncation_method=method)
+
+        assert 1900 < len(encoding.encode(truncated)) <= 2000
+        assert "\ufffd" not in truncated
+
+
 @pytest.mark.parametrize("method", [TruncationMethod.START, TruncationMethod.MIDDLE])
 def test_truncation_keeps_a_tail_that_tokenizes_sparsely(method):
     # A markdown table rule holds about nine characters per token, more than the tail window allows for.

@@ -128,13 +128,24 @@ def test_html_splitters_keep_line_breaks(splitter_class):
 
 
 def test_html_splitter_leaves_out_many_comments_and_scripts_quickly():
-    # Removing each comment or script from the parsed page takes time that grows with the square of their number.
-    page = "<html><body>" + "<!-- c --><script>track()</script><p>x</p>" * 20_000 + "</body></html>"
+    # Removing each comment or script from the parsed page one by one takes time that grows with the square of their
+    # number. Comparing two sizes, rather than one wall-clock time, keeps the test stable on a loaded machine: four
+    # times the elements take about four times as long when the time is linear and sixteen times when it is quadratic.
     splitter = HTMLHeaderSplitterComponent()
 
-    started = time.perf_counter()
-    chunks = splitter.split_text(page)
-    elapsed = time.perf_counter() - started
+    def page(count: int) -> str:
+        return "<html><body>" + "<!-- c --><script>track()</script><p>x</p>" * count + "</body></html>"
 
-    assert elapsed < 10
-    assert chunks[0]["content"].split("\n") == ["x"] * 20_000
+    def best_time(text: str) -> float:
+        timings = []
+        for _ in range(2):
+            started = time.perf_counter()
+            splitter.split_text(text)
+            timings.append(time.perf_counter() - started)
+        return min(timings)
+
+    small, large = page(5_000), page(20_000)
+    splitter.split_text(small)  # Warm up imports and caches.
+
+    assert best_time(large) / best_time(small) < 10
+    assert splitter.split_text(large)[0]["content"].split("\n") == ["x"] * 20_000

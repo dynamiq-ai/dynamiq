@@ -373,3 +373,45 @@ def test_factual_correctness_counts_answer_claims_without_a_verdict_as_unsupport
     run_output = evaluator.run(answers=["A. B. C."], contexts=["A."], verbose=False)
 
     assert abs(run_output.results[0].score - 1 / 3) < 0.01
+
+
+def _verdicts(*values):
+    return {"results": [{"results": [{"claim": f"C{i}.", "verdict": v, "reason": "."} for i, v in enumerate(values)]}]}
+
+
+def test_factual_correctness_recall_is_the_share_of_context_claims_covered(openai_node):
+    evaluator = FactualCorrectnessEvaluator(llm=openai_node, mode="recall")
+    evaluator._claim_decomposer.run = MagicMock(
+        side_effect=[{"results": [{"claims": ["A.", "A again.", "A once more."]}]}, {"results": [{"claims": ["A.", "B."]}]}]
+    )
+    # All three answer claims are supported, but the answer covers only one of the two context claims.
+    evaluator._nli_evaluator.run = MagicMock(side_effect=[_verdicts("1", "1", "1"), _verdicts("1", "0")])
+
+    run_output = evaluator.run(answers=["A. A again. A once more."], contexts=["A. B."], verbose=False)
+
+    assert run_output.results[0].score == 0.5
+
+
+def test_factual_correctness_f1_uses_context_claim_recall(openai_node):
+    evaluator = FactualCorrectnessEvaluator(llm=openai_node, mode="f1", beta=1.0)
+    evaluator._claim_decomposer.run = MagicMock(
+        side_effect=[{"results": [{"claims": ["A.", "A again.", "A once more."]}]}, {"results": [{"claims": ["A.", "B."]}]}]
+    )
+    evaluator._nli_evaluator.run = MagicMock(side_effect=[_verdicts("1", "1", "1"), _verdicts("1", "0")])
+
+    run_output = evaluator.run(answers=["A. A again. A once more."], contexts=["A. B."], verbose=False)
+
+    # Precision 1.0 and recall 0.5.
+    assert run_output.results[0].score == 0.67
+
+
+def test_factual_correctness_counts_context_claims_without_verdicts_as_not_covered(openai_node):
+    evaluator = FactualCorrectnessEvaluator(llm=openai_node, mode="recall")
+    evaluator._claim_decomposer.run = MagicMock(
+        side_effect=[{"results": [{"claims": ["A."]}]}, {"results": [{"claims": ["A.", "B."]}]}]
+    )
+    evaluator._nli_evaluator.run = MagicMock(side_effect=[_verdicts("1"), {"results": []}])
+
+    run_output = evaluator.run(answers=["A."], contexts=["A. B."], verbose=False)
+
+    assert run_output.results[0].score == 0.0

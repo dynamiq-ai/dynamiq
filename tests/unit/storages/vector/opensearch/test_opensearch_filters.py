@@ -112,3 +112,28 @@ def test_whole_strings_have_as_many_clauses_for_any_number_of_strings():
     few = _whole_strings("metadata.file_id", [f"file-{i}" for i in range(3)])
     many = _whole_strings("metadata.file_id", [f"file-{i}" for i in range(5000)])
     assert _leaf_queries(many) == _leaf_queries(few) == 3
+
+
+@pytest.mark.parametrize("operator", ["in", "contains_any"])
+def test_in_strings_on_the_analyzed_content_never_match_single_words(operator):
+    filters = {"field": "content", "operator": operator, "value": ["draft"]}
+
+    # The content is analyzed text without a `.keyword` sub-field, where `terms` would match the word "draft".
+    assert _normalize_filters(filters, top_level_fields=("content", "embedding")) == {
+        "must": [{"terms": {"content.keyword": ["draft"]}}]
+    }
+
+
+def test_in_a_mixed_list_compares_strings_whole_and_other_values_as_they_are():
+    filters = {"field": "metadata.code", "operator": "in", "value": ["a", 1]}
+
+    assert _normalize_filters(filters) == {
+        "must": [
+            {
+                "bool": {
+                    "should": [_whole_strings("metadata.code", ["a"]), {"terms": {"metadata.code": [1]}}],
+                    "minimum_should_match": 1,
+                }
+            }
+        ]
+    }

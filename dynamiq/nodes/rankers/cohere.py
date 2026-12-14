@@ -77,8 +77,9 @@ class CohereReranker(Node):
 
         reranked_documents = []
         for result in response.results:
-            # A copy, so the caller's documents keep their own scores.
-            doc = documents[result.get("index")].model_copy(update={"score": result.get("relevance_score")})
+            # A copy, so the caller's documents keep their own scores; model_copy is shallow, so metadata is copied too.
+            doc = documents[result.get("index")]
+            doc = doc.model_copy(update={"score": result.get("relevance_score"), "metadata": None if doc.metadata is None else dict(doc.metadata)})
             if doc.score > self.threshold:
                 reranked_documents.append(doc)
 

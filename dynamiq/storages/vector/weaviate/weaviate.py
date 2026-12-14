@@ -649,9 +649,11 @@ class WeaviateVectorStore(BaseVectorStore, DryRunMixin):
         Raises:
             VectorStoreException: If the query fails.
         """
-        properties = [p.name for p in self._collection.config.get().properties]
+        collection_properties = self._collection.config.get().properties
+        properties = [p.name for p in collection_properties]
 
         free_text_fields = self._free_text_fields(content_key)
+        case_sensitive_fields = self._case_sensitive_fields(collection_properties)
         offset = 0
         partial_result = None
         result = []
@@ -670,7 +672,7 @@ class WeaviateVectorStore(BaseVectorStore, DryRunMixin):
             result.extend(
                 obj
                 for obj in partial_result.objects
-                if matches_whole_text_values(filters, obj.properties, free_text_fields)
+                if matches_whole_text_values(filters, obj.properties, free_text_fields, case_sensitive_fields)
             )
             offset += DEFAULT_QUERY_LIMIT
         return result
@@ -970,10 +972,13 @@ class WeaviateVectorStore(BaseVectorStore, DryRunMixin):
         if filters:
             filters = normalize_deletion_filters(filters)
             free_text_fields = self._free_text_fields()
+            case_sensitive_fields = self._case_sensitive_fields()
             self._delete_matching(
                 convert_filters(filters),
                 properties=sorted(filter_fields(filters)),
-                keep=lambda properties: matches_whole_text_values(filters, properties, free_text_fields),
+                keep=lambda properties: matches_whole_text_values(
+                    filters, properties, free_text_fields, case_sensitive_fields
+                ),
             )
         else:
             raise ValueError("No filters provided to delete documents.")
@@ -1051,6 +1056,16 @@ class WeaviateVectorStore(BaseVectorStore, DryRunMixin):
         """Properties whose text filters match words, which whole-value checks leave to the server."""
         return {content_key or self.content_key}
 
+    def _case_sensitive_fields(self, properties: list[Any] | None = None) -> set[str]:
+        """Properties whose tokenization keeps case, so the server compares their text with case."""
+        if properties is None:
+            properties = self._collection.config.get().properties
+        return {
+            prop.name
+            for prop in properties
+            if getattr(prop, "tokenization", None) in (Tokenization.FIELD, Tokenization.WHITESPACE)
+        }
+
     def _search_whole_text_matches(
         self,
         search: Callable[[Any, int | None, list[str] | None], Any],
@@ -1080,9 +1095,14 @@ class WeaviateVectorStore(BaseVectorStore, DryRunMixin):
         if where is None:
             return search(None, limit, None).objects
         free_text_fields = self._free_text_fields(content_key)
+        case_sensitive_fields = self._case_sensitive_fields()
 
         def whole_matches(objects: list[Any]) -> list[Any]:
-            return [obj for obj in objects if matches_whole_text_values(filters, obj.properties, free_text_fields)]
+            return [
+                obj
+                for obj in objects
+                if matches_whole_text_values(filters, obj.properties, free_text_fields, case_sensitive_fields)
+            ]
 
         objects = search(where, limit, None).objects
         kept = whole_matches(objects)

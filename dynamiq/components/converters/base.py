@@ -84,7 +84,8 @@ class BaseConverter(BaseModel):
 
         if len(documents) == 0 and (file_paths is not None or files is not None):
             message = "No documents were created from the provided inputs. Please check your files and try again."
-            raise ValueError(" ".join([message, *skipped]))
+            error_cls = FileSkippedError if skipped else ValueError
+            raise error_cls(" ".join([message, *skipped]))
 
         return {"documents": documents}
 

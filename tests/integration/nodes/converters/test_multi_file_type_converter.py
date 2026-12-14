@@ -3,7 +3,7 @@
 These exercise three guarantees of the concurrency change:
     1. Correctness and output ordering with multiple files of different types.
     2. That per-file conversions actually run concurrently (proved with a barrier and
-       a sleep-based timing assertion).
+       overlapping sleep-based conversions).
     3. That error semantics match the prior sequential behavior (first failure raises).
 """
 
@@ -123,30 +123,35 @@ def test_conversions_run_concurrently_via_barrier(converter):
 
 
 def test_parallel_is_faster_than_sequential(converter):
-    """Wall-clock for N sleep-mocked files is ~one sleep, not N sleeps."""
+    """Every one of N sleep-mocked files starts before any finishes, so the batch takes ~one sleep, not N.
+
+    Comparing the recorded intervals rather than the batch's wall-clock keeps the test stable on a loaded runner.
+    """
     n = 8
-    sleep_s = 0.05
+    sleep_s = 0.2
     files = [_txt(f"body {i}", f"f{i}.txt") for i in range(n)]
 
+    lock = threading.Lock()
+    starts, ends = [], []
     original_run = TextFileConverter.run
 
     def slow_run(self, *args, **kwargs):
+        with lock:
+            starts.append(time.perf_counter())
         time.sleep(sleep_s)
+        with lock:
+            ends.append(time.perf_counter())
         return original_run(self, *args, **kwargs)
 
     TextFileConverter.run = slow_run
     try:
-        start = time.perf_counter()
         result = converter.run(input_data={"files": files})
-        elapsed = time.perf_counter() - start
     finally:
         TextFileConverter.run = original_run
 
     assert result.status == RunnableStatus.SUCCESS
-    sequential_estimate = n * sleep_s
-    assert (
-        elapsed < sequential_estimate / 2
-    ), f"Expected parallel run << {sequential_estimate:.3f}s sequential, got {elapsed:.3f}s"
+    assert len(starts) == n
+    assert max(starts) < min(ends), "Expected every conversion to start before the first one finished"
 
 
 def test_max_workers_caps_concurrency(converter):
@@ -504,3 +509,52 @@ def test_utf16_tab_separated_export_is_split_into_columns():
 
     assert result.status == RunnableStatus.SUCCESS
     assert _contents(result.output["documents"]) == ["name: Anna\ncity: Paris"]
+
+
+def _blank_pdf(name: str) -> BytesIO:
+    from pypdf import PdfWriter
+
+    blank = BytesIO()
+    writer = PdfWriter()
+    writer.add_blank_page(width=200, height=200)
+    writer.write(blank)
+    blank.seek(0)
+    blank.name = name
+    return blank
+
+
+def test_file_with_nothing_to_extract_is_skipped_without_losing_the_other_files(converter):
+    files = [_txt("Travel policy", "good.txt"), _blank_pdf("blank.pdf"), _txt("", "empty.txt")]
+
+    result = converter.run(input_data={"files": files})
+
+    assert result.status == RunnableStatus.SUCCESS
+    assert _contents(result.output["documents"]) == ["Travel policy"]
+
+
+def test_every_file_skipped_fails_naming_each_file_and_reason(converter):
+    result = converter.run(input_data={"files": [_blank_pdf("blank.pdf"), _txt("", "empty.txt")]})
+
+    assert result.status == RunnableStatus.FAILURE
+    assert "blank.pdf: PDF file 'blank.pdf'" in result.error.message
+    assert "no extractable text" in result.error.message
+    assert "empty.txt: Text file 'empty.txt' contains no extractable content." in result.error.message
+
+
+class _FailingConverter(Node):
+    group: Literal[NodeGroup.CONVERTERS] = NodeGroup.CONVERTERS
+    name: str = "failing-converter"
+
+    def execute(self, input_data, config: RunnableConfig | None = None, **kwargs) -> dict[str, Any]:
+        raise RuntimeError("OCR service unavailable")
+
+
+def test_fallback_failure_reports_the_first_converters_reason_too():
+    node = MultiFileTypeConverter(fallback_converter=_FailingConverter())
+    node.init_components()
+
+    result = node.run(input_data={"files": [_blank_pdf("blank.pdf")]})
+
+    assert result.status == RunnableStatus.FAILURE
+    assert "no extractable text" in result.error.message
+    assert "OCR service unavailable" in result.error.message

@@ -5,6 +5,7 @@ from typing import IO, Any, ClassVar, Iterable, Iterator, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from dynamiq.components.converters.base import FileSkippedError
 from dynamiq.components.converters.text import detect_text_encoding
 from dynamiq.components.converters.utils import build_source_metadata, normalize_table_headers
 from dynamiq.nodes.node import Node, NodeGroup, RunnableConfig, ensure_config
@@ -211,7 +212,7 @@ class CSVConverter(Node):
             logger.warning(f"Processed {success_count} out of {total_files} files successfully")
 
         if not all_documents:
-            raise ValueError(
+            raise FileSkippedError(
                 "No documents were created from the provided inputs. Please check your files and try again."
             )
 

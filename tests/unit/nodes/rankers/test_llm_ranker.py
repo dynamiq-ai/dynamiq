@@ -100,6 +100,9 @@ def test_llm_ranker_keeps_documents_for_any_spelling_of_yes(reply):
         "The passage mentions yes votes.\nFinal answer: No",
         "The answer is No",
         "Yes or No: No",
+        "Yes\nFinal answer: No",
+        "Yes, but not relevant.\nFinal answer: No",
+        "No. Yes is wrong",
     ],
 )
 def test_llm_ranker_drops_documents_without_a_yes(reply):

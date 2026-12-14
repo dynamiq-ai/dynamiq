@@ -657,6 +657,19 @@ def test_delete_by_filters_deletes_only_whole_matches() -> None:
     ]
 
 
+def test_filters_on_a_field_tokenized_property_compare_with_case() -> None:
+    # Field tokenization keeps case, so the server returns "public" for `!= "PUBLIC"` and "PUBLIC" never for `== "public"`.
+    collection = WordMatchingCollection(LABELS)
+    collection.config.get.return_value = SimpleNamespace(
+        properties=[SimpleNamespace(name="_original_id", tokenization=Tokenization.FIELD)]
+    )
+    store = _store_over(collection)
+
+    documents = store.filter_documents({"field": "_original_id", "operator": "!=", "value": "PUBLIC"})
+
+    assert "public" in [document.id for document in documents]
+
+
 def test_delete_collection_without_a_name_deletes_the_stores_own_collection() -> None:
     store = WeaviateVectorStore.__new__(WeaviateVectorStore)
     store.client = MagicMock()

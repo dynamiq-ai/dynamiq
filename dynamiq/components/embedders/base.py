@@ -375,7 +375,11 @@ class BaseEmbedder(BaseModel):
         self._validate_embedding_batch(embeddings, expected_count=len(documents))
 
         # Copies, not the caller's documents: embedders fed the same documents would overwrite each other's vectors.
-        embedded_documents = [doc.model_copy(update={"embedding": emb}) for doc, emb in zip(documents, embeddings)]
+        # model_copy is shallow, so the metadata dict is copied too.
+        embedded_documents = [
+            doc.model_copy(update={"embedding": emb, "metadata": None if doc.metadata is None else dict(doc.metadata)})
+            for doc, emb in zip(documents, embeddings)
+        ]
 
         try:
             self.validate_document_embeddings(embedded_documents)
@@ -421,7 +425,11 @@ class BaseEmbedder(BaseModel):
         self._validate_embedding_batch(embeddings, expected_count=len(documents))
 
         # Copies, not the caller's documents: embedders fed the same documents would overwrite each other's vectors.
-        embedded_documents = [doc.model_copy(update={"embedding": emb}) for doc, emb in zip(documents, embeddings)]
+        # model_copy is shallow, so the metadata dict is copied too.
+        embedded_documents = [
+            doc.model_copy(update={"embedding": emb, "metadata": None if doc.metadata is None else dict(doc.metadata)})
+            for doc, emb in zip(documents, embeddings)
+        ]
 
         try:
             self.validate_document_embeddings(embedded_documents)

@@ -229,8 +229,13 @@ class TimeWeightedDocumentRanker(Node):
         # unscored ones are ordered among themselves by recency.
         any_scored = any(candidate.score is not None for candidate in candidates)
         recency: dict[int, float] = {}
-        # Copies, so the caller's documents keep their own scores.
-        candidates = [candidate.model_copy() for candidate in candidates]
+        # Copies, so the caller's documents keep their own scores; model_copy is shallow, so metadata is copied too.
+        candidates = [
+            candidate.model_copy(
+                update={"metadata": None if candidate.metadata is None else dict(candidate.metadata)}
+            )
+            for candidate in candidates
+        ]
         for candidate in candidates:
             if candidate.metadata and (date := candidate.metadata.get(date_field)):
                 days = TimeWeightedDocumentRanker.date_to_days(

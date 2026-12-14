@@ -51,3 +51,28 @@ async def test_async_embedding_leaves_the_input_documents_unchanged():
     assert result.status == RunnableStatus.SUCCESS
     assert result.output["documents"][0].embedding == [1.0] * 8
     assert documents[0].embedding == [0.5]
+
+
+def test_embedded_documents_do_not_share_metadata_with_the_input_documents():
+    embedder = _embedder(dimensions=8)
+    documents = [Document(content="hello world", metadata={"source": "a.txt"}), Document(content="no metadata")]
+
+    with patch.object(BaseEmbedder, "_embedding", side_effect=_embedding):
+        result = embedder.run(input_data={"documents": documents})
+    result.output["documents"][0].metadata["chunk"] = 1
+
+    assert result.status == RunnableStatus.SUCCESS
+    assert documents[0].metadata == {"source": "a.txt"}
+    assert result.output["documents"][1].metadata is None
+
+
+@pytest.mark.asyncio
+async def test_async_embedded_documents_do_not_share_metadata_with_the_input_documents():
+    embedder = _embedder(dimensions=8)
+    embedder.document_embedder._aembedding = AsyncMock(side_effect=_embedding)
+    documents = [Document(content="hello world", metadata={"source": "a.txt"})]
+
+    result = await embedder.run_async(input_data={"documents": documents})
+    result.output["documents"][0].metadata["chunk"] = 1
+
+    assert documents[0].metadata == {"source": "a.txt"}

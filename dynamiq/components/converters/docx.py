@@ -188,8 +188,7 @@ class DOCXConverter(BaseConverter):
             indent = "  " * (list_level - 1) if list_level > 1 else ""
             text = f"{indent}{list_marker} {inline_text}"
         else:
-            # Body text such as "# of seats" would read as a Markdown heading and be split or dropped as one.
-            text = re.sub(r"^(\s{0,3})(#{1,6}(?:\s|$))", r"\1\\\2", inline_text)
+            text = self._escape_heading_markers(inline_text)
 
         # A text box is anchored in a paragraph but holds paragraphs and tables of its own.
         text_box_blocks = [
@@ -261,6 +260,11 @@ class DOCXConverter(BaseConverter):
             rendered = f"[{rendered}]({hyperlink})"
         return f"{leading_space}{rendered}{trailing_space}"
 
+    @staticmethod
+    def _escape_heading_markers(text: str) -> str:
+        # Body text such as "# of seats" would read as a Markdown heading and be split or dropped as one.
+        return re.sub(r"^(\s{0,3})(#{1,6}(?:\s|$))", r"\1\\\2", text, flags=re.M)
+
     def _process_table(self, table_element, docx_obj) -> str:
         """
         Process a table element with enhanced features like cell spanning and formatting.
@@ -270,7 +274,7 @@ class DOCXConverter(BaseConverter):
         if len(table.rows) == 1 and len(table.columns) == 1:
             cell_text = self._get_plain_text(table.rows[0].cells[0]._tc, docx_obj)
             if cell_text.strip():
-                return cell_text
+                return self._escape_heading_markers(cell_text)
 
         table_rows = []
 

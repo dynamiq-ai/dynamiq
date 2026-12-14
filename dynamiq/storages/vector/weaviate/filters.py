@@ -59,7 +59,10 @@ _RANGE_OPERATORS = {">": gt, ">=": ge, "<": lt, "<=": le}
 
 
 def matches_whole_text_values(
-    filters: dict[str, Any] | None, properties: dict[str, Any], free_text_fields: Collection[str] = ()
+    filters: dict[str, Any] | None,
+    properties: dict[str, Any],
+    free_text_fields: Collection[str] = (),
+    case_sensitive_fields: Collection[str] = (),
 ) -> bool:
     """
     Whether an object the server matched to the filters still matches them when text values compare whole.
@@ -76,12 +79,14 @@ def matches_whole_text_values(
         filters (dict[str, Any] | None): Filters in dynamiq format.
         properties (dict[str, Any]): The object's properties.
         free_text_fields (Collection[str]): Properties whose text filters match words, such as the content.
+        case_sensitive_fields (Collection[str]): Properties whose tokenization keeps case, as field and whitespace
+            tokenization do, so their text compares with case.
 
     Returns:
         bool: False when the object's values cannot satisfy the filters.
     """
     normalized = normalize_filters(filters) if filters else None
-    return normalized is None or _evaluate(normalized, properties, free_text_fields) is not False
+    return normalized is None or _evaluate(normalized, properties, free_text_fields, case_sensitive_fields) is not False
 
 
 def filter_fields(filters: dict[str, Any]) -> set[str]:
@@ -94,10 +99,15 @@ def filter_fields(filters: dict[str, Any]) -> set[str]:
     return {normalized["field"].replace("metadata.", "")}
 
 
-def _evaluate(condition: dict[str, Any], properties: dict[str, Any], free_text_fields: Collection[str]) -> bool | None:
+def _evaluate(
+    condition: dict[str, Any],
+    properties: dict[str, Any],
+    free_text_fields: Collection[str],
+    case_sensitive_fields: Collection[str] = (),
+) -> bool | None:
     """True or False when the object's values decide the condition, None when only the server's result can."""
     if "conditions" in condition:
-        results = [_evaluate(c, properties, free_text_fields) for c in condition["conditions"]]
+        results = [_evaluate(c, properties, free_text_fields, case_sensitive_fields) for c in condition["conditions"]]
         if condition["operator"] == "OR":
             if True in results:
                 return True
@@ -115,7 +125,7 @@ def _evaluate(condition: dict[str, Any], properties: dict[str, Any], free_text_f
     stored_values = stored if isinstance(stored, list) else ([] if stored is None else [stored])
     value = condition["value"]
     values = value if isinstance(value, list) else [value]
-    comparable = _comparable_values(values, stored_values)
+    comparable = _comparable_values(values, stored_values, casefold=field not in case_sensitive_fields)
     if comparable is None:
         return None
     wanted, held = comparable
@@ -136,9 +146,13 @@ def _evaluate(condition: dict[str, Any], properties: dict[str, Any], free_text_f
     return any(found)
 
 
-def _comparable_values(values: list[Any], stored_values: list[Any]) -> tuple[list[Any], list[Any]] | None:
+def _comparable_values(
+    values: list[Any], stored_values: list[Any], casefold: bool = True
+) -> tuple[list[Any], list[Any]] | None:
     """The filter's and the object's values in a form that compares as Weaviate compares them, or None."""
     if all(isinstance(v, str) for v in values) and all(isinstance(s, str) for s in stored_values):
+        if not casefold:
+            return values, stored_values
         return [v.casefold() for v in values], [s.casefold() for s in stored_values]
     if all(isinstance(v, bool) for v in values) and all(isinstance(s, bool) for s in stored_values):
         return values, stored_values

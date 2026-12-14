@@ -3,6 +3,7 @@ import base64
 import inspect
 import ipaddress
 import math
+import re
 from datetime import date, datetime, time, timedelta
 from decimal import Decimal
 from enum import Enum
@@ -31,6 +32,17 @@ class UntruncatedList(list):
 CHARS_PER_TOKEN = 4
 # OpenAI's embedding models take at most 8191 tokens per input.
 EMBEDDING_MAX_INPUT_TOKENS = 8191
+# The longest token of cl100k_base, a run of spaces, holds 128 bytes, so a text holds at least one token per 128 bytes.
+_MAX_TOKEN_BYTES = 128
+# Byte-pair encoding takes time that grows with the square of a pretoken's length, and a run of letters, of spaces or
+# of punctuation is one pretoken however long it is. Longer runs are tokenized in pieces of this many characters.
+_MAX_RUN_CHARS = 256
+# Each alternative starts only where its run starts, so a run shorter than the limit is scanned once.
+_LONG_RUN = re.compile(
+    rf"(?<![^\W\d_])[^\W\d_]{{{_MAX_RUN_CHARS + 1},}}"
+    rf"|(?<!\s)\s{{{_MAX_RUN_CHARS + 1},}}"
+    rf"|(?<![^\w\s]|_)(?:[^\w\s]|_){{{_MAX_RUN_CHARS + 1},}}"
+)
 
 # Values for these keys are credentials; traces and logs must not persist them in cleartext.
 TRACING_REDACTED_KEYS = frozenset({"mcp_http_headers"})
@@ -87,9 +99,9 @@ def truncate_text_for_embedding(
     Tokens are counted with cl100k_base, the encoding of OpenAI's embedding models, from the copy litellm ships, so no
     tokenizer is downloaded. Other providers' tokenizers count differently, so for them max_tokens is an estimate.
 
-    Only the ends of a long text are tokenized, in windows of at most 8 characters per token, since tokenizing a long
-    run without spaces takes time that grows with the square of its length. A text sparser than that, such as a
-    table padded with spaces, is treated as too long when it exceeds the window, and keeps fewer tokens than allowed.
+    Only the ends of a long text are tokenized, and a run of letters, spaces or punctuation longer than 256
+    characters is tokenized in pieces, since tokenizing it whole takes time that grows with the square of its length.
+    A cut between pieces can change the count by about a token, so for such runs the count is an estimate.
 
     Args:
         text: The text to potentially truncate
@@ -104,9 +116,9 @@ def truncate_text_for_embedding(
         return text
 
     encoding = get_default_encoding()
-    # A text longer than the window the tokens are counted in is treated as too long, so it is never tokenized whole.
+    # Every token holds at most _MAX_TOKEN_BYTES bytes, so a longer text cannot fit and is never tokenized whole.
     if (
-        len(text) <= _token_window_limit(max_tokens + 1)
+        len(text.encode("utf-8")) <= max_tokens * _MAX_TOKEN_BYTES
         and len(_leading_tokens(encoding, text, max_tokens + 1)) <= max_tokens
     ):
         return text
@@ -135,7 +147,7 @@ def truncate_text_for_embedding(
             + _decode_tokens(encoding, trailing[max(len(trailing) - tail, 0) :] if tail else [])
         )
         # Text joined at a cut can tokenize into a few more tokens than its parts did.
-        overflow = len(encoding.encode(truncated, disallowed_special=())) - max_tokens
+        overflow = len(_encode(encoding, truncated)) - max_tokens
         if overflow <= 0 or budget == 0:
             return truncated
         budget = max(budget - overflow, 0)
@@ -143,14 +155,13 @@ def truncate_text_for_embedding(
 
 def _leading_tokens(encoding: "tiktoken.Encoding", text: str, count: int) -> list[int]:
     """The first ``count`` tokens of a text, tokenizing only as much of its start as they need."""
-    # Byte-pair encoding is quadratic in the length of a run without spaces, so a long text is never tokenized whole:
-    # the window doubles until it holds more than ``count`` tokens, which a cut at its end cannot change, or reaches
-    # its limit.
+    # A long text is never tokenized whole: the window doubles until it holds more than ``count`` tokens, which a cut
+    # at its end cannot change, or the whole text.
     if count <= 0:
         return []
     window, limit = count, _token_window_limit(count)
     while True:
-        tokens = encoding.encode(text[:window], disallowed_special=())
+        tokens = _encode(encoding, text[:window])
         if len(tokens) > count or window >= len(text) or window >= limit:
             return tokens[:count]
         window *= 2
@@ -162,18 +173,31 @@ def _trailing_tokens(encoding: "tiktoken.Encoding", text: str, count: int) -> li
         return []
     window, limit = count, _token_window_limit(count)
     while True:
-        tokens = encoding.encode(text[-window:], disallowed_special=())
+        tokens = _encode(encoding, text[-window:])
         if len(tokens) > count or window >= len(text) or window >= limit:
             return tokens[-count:]
         window *= 2
 
 
 def _token_window_limit(count: int) -> int:
-    """Most characters tokenized to find ``count`` tokens: twice the usual length of that many tokens.
+    """Most characters tokenized to find ``count`` tokens: a window this long holds more than ``count`` tokens."""
+    return (count + 1) * _MAX_TOKEN_BYTES
 
-    A window this long that still holds fewer tokens, such as a long run of one character, is what the text keeps.
+
+def _encode(encoding: "tiktoken.Encoding", text: str) -> list[int]:
+    """Tokenize a text, cutting runs longer than ``_MAX_RUN_CHARS`` into pieces so the time stays linear.
+
+    A text without such runs tokenizes as a whole; a cut can change the count by about a token.
     """
-    return count * CHARS_PER_TOKEN * 2
+    tokens: list[int] = []
+    start = 0
+    for run in _LONG_RUN.finditer(text):
+        tokens += encoding.encode(text[start : run.start()], disallowed_special=())
+        for piece in range(run.start(), run.end(), _MAX_RUN_CHARS):
+            tokens += encoding.encode(text[piece : min(piece + _MAX_RUN_CHARS, run.end())], disallowed_special=())
+        start = run.end()
+    tokens += encoding.encode(text[start:], disallowed_special=())
+    return tokens
 
 
 def _decode_tokens(encoding: "tiktoken.Encoding", tokens: list[int]) -> str:

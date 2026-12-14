@@ -453,11 +453,14 @@ class ChromaVectorStore(BaseVectorStore, DryRunMixin):
         if "content" in processed_filters:
             where_document["$contains"] = ChromaVectorStore._contained_text(processed_filters.pop("content"))
 
+        if ChromaVectorStore._matches_nothing(processed_filters):
+            return [], {}, {}
+
         # Filters combined with others arrive as clauses of a top-level $and. Chroma takes the document ids and the
         # text condition apart from the metadata conditions and ANDs them, so those clauses move there unchanged.
         if isinstance(processed_filters.get("$and"), list):
             metadata_clauses = []
-            for clause in processed_filters["$and"]:
+            for clause in ChromaVectorStore._and_clauses(processed_filters["$and"]):
                 if set(clause) == {"content"}:
                     if where_document:
                         raise ValueError("Chroma filters content with one condition only.")
@@ -465,12 +468,18 @@ class ChromaVectorStore(BaseVectorStore, DryRunMixin):
                 elif set(clause) == {DOCUMENT_IDS_FIELD}:
                     selected = ChromaVectorStore._document_ids(clause[DOCUMENT_IDS_FIELD])
                     ids = selected if ids is None else [document_id for document_id in ids if document_id in selected]
+                elif ChromaVectorStore._matches_nothing(clause):
+                    return [], {}, {}
                 else:
                     metadata_clauses.append(clause)
             if metadata_clauses:
                 processed_filters["$and"] = metadata_clauses
             else:
                 del processed_filters["$and"]
+
+        # Chroma has no metadata key for the document ids or text, so a condition on them left inside an OR or NOT
+        # would compare a key no document holds.
+        ChromaVectorStore._raise_for_nested_id_or_content(processed_filters)
 
         where = processed_filters
 
@@ -523,6 +532,48 @@ class ChromaVectorStore(BaseVectorStore, DryRunMixin):
         if "$eq" not in condition:
             raise ValueError(f"Chroma filters content only with '==', which matches contained text, not {condition}.")
         return condition["$eq"]
+
+    @staticmethod
+    def _and_clauses(clauses: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """Return the clauses of an $and, with those of each $and nested in it in their place."""
+        flat = []
+        for clause in clauses:
+            if set(clause) == {"$and"} and isinstance(clause["$and"], list):
+                flat.extend(ChromaVectorStore._and_clauses(clause["$and"]))
+            else:
+                flat.append(clause)
+        return flat
+
+    @staticmethod
+    def _matches_nothing(clause: dict[str, Any]) -> bool:
+        """Whether a clause is a metadata `in` an empty list, which Chroma rejects and no document matches."""
+        if len(clause) != 1:
+            return False
+        condition = next(iter(clause.values()))
+        return (
+            isinstance(condition, dict)
+            and set(condition) == {"$in"}
+            and isinstance(condition["$in"], (list, tuple))
+            and not condition["$in"]
+        )
+
+    @staticmethod
+    def _raise_for_nested_id_or_content(clause: dict[str, Any]) -> None:
+        """
+        Raise if a document ID or content condition is left among the metadata conditions.
+
+        Raises:
+            ValueError: If such a condition sits inside an OR or NOT group, where Chroma cannot apply it.
+        """
+        for key, value in clause.items():
+            if key in (DOCUMENT_IDS_FIELD, "content"):
+                raise ValueError(
+                    "Chroma filters document IDs and content only in conditions that every document must match, "
+                    f"not inside OR or NOT groups: {clause}."
+                )
+            if key.startswith("$") and isinstance(value, list):
+                for nested in value:
+                    ChromaVectorStore._raise_for_nested_id_or_content(nested)
 
     @staticmethod
     def _process_old_filters(filters: dict[str, Any]) -> tuple[list[str] | None, dict[str, Any], dict[str, Any]]:

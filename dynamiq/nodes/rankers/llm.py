@@ -24,9 +24,10 @@ Write the answer final answer: 'Yes' or 'No'
 # A reply that opens with "yes", after any quotes, markup or an "Answer:" label, as models often write it.
 # A reply that restates the choice, such as "Yes or No? No.", is not a yes.
 _YES_VERDICT = re.compile(r"^\W*(?:(?:final\s+)?answer\W*)?yes\b(?!\W*(?:or|/)\W*no\b)", re.IGNORECASE)
-# A labelled verdict on the last line, after reasoning: "Final answer: Yes", "The answer is Yes", {"prediction": "Yes"}.
-_TRAILING_YES_VERDICT = re.compile(
-    r"^\W*(?:the\s+)?(?:final\s+)?(?:answer|verdict|prediction)(?:\s+is)?\W*yes\W*$", re.IGNORECASE
+# A labelled verdict on the last line, after reasoning: "Final answer: Yes", "The answer is No", {"prediction": "Yes"}.
+# It overrides an opening "Yes", as in "Yes, but it is off topic.\nFinal answer: No".
+_TRAILING_VERDICT = re.compile(
+    r"^\W*(?:the\s+)?(?:final\s+)?(?:answer|verdict|prediction)(?:\s+is)?\W*(yes|no)\W*$", re.IGNORECASE
 )
 
 
@@ -37,10 +38,10 @@ def _is_yes_verdict(reply: Any) -> bool:
         reply = "\n".join(part.get("text", "") if isinstance(part, dict) else str(part) for part in reply)
     elif not isinstance(reply, str):
         reply = str(reply)
-    if _YES_VERDICT.match(reply):
-        return True
     lines = [line for line in reply.splitlines() if line.strip()]
-    return bool(lines) and _TRAILING_YES_VERDICT.match(lines[-1]) is not None
+    if lines and (trailing := _TRAILING_VERDICT.match(lines[-1])):
+        return trailing.group(1).lower() == "yes"
+    return _YES_VERDICT.match(reply) is not None
 
 
 class LLMDocumentRankerInputSchema(BaseModel):

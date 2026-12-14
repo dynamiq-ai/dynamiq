@@ -29,8 +29,8 @@ def normalize_filters(filters: dict[str, Any] | None) -> dict[str, Any] | None:
 
     Comparisons keep their shape. Simple key-value filters such as {"file_type": "ticket"} become an AND group of
     equality conditions, or a single comparison when one pair sits inside a group. An AND group without conditions,
-    and a `not in` an empty list, constrain nothing, so they are left out of the group that holds them, and an OR group
-    with such an alternative constrains nothing either.
+    a `not in` an empty list and a NOT of an `in` or `contains_any` an empty list constrain nothing, so they are left
+    out of the group that holds them, and an OR group with such an alternative constrains nothing either.
 
     Returns:
         dict[str, Any] | None: The structured filters, or None when they constrain nothing.
@@ -52,7 +52,7 @@ def _normalize_condition(condition: Any, nested: bool) -> dict[str, Any] | None:
         return _normalize_group(condition)
     if {"field", "operator", "value"}.issubset(condition):
         # No value is one of no values, so this comparison constrains nothing.
-        return None if condition["operator"] == "not in" and condition["value"] == [] else condition
+        return None if condition["operator"] == "not in" and _is_empty_list(condition["value"]) else condition
     if {"field", "operator", "conditions"} & condition.keys():
         raise VectorStoreFilterException(
             f"Filters {condition} are incomplete: a comparison needs field, operator and value, and a group needs "
@@ -86,6 +86,16 @@ def _normalize_group(group: dict[str, Any]) -> dict[str, Any] | None:
     some_constrain_nothing = len(kept) < len(normalized)
 
     operator = str(group["operator"]).upper()
+    if operator == "NOT" and kept and not some_constrain_nothing:
+        # Negating a comparison no document matches, such as `in` an empty list, selects every document.
+        match_nothing = [condition for condition in kept if _matches_nothing(condition)]
+        if len(match_nothing) == len(kept):
+            return None
+        if match_nothing:
+            raise VectorStoreFilterException(
+                f"Filter group {group} negates a condition that matches nothing beside others; "
+                "write the NOT without it."
+            )
     if operator == "AND" and not kept:
         return None
     if operator == "OR":
@@ -98,6 +108,16 @@ def _normalize_group(group: dict[str, Any]) -> dict[str, Any] | None:
             f"Filter group {group} negates a condition that constrains nothing, so it matches nothing."
         )
     return group if kept == conditions else {**group, "conditions": kept}
+
+
+def _is_empty_list(value: Any) -> bool:
+    """Whether a comparison value is a list or tuple without items."""
+    return isinstance(value, (list, tuple)) and not value
+
+
+def _matches_nothing(condition: dict[str, Any]) -> bool:
+    """Whether a normalized condition is a comparison no document matches, a membership in an empty list."""
+    return condition.get("operator") in ("in", "contains_any") and _is_empty_list(condition.get("value"))
 
 
 def normalize_deletion_filters(filters: dict[str, Any] | None) -> dict[str, Any]:
@@ -193,7 +213,7 @@ def merge_filters(configured: dict[str, Any] | None, requested: dict[str, Any] |
 
 def _and_conditions(group: dict[str, Any]) -> list[dict[str, Any]]:
     """Return the conditions an AND group holds, or any other group as the only condition."""
-    return group["conditions"] if group["operator"] == "AND" else [group]
+    return group["conditions"] if str(group["operator"]).upper() == "AND" else [group]
 
 
 def create_file_id_filter(file_id: str) -> dict:

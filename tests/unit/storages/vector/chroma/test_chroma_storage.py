@@ -259,6 +259,93 @@ def test_filter_chroma_cannot_apply_raises_instead_of_matching_everything(store_
     assert not collection.delete.called
 
 
+@pytest.mark.parametrize(
+    "filters",
+    [
+        {
+            "operator": "OR",
+            "conditions": [
+                {"field": "id", "operator": "!=", "value": "keep"},
+                {"field": "x", "operator": "==", "value": -1},
+            ],
+        },
+        {
+            "operator": "OR",
+            "conditions": [
+                {"field": "id", "operator": "==", "value": "s"},
+                {"field": "x", "operator": "==", "value": 2},
+            ],
+        },
+        {
+            "operator": "AND",
+            "conditions": [
+                {"field": "topic", "operator": "==", "value": "ai"},
+                {
+                    "operator": "OR",
+                    "conditions": [
+                        {"field": "content", "operator": "==", "value": "tea"},
+                        {"field": "x", "operator": "==", "value": 2},
+                    ],
+                },
+            ],
+        },
+        {"operator": "NOT", "conditions": [{"field": "metadata.id", "operator": "==", "value": "keep"}]},
+    ],
+)
+def test_id_or_content_filter_inside_or_and_not_groups_raises(store_and_collection, filters):
+    store, collection = store_and_collection
+
+    with pytest.raises(ValueError, match="Chroma filters document IDs and content only"):
+        store.filter_documents(filters)
+    with pytest.raises(ValueError, match="Chroma filters document IDs and content only"):
+        store.search_embeddings(query_embeddings=[[0.1, 0.2]], top_k=1, filters=filters)
+    with pytest.raises(ValueError, match="Chroma filters document IDs and content only"):
+        store.delete_documents_by_filters(filters)
+    assert not collection.delete.called
+
+
+def test_id_filter_in_a_nested_and_group_selects_document_ids(store_and_collection):
+    store, collection = store_and_collection
+    filters = {
+        "operator": "AND",
+        "conditions": [
+            {
+                "operator": "AND",
+                "conditions": [
+                    {"field": "id", "operator": "==", "value": "s"},
+                    {"field": "x", "operator": "==", "value": 2},
+                ],
+            },
+            {"operator": "OR", "conditions": [{"field": "y", "operator": "==", "value": v} for v in (1, 2)]},
+        ],
+    }
+
+    store.delete_documents_by_filters(filters)
+
+    assert collection.delete.call_args.kwargs == {
+        "ids": ["s"],
+        "where": {"$and": [{"x": {"$eq": 2}}, {"$or": [{"y": {"$eq": 1}}, {"y": {"$eq": 2}}]}]},
+        "where_document": None,
+    }
+
+
+@pytest.mark.parametrize("operator", ["in", "contains_any"])
+@pytest.mark.parametrize("combined", [False, True])
+def test_metadata_membership_in_an_empty_list_matches_nothing(store_and_collection, operator, combined):
+    store, collection = store_and_collection
+    filters = {"field": "tok", "operator": operator, "value": []}
+    if combined:
+        filters = {"operator": "AND", "conditions": [filters, {"field": "topic", "operator": "==", "value": "ai"}]}
+
+    assert store.filter_documents(filters) == []
+    assert store.search_embeddings(query_embeddings=[[0.1, 0.2]], top_k=1, filters=filters) == [[]]
+    store.delete_documents_by_filters(filters)
+
+    assert not collection.get.called
+    assert not collection.query.called
+    assert not collection.delete.called
+
+
 def test_write_documents_without_embeddings_raises_and_writes_nothing(store_and_collection):
     store, collection = store_and_collection
     documents = [Document(id="embedded", content="tea", embedding=[0.1, 0.2]), Document(id="plain", content="chess")]

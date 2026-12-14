@@ -25,6 +25,10 @@ def _count_special_token_text_as_plain_text() -> None:
 
     LiteLLM counts a Cohere embedding's input tokens with tiktoken's default, which raises on text such as
     "<|endoftext|>", so a document that mentions one failed its whole batch after Cohere had embedded it.
+
+    ``litellm.encoding`` is process-global, so this changes every litellm token count, not only Cohere's. That is
+    safe: the wrapper only stops ``encode`` from raising on such text and counts it as the plain text it is, and a
+    caller that passes its own ``disallowed_special`` still gets it.
     """
     litellm = sys.modules["litellm"]
     if not isinstance(litellm.encoding, _PlainTextEncoding):

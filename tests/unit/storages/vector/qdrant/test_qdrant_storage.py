@@ -261,6 +261,12 @@ def test_string_filters_match_whole_values(local_store_with_file_ids, operator, 
     assert _sorted_ids(documents) == expected_ids
 
 
+def test_filter_documents_by_field_value_pairs(local_store_with_file_ids):
+    documents = local_store_with_file_ids.filter_documents({"file_id": ["report-2024", "2024 report"]})
+
+    assert _sorted_ids(documents) == ["a", "d"]
+
+
 def test_delete_documents_by_file_ids_keeps_other_files(local_store_with_file_ids):
     local_store_with_file_ids.delete_documents_by_file_ids(["report-2024", "2024 report"])
 

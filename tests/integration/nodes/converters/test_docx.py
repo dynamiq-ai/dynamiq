@@ -378,3 +378,23 @@ def test_docx_converter_escapes_a_body_paragraph_that_starts_with_a_hash():
 
     assert content == "# Licensing\n\n\\# of seats is counted monthly.\n\n#1 priority is uptime."
     assert [chunk.metadata.get("h1") for chunk in chunks] == ["Licensing"]
+
+
+def test_docx_converter_escapes_a_hash_after_a_soft_line_break():
+    doc = DocxDocument()
+    paragraph = doc.add_paragraph("Seats")
+    paragraph.add_run().add_break()
+    paragraph.add_run("# of seats is counted monthly.")
+
+    [content] = convert(doc)
+
+    assert content == "Seats\n\\# of seats is counted monthly."
+
+
+def test_docx_converter_escapes_a_hash_in_a_single_cell_table():
+    doc = DocxDocument()
+    doc.add_table(rows=1, cols=1).cell(0, 0).text = "# of seats is counted monthly."
+
+    [content] = convert(doc)
+
+    assert content == "\\# of seats is counted monthly."

@@ -335,6 +335,11 @@ def test_html_converter_keeps_the_table_width_when_a_cell_spans_all_columns():
     )
 
 
+def test_html_converter_drops_a_table_with_only_empty_header_cells():
+    content = b"<p>Before</p><table><tr><th></th><th> </th></tr></table><p>After</p>"
+    assert _convert_html(content, "empty_table.html") == "Before\n\nAfter"
+
+
 def test_html_converter_skips_leading_empty_row():
     content = b"<table><tr></tr><tr><td>A</td><td>B</td></tr><tr><td>1</td><td>2</td></tr></table>"
     assert "| A | B |\n| --- | --- |\n| 1 | 2 |" in _convert_html(content, "empty_row.html")
@@ -492,6 +497,30 @@ def test_html_without_charset_declaration_keeps_non_ascii_text(encoding, text):
     content = f"<html><head><title>T</title></head><body><p>{text}</p></body></html>".encode(encoding)
 
     assert text in _convert_html(content, "undeclared.html")
+
+
+@pytest.mark.parametrize(
+    "markup",
+    [
+        '<script>var tag = "<meta charset";</script>',
+        "<!-- <meta charset=utf-8> -->",
+        "</head><body><pre>&lt;meta charset</pre><code><meta charset</code>",
+    ],
+    ids=["script", "comment", "body"],
+)
+def test_html_charset_text_outside_the_head_markup_is_not_a_declaration(markup):
+    content = f"<html><head><title>T</title>{markup}</head><body><p>café</p></body></html>".encode()
+
+    assert "café" in _convert_html(content, "undeclared.html")
+
+
+def test_html_charset_declared_late_in_the_head_is_honoured():
+    head = "<style>" + "p { margin: 0 }\n" * 100 + "</style>"
+    content = f'<html><head>{head}<meta charset="iso-8859-1"></head><body><p>café</p></body></html>'.encode(
+        "iso-8859-1"
+    )
+
+    assert "café" in _convert_html(content, "late_charset.html")
 
 
 @pytest.mark.parametrize(
