@@ -26,7 +26,11 @@ from pydantic import Field, PrivateAttr
 
 from dynamiq.connections import AWS as AWSConnection
 from dynamiq.nodes.agents.exceptions import ToolExecutionException
-from dynamiq.nodes.tools.code_interpreter import DESCRIPTION_SANDBOX_INTERPRETER, BaseCodeInterpreterTool
+from dynamiq.nodes.tools.code_interpreter import (
+    DESCRIPTION_SANDBOX_INTERPRETER,
+    BaseCodeInterpreterTool,
+    join_shell_streams,
+)
 from dynamiq.sandboxes.bedrock_agentcore_runtime_client import (
     DEFAULT_BASE_PATH,
     DEFAULT_INLINE_TRANSFER_MAX_BYTES,
@@ -287,7 +291,7 @@ class BedrockAgentCoreRuntimeInterpreterTool(BaseCodeInterpreterTool):
                 f"Error during shell command execution: {result.error or result.stderr or result.stdout}",
                 recoverable=True,
             )
-        return result.stdout or ""
+        return join_shell_streams(result.stdout, result.stderr)
 
     def _install_packages(self, sandbox: BedrockAgentCoreRuntimeSandbox, packages: str) -> None:
         if not packages:
