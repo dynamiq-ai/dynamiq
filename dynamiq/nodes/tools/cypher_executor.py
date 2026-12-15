@@ -27,7 +27,7 @@ Inputs:
 - routing: 'r' for read / 'w' for write (clusters)
 - graph_return_enabled: if true, return nodes/relationships instead of rows
 - property_metadata_enabled: when introspecting, include node/rel property metadata
-- writes_allowed: if false, block write queries by regex guardrails
+- writes_allowed: if false, reject write queries; on Neo4j they also run in a read-only transaction
 
 Outputs:
 - execute mode: records or graph, keys, summary (query, counters, latency), content summary with preview.
@@ -122,7 +122,7 @@ class CypherInputSchema(BaseModel):
     )
     writes_allowed: bool = Field(
         default=True,
-        description="If false, reject write queries by regex guardrails.",
+        description="If false, reject write queries. On Neo4j, queries also run in a read-only transaction.",
         validation_alias="allow_writes",
     )
 
@@ -148,6 +148,36 @@ class CypherInputSchema(BaseModel):
         elif isinstance(self.parameters, list):
             raise ValueError("parameters list is only supported when query is a list.")
         return self
+
+
+WRITE_KEYWORD_PATTERN = re.compile(r"\b(CREATE|MERGE|DELETE|DETACH|SET|DROP|REMOVE)\b", re.IGNORECASE)
+# Procedures and functions that run Cypher built at runtime, so the text has no write keyword to find.
+DYNAMIC_EXECUTION_PATTERN = re.compile(r"\bapoc\s*\.\s*(?:cypher|periodic|do|trigger|custom)\s*\.", re.IGNORECASE)
+PROCEDURE_CALL_PATTERN = re.compile(r"\bCALL\s+((?:[\w$]+\s*\.\s*)+[\w$]+)", re.IGNORECASE)
+PROCEDURE_NAME_WORD_PATTERN = re.compile(r"[A-Z]?[a-z]+|[A-Z]+(?![a-z])")
+WRITE_PROCEDURE_WORDS = frozenset(
+    {
+        "add",
+        "assert",
+        "clone",
+        "create",
+        "delete",
+        "detach",
+        "drop",
+        "import",
+        "insert",
+        "install",
+        "merge",
+        "mutate",
+        "refactor",
+        "remove",
+        "rename",
+        "set",
+        "update",
+        "upsert",
+        "write",
+    }
+)
 
 
 class BackendName(str, Enum):
@@ -331,6 +361,10 @@ class CypherExecutor(ConnectionNode):
         transformer = None
         cleaned_query = self._clean_query(query or "")
         self._validate_query(cleaned_query, writes_allowed=writes_allowed)
+        if not writes_allowed:
+            # The text checks can't see every write, so Neo4j must also refuse them in a read-only
+            # transaction. The other backends ignore routing.
+            routing = "r"
 
         if graph_return_enabled:
             if not self._graph_store.supports_graph_result():
@@ -498,7 +532,7 @@ class CypherExecutor(ConnectionNode):
     def _validate_query(cls, query: str, *, writes_allowed: bool) -> None:
         if not query:
             raise ToolExecutionException("Cypher query cannot be empty.", recoverable=True)
-        if not writes_allowed and cls._contains_write(query):
+        if not writes_allowed and (cls._contains_write(query) or cls._contains_procedure_write(query)):
             raise ToolExecutionException(
                 "Cypher contains write operations " "but writes_allowed is false.", recoverable=True
             )
@@ -511,8 +545,23 @@ class CypherExecutor(ConnectionNode):
 
     @staticmethod
     def _contains_write(cypher: str) -> bool:
-        pattern = re.compile(r"\b(CREATE|MERGE|DELETE|DETACH|SET|DROP|REMOVE)\b", re.IGNORECASE)
-        return bool(pattern.search(cypher or ""))
+        return bool(WRITE_KEYWORD_PATTERN.search(cypher or ""))
+
+    @staticmethod
+    def _contains_procedure_write(cypher: str) -> bool:
+        """Detect writes made through procedures, which carry no write keyword.
+
+        Best effort: only Neo4j's read-only transaction is a complete check. On AGE and Neptune,
+        use a database user that can only read.
+        """
+        text = (cypher or "").replace("`", "")
+        if DYNAMIC_EXECUTION_PATTERN.search(text):
+            return True
+        for match in PROCEDURE_CALL_PATTERN.finditer(text):
+            words = PROCEDURE_NAME_WORD_PATTERN.findall(match.group(1))
+            if any(word.lower() in WRITE_PROCEDURE_WORDS for word in words):
+                return True
+        return False
 
     @staticmethod
     def _contains_cartesian_match(cypher: str) -> bool:
