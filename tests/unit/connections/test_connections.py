@@ -5,12 +5,14 @@ import httpx
 import openai
 import pytest
 from psycopg.conninfo import conninfo_to_dict
+from pydantic import ValidationError
 
 from dynamiq.connections.connections import AWS as AWSConnection
 from dynamiq.connections.connections import Dynamiq as DynamiqConnection
 from dynamiq.connections.connections import Http as HttpConnection
 from dynamiq.connections.connections import HttpApiKey as HttpApiKeyConnection
 from dynamiq.connections.connections import HTTPMethod
+from dynamiq.connections.connections import HydraDB as HydraDBConnection
 from dynamiq.connections.connections import Milvus as MilvusConnection
 from dynamiq.connections.connections import MilvusDeploymentType
 from dynamiq.connections.connections import OpenAI as OpenAIConnection
@@ -299,6 +301,71 @@ def test_dynamiq_connection_keeps_a_given_user_agent():
     connection = DynamiqConnection(url="https://api.example.test", api_key="key", headers={"User-Agent": "custom/1.0"})
 
     assert connection.headers["User-Agent"] == "custom/1.0"
+
+
+def test_hydradb_connection_reads_env(monkeypatch):
+    monkeypatch.setenv("HYDRADB_URI", "bolt://db.example:7687")
+    monkeypatch.setenv("HYDRADB_TOKEN", "env-token")
+    monkeypatch.setenv("HYDRADB_USERNAME", "alice")
+    monkeypatch.setenv("HYDRADB_DATABASE", "graphs")
+
+    connection = HydraDBConnection()
+
+    assert connection.uri == "bolt://db.example:7687"
+    assert connection.token == "env-token"
+    assert connection.username == "alice"
+    assert connection.database == "graphs"
+
+
+def test_hydradb_connection_defaults_and_requires_a_token(monkeypatch):
+    for name in ("HYDRADB_URI", "HYDRADB_TOKEN", "HYDRADB_USERNAME", "HYDRADB_DATABASE"):
+        monkeypatch.delenv(name, raising=False)
+
+    with pytest.raises(ValidationError, match="token"):
+        HydraDBConnection()
+
+    connection = HydraDBConnection(token="secret")
+
+    assert connection.uri == "bolt://localhost:7687"
+    assert connection.username == "dynamiq"
+    assert connection.database == "default"
+    assert connection.connectivity_verification_enabled is True
+
+
+@pytest.mark.parametrize("token", ["", "   "])
+def test_hydradb_connection_rejects_an_empty_token(token):
+    with pytest.raises(ValidationError, match="token is required"):
+        HydraDBConnection(token=token)
+
+
+def test_hydradb_connect_uses_the_token_as_the_bolt_password(monkeypatch):
+    monkeypatch.delenv("HYDRADB_URI", raising=False)
+    monkeypatch.delenv("HYDRADB_USERNAME", raising=False)
+    created = MagicMock()
+
+    def driver(uri, auth):
+        assert uri == "bolt://localhost:7687"
+        assert auth == ("dynamiq", "secret")
+        return created
+
+    import neo4j
+
+    monkeypatch.setattr(neo4j.GraphDatabase, "driver", driver)
+    connection = HydraDBConnection(token="secret", connectivity_verification_enabled=True)
+
+    assert connection.connect() is created
+    created.verify_connectivity.assert_called_once()
+
+
+def test_hydradb_tracing_and_repr_hide_the_token():
+    connection = HydraDBConnection(token="secret-token", uri="bolt://db.example:7687")
+
+    traced = connection.to_dict(for_tracing=True)
+
+    assert traced == {"id": connection.id, "type": connection.type}
+    assert "secret-token" not in repr(connection)
+    assert "secret-token" not in str(connection)
+    assert "bolt://db.example:7687" not in repr(connection)
 
 
 def test_connection_repr_hides_credentials():

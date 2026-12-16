@@ -1196,6 +1196,42 @@ class Neo4j(BaseConnection):
         return driver
 
 
+class HydraDB(BaseConnection):
+    """Connection to a HydraDB graph over Bolt.
+
+    HydraDB speaks Bolt, so this uses the ``neo4j`` driver. The token is the password. HydraDB
+    ignores the username, but Bolt requires a non-empty one. ``database`` is the HydraDB graph id;
+    the server rejects Neo4j's default name ``neo4j``.
+    """
+
+    uri: str = Field(default_factory=partial(get_env_var, "HYDRADB_URI", "bolt://localhost:7687"))
+    token: str = Field(default_factory=partial(get_env_var, "HYDRADB_TOKEN"))
+    username: str = Field(default_factory=partial(get_env_var, "HYDRADB_USERNAME", "dynamiq"))
+    database: str = Field(default_factory=partial(get_env_var, "HYDRADB_DATABASE", "default"))
+    connectivity_verification_enabled: bool = Field(
+        default=True,
+        validation_alias="verify_connectivity",
+    )
+
+    @model_validator(mode="after")
+    def _credentials_present(self) -> "HydraDB":
+        # Defaults are not validated against the field type, so a missing token arrives as None
+        # rather than failing the ``str`` annotation. Never treat that as a configured credential.
+        if not isinstance(self.token, str) or not self.token.strip():
+            raise ValueError("HydraDB token is required.")
+        if not isinstance(self.username, str) or not self.username.strip():
+            raise ValueError("HydraDB username must be a non-empty string.")
+        return self
+
+    def connect(self) -> "Neo4jDriver":
+        from neo4j import GraphDatabase
+
+        driver = GraphDatabase.driver(self.uri, auth=(self.username, self.token))
+        if self.connectivity_verification_enabled:
+            driver.verify_connectivity()
+        return driver
+
+
 class WeaviateDeploymentType(str, enum.Enum):
     """
     Defines various deployment types for different Weaviate deployments.
