@@ -1,24 +1,12 @@
 import os
 from io import BytesIO
+from pathlib import Path
 
 from dynamiq import Workflow
 from dynamiq.connections.managers import get_connection_manager
 
-DOCX_FILE_PATH = "../data/file.docx"
-PPTX_FILE_PATH = "../data/file.pptx"
-TXT_FILE_PATH = "../data/file.txt"
-MARKDOWN_FILE_PATH = "../data/file.md"
-HTML_FILE_PATH = "../data/file.html"
-PDF_FILE_PATH = "../data/file.pdf"
-
-files = [
-    DOCX_FILE_PATH,
-    PPTX_FILE_PATH,
-    TXT_FILE_PATH,
-    MARKDOWN_FILE_PATH,
-    HTML_FILE_PATH,
-    PDF_FILE_PATH,
-]
+SAMPLES_DIR = Path(__file__).resolve().parent.parent / "extra_data"
+files = [SAMPLES_DIR / name for name in ("file.docx", "file.pptx", "file.md", "file.html", "file.pdf")]
 
 if __name__ == "__main__":
     yaml_file_path = os.path.join(os.path.dirname(__file__), "config_default.yaml")

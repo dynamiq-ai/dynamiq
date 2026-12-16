@@ -4,8 +4,10 @@ import pytest
 from pydantic import BaseModel, Field
 
 from dynamiq.nodes import Node, NodeGroup
-from dynamiq.nodes.agents.components import parser
+from dynamiq.nodes.agents.components import parser, schema_generator
 from dynamiq.nodes.agents.exceptions import ActionParsingException
+from dynamiq.nodes.llms import _strict
+from dynamiq.nodes.types import InferenceMode
 from dynamiq.prompts import Message, MessageRole
 
 
@@ -606,6 +608,63 @@ def test_agent_response_format_function_calling_uses_schema_in_tools():
     answer = final_answer_schema["function"]["parameters"]["properties"]["answer"]
     assert answer["type"] == "object"
     assert "title" in answer["properties"]
+
+
+def _unresolved_refs(root: dict, node: Any) -> list[str]:
+    """The local ``$ref`` pointers in ``node`` that point at nothing in ``root``."""
+    if isinstance(node, list):
+        return [ref for item in node for ref in _unresolved_refs(root, item)]
+    if not isinstance(node, dict):
+        return []
+    unresolved = [ref for item in node.values() for ref in _unresolved_refs(root, item)]
+    ref = node.get("$ref")
+    if isinstance(ref, str) and ref.startswith("#/"):
+        target = root
+        for part in ref[2:].split("/"):
+            if not isinstance(target, dict) or part not in target:
+                return [*unresolved, ref]
+            target = target[part]
+    return unresolved
+
+
+def _order_schema(keyword: str) -> dict:
+    """A response format with its nested model under ``keyword``: "$defs", or draft-07's "definitions"."""
+    return {
+        "type": "object",
+        "properties": {
+            "order_id": {"type": "string"},
+            "items": {"type": "array", "items": {"$ref": f"#/{keyword}/LineItem"}},
+        },
+        "required": ["order_id", "items"],
+        keyword: {
+            "LineItem": {
+                "type": "object",
+                "properties": {"sku": {"type": "string"}, "quantity": {"type": "integer"}},
+                "required": ["sku", "quantity"],
+            }
+        },
+    }
+
+
+@pytest.mark.parametrize("keyword", ["$defs", "definitions"])
+def test_agent_function_calling_keeps_response_format_references_resolvable(keyword):
+    response_format = _order_schema(keyword)
+    agent = _make_agent(inference_mode=InferenceMode.FUNCTION_CALLING, response_format=response_format)
+    final_answer = next(s for s in agent._tools if s.get("function", {}).get("name") == "provide_final_answer")
+    parameters = final_answer["function"]["parameters"]
+
+    assert _unresolved_refs(parameters, parameters) == []
+    assert keyword in response_format
+
+
+@pytest.mark.parametrize("keyword", ["$defs", "definitions"])
+@pytest.mark.parametrize("to_strict", ["to_openai_strict_function", "to_strict_subset_function"])
+def test_strict_tool_schemas_keep_response_format_definitions(keyword, to_strict):
+    function = schema_generator.build_final_answer_function_schema(_order_schema(keyword))["function"]
+    parameters = getattr(_strict, to_strict)(function)["parameters"]
+
+    assert _unresolved_refs(parameters, parameters) == []
+    assert parameters[keyword]["LineItem"]["additionalProperties"] is False
 
 
 def test_agent_structured_output_finish_with_json_string_action_input():

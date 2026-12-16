@@ -18,6 +18,7 @@ from dynamiq.artifacts import (
 )
 from dynamiq.artifacts.backends import Dynamiq
 from dynamiq.connections import Dynamiq as DynamiqConnection
+from tests.helpers.artifact_api import API_URL, ArtifactAPISimulator
 
 BASE = "https://api.example.ai/v1/artifacts"
 DOCX = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
@@ -153,6 +154,55 @@ def test_a_bundle_is_uploaded_with_its_entry_path(backend, client):
     assert json.loads(client.request.call_args.kwargs["data"]["data"])["entry_path"] == "home.html"
 
 
+# Past the characters a text kind goes as JSON with, so it goes as an upload.
+LONG_PAGE = "x" * ((1 << 20) + 1)
+# The platform refuses an upload that names an entry page for any kind but a bundle.
+UPLOADS = [
+    pytest.param("html", "q3.html", LONG_PAGE, None, id="long-page"),
+    pytest.param("pdf", "q3.pdf", b"%PDF-1.7", None, id="pdf"),
+    pytest.param("bundle", "site.zip", b"PK", "home.html", id="bundle"),
+]
+
+
+@pytest.mark.parametrize("kind, file_name, content, entry_path", UPLOADS)
+def test_only_a_bundle_is_created_with_an_entry_path(backend, client, kind, file_name, content, entry_path):
+    client.request.return_value = _response({"data": {**ARTIFACT, "kind": kind, "file_name": file_name}})
+
+    backend.create(file_name=file_name, name="Q3", kind=kind, content=content, entry_path="home.html")
+
+    assert json.loads(client.request.call_args.kwargs["data"]["data"]).get("entry_path") == entry_path
+
+
+@pytest.mark.parametrize("kind, file_name, content, entry_path", UPLOADS)
+def test_only_a_bundles_version_is_added_with_an_entry_path(backend, client, kind, file_name, content, entry_path):
+    artifact = {**ARTIFACT, "kind": kind, "file_name": file_name}
+    client.request.side_effect = [_response({"data": artifact}), _response({"data": VERSION})]
+
+    backend.update("a1", content=content, entry_path="home.html")
+
+    assert json.loads(client.request.call_args.kwargs["data"]["data"]).get("entry_path") == entry_path
+
+
+@pytest.mark.parametrize("length, route", [(1 << 20, BASE), ((1 << 20) + 1, f"{BASE}/upload")])
+def test_text_of_a_mebi_character_at_most_is_created_as_json(backend, client, length, route):
+    client.request.return_value = _response({"data": ARTIFACT})
+
+    backend.create(file_name="q3.html", name="Q3", kind=ArtifactKind.HTML, content="x" * length)
+
+    assert _calls(client) == [("POST", route)]
+
+
+@pytest.mark.parametrize(
+    "length, route", [(1 << 20, f"{BASE}/a1/versions"), ((1 << 20) + 1, f"{BASE}/a1/versions/upload")]
+)
+def test_text_of_a_mebi_character_at_most_is_added_as_json(backend, client, length, route):
+    client.request.side_effect = [_response({"data": ARTIFACT}), _response({"data": VERSION})]
+
+    backend.update("a1", content="x" * length)
+
+    assert _calls(client) == [("GET", f"{BASE}/a1"), ("POST", route)]
+
+
 def test_update_text_adds_a_version_with_if_match(backend, client):
     added = {**VERSION, "id": "v3", "version": 3, "name": "Q3 report, final", "description": "final numbers"}
     client.request.side_effect = [_response({"data": ARTIFACT}), _response({"data": added}, status_code=201)]
@@ -215,6 +265,51 @@ def test_get_a_version_that_is_gone(backend, client):
 
     with pytest.raises(ArtifactNotFoundError, match="Version 1"):
         backend.get("a1", version=1)
+
+
+@pytest.fixture
+def platform(monkeypatch):
+    """The backend against the simulated platform, which lists versions newest first, a page at a time."""
+    simulator = ArtifactAPISimulator()
+    monkeypatch.setattr(DynamiqConnection, "connect", lambda self: simulator)
+    return Dynamiq(connection=DynamiqConnection(url=API_URL, api_key="simulated-key"))
+
+
+def test_the_first_of_151_versions_is_read(platform):
+    """The platform keeps up to 200 versions of an artifact and lists them newest first."""
+    artifact = platform.create(file_name="notes.md", name="Notes", kind=ArtifactKind.MARKDOWN, content="Version 1")
+    for number in range(2, 152):
+        platform.update(artifact.id, content=f"Version {number}")
+
+    _, content = platform.get(artifact.id, version=1)
+
+    assert content == "Version 1"
+
+
+# Each under the platform's 16 MiB for a page, each past its 26 MiB for a JSON body once JSON escapes it.
+LARGE_PAGES = [
+    pytest.param("<p>" + "ї" * (5 << 20) + "</p>", id="dense-in-non-ascii"),
+    pytest.param("<p>" + '"' * (14 << 20) + "</p>", id="dense-in-quotes"),
+]
+
+
+@pytest.mark.parametrize("page", LARGE_PAGES)
+def test_a_large_page_is_created(platform, page):
+    artifact = platform.create(file_name="q3.html", name="Q3", kind=ArtifactKind.HTML, content=page)
+
+    _, content = platform.get(artifact.id)
+
+    assert content == page
+
+
+@pytest.mark.parametrize("page", LARGE_PAGES)
+def test_a_large_page_is_added_as_a_version(platform, page):
+    artifact = platform.create(file_name="q3.html", name="Q3", kind=ArtifactKind.HTML, content="<p>draft</p>")
+
+    updated = platform.update(artifact.id, content=page)
+    _, content = platform.get(artifact.id)
+
+    assert (updated.version, content == page) == (2, True)
 
 
 def test_get_without_content_makes_one_call(backend, client):

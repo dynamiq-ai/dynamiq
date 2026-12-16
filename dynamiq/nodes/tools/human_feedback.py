@@ -1,3 +1,4 @@
+import re
 from abc import ABC, abstractmethod
 from enum import Enum
 from typing import Any, ClassVar, Literal
@@ -87,6 +88,16 @@ def _render_questions_prompt(questions: list[Question]) -> str:
         if question.allow_custom_answer:
             lines.append("   - Other (free text)")
     return "\n".join(lines)
+
+
+# The id of an MCP form field's question: ``<elicitation_request_id>:<field name>``.
+_ELICITATION_QUESTION_ID = re.compile(r"[0-9a-f]{16}:")
+
+
+def answers_an_elicitation(answers: list[Answer]) -> bool:
+    """Whether the answers are to an MCP server's form, which only an elicitation wait takes from ``HeldAnswers``,
+    and not, say, to a human feedback tool's questions."""
+    return any(_ELICITATION_QUESTION_ID.match(answer.question_id) for answer in answers)
 
 
 def _format_answers_for_llm(questions: list[Question], answers: list[Answer]) -> str:
@@ -323,11 +334,22 @@ Important:
         logger.debug(f"Tool {self.name} - {self.id}: sending output event {event}")
         with self._input_queue_turn(config):
             self.run_on_node_execute_stream(callbacks=config.callbacks, event=event, **kwargs)
-            event = self.get_input_streaming_event(
-                event_msg_type=HFStreamingInputEventMessage,
-                event=streaming.event,
-                config=config,
-            )
+            # Replies for other calls on the stream, such as an MCP form's answer after a resume; put back for them.
+            others: list[str] = []
+            try:
+                while True:
+                    event = self.get_input_streaming_event(
+                        event_msg_type=HFStreamingInputEventMessage,
+                        event=streaming.event,
+                        config=config,
+                        others=others,
+                    )
+                    if not (event.data.answers and answers_an_elicitation(event.data.answers)):
+                        break
+                    others.append(event.model_dump_json(exclude_unset=True))
+            finally:
+                for reply in others:
+                    streaming.input_queue.put(reply)
         logger.debug(f"Tool {self.name} - {self.id}: received input event {event}")
 
         answers = event.data.answers

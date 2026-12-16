@@ -3,16 +3,23 @@ import base64
 import inspect
 import ipaddress
 import math
+import re
 from datetime import date, datetime, time, timedelta
 from decimal import Decimal
 from enum import Enum
 from io import BytesIO
 from json import JSONEncoder, loads
 from types import NoneType, UnionType
-from typing import Any, Union, get_args, get_origin
+from typing import TYPE_CHECKING, Any, Union, get_args, get_origin
 from uuid import UUID, uuid4
 
 from pydantic import BaseModel, PydanticUserError, RootModel
+
+from dynamiq.utils.files import DiskFile
+from dynamiq.utils.litellm import get_default_encoding
+
+if TYPE_CHECKING:
+    import tiktoken
 
 TRUNCATE_EMBEDDINGS_LIMIT = 20
 TRUNCATE_LIST_LIMIT = 50
@@ -23,10 +30,26 @@ class UntruncatedList(list):
 
 
 CHARS_PER_TOKEN = 4
+# OpenAI's embedding models take at most 8191 tokens per input.
+EMBEDDING_MAX_INPUT_TOKENS = 8191
+# The longest token of cl100k_base, a run of spaces, holds 128 bytes, so a text holds at least one token per 128 bytes.
+_MAX_TOKEN_BYTES = 128
+# Byte-pair encoding takes time that grows with the square of a pretoken's length, and a run of letters, of spaces or
+# of punctuation is one pretoken however long it is. Longer runs are tokenized in pieces of this many characters.
+_MAX_RUN_CHARS = 256
+# Each alternative starts only where its run starts, so a run shorter than the limit is scanned once.
+_LONG_RUN = re.compile(
+    rf"(?<![^\W\d_])[^\W\d_]{{{_MAX_RUN_CHARS + 1},}}"
+    rf"|(?<!\s)\s{{{_MAX_RUN_CHARS + 1},}}"
+    rf"|(?<![^\w\s]|_)(?:[^\w\s]|_){{{_MAX_RUN_CHARS + 1},}}"
+)
 
 # Values for these keys are credentials; traces and logs must not persist them in cleartext.
 TRACING_REDACTED_KEYS = frozenset({"mcp_http_headers"})
 TRACING_REDACTED_PLACEHOLDER = "***"
+# Logs redact these besides. A desktop tool's stream URL carries the stream's key: its result keeps the URL for the
+# platform, which shows the stream, while the node's DEBUG dump of that result must not write it out.
+LOG_REDACTED_KEYS = TRACING_REDACTED_KEYS | {"stream_url"}
 
 # Exact types `format_value` returns unchanged. Its generic tail (a pydantic RootModel round trip) gives the same
 # value for them, but costs a model build per leaf, and every streamed chunk is a tree of such leaves.
@@ -59,47 +82,127 @@ class TruncationMethod(str, Enum):
     MIDDLE = "MIDDLE"
 
 
+def fits_without_tokenizing(text: str, max_tokens: int) -> bool:
+    """Whether the text holds at most max_tokens tokens by its length alone: every token holds at least one byte."""
+    return len(text.encode("utf-8")) <= max_tokens
+
+
 def truncate_text_for_embedding(
     text: str,
-    max_tokens: int = 8192,
+    max_tokens: int = EMBEDDING_MAX_INPUT_TOKENS,
     truncation_method: TruncationMethod | str = TruncationMethod.MIDDLE,
     truncation_message: str = "...[truncated for embedding]...",
 ) -> str:
     """
     Truncate text for embedding models to prevent token limit exceeded errors.
 
+    Tokens are counted with cl100k_base, the encoding of OpenAI's embedding models, from the copy litellm ships, so no
+    tokenizer is downloaded. Other providers' tokenizers count differently, so for them max_tokens is an estimate.
+
+    Only the ends of a long text are tokenized, and a run of letters, spaces or punctuation longer than 256
+    characters is tokenized in pieces, since tokenizing it whole takes time that grows with the square of its length.
+    A cut between pieces can change the count by about a token, so for such runs the count is an estimate.
+
     Args:
         text: The text to potentially truncate
-        max_tokens: Maximum allowed token count (default: 8192 for most embedding models)
+        max_tokens: Maximum allowed token count (default: 8191, the input limit of OpenAI's embedding models)
         truncation_method: Method to use for truncation (TruncationMethod.START/END/MIDDLE)
         truncation_message: Message to insert when truncating
 
     Returns:
-        Truncated text that should fit within the embedding model's token limits
+        Truncated text that fits within max_tokens tokens
     """
-    if not text:
+    if not text or fits_without_tokenizing(text, max_tokens):
         return text
 
-    max_chars = max_tokens * CHARS_PER_TOKEN
-
-    if len(text) <= max_chars:
+    encoding = get_default_encoding()
+    # Every token holds at most _MAX_TOKEN_BYTES bytes, so a longer text cannot fit and is never tokenized whole.
+    if (
+        len(text.encode("utf-8")) <= max_tokens * _MAX_TOKEN_BYTES
+        and len(_leading_tokens(encoding, text, max_tokens + 1)) <= max_tokens
+    ):
         return text
 
-    truncation_msg_len = len(truncation_message)
+    message_tokens = len(encoding.encode(truncation_message, disallowed_special=()))
+    if max_tokens <= message_tokens:
+        return _decode_tokens(encoding, _leading_tokens(encoding, text, max_tokens))
 
-    if max_chars <= truncation_msg_len:
-        simple_msg = "...[truncated]..."
-        if max_chars <= len(simple_msg):
-            return text[:max_chars]
-        return simple_msg
+    def split(budget: int) -> tuple[int, int]:
+        if truncation_method == TruncationMethod.START or truncation_method == "START":
+            return 0, budget
+        if truncation_method == TruncationMethod.END or truncation_method == "END":
+            return budget, 0
+        return budget // 2, budget - budget // 2
 
-    if truncation_method == TruncationMethod.START or truncation_method == "START":
-        return truncation_message + text[-(max_chars - truncation_msg_len) :]
-    elif truncation_method == TruncationMethod.END or truncation_method == "END":
-        return text[: max_chars - truncation_msg_len] + truncation_message
-    else:
-        half_length = (max_chars - truncation_msg_len) // 2
-        return text[:half_length] + truncation_message + text[-half_length:]
+    budget = max_tokens - message_tokens
+    head, tail = split(budget)
+    leading = _leading_tokens(encoding, text, head)
+    trailing = _trailing_tokens(encoding, text, tail)
+    while True:
+        head, tail = split(budget)
+        truncated = (
+            _decode_tokens(encoding, leading[:head])
+            + truncation_message
+            # The tail window can hold fewer tokens than asked for; a negative start would then drop most of them.
+            + _decode_tokens(encoding, trailing[max(len(trailing) - tail, 0) :] if tail else [])
+        )
+        # Text joined at a cut can tokenize into a few more tokens than its parts did.
+        overflow = len(_encode(encoding, truncated)) - max_tokens
+        if overflow <= 0 or budget == 0:
+            return truncated
+        budget = max(budget - overflow, 0)
+
+
+def _leading_tokens(encoding: "tiktoken.Encoding", text: str, count: int) -> list[int]:
+    """The first ``count`` tokens of a text, tokenizing only as much of its start as they need."""
+    # A long text is never tokenized whole: the window doubles until it holds more than ``count`` tokens, which a cut
+    # at its end cannot change, or the whole text.
+    if count <= 0:
+        return []
+    window, limit = count, _token_window_limit(count)
+    while True:
+        tokens = _encode(encoding, text[:window])
+        if len(tokens) > count or window >= len(text) or window >= limit:
+            return tokens[:count]
+        window *= 2
+
+
+def _trailing_tokens(encoding: "tiktoken.Encoding", text: str, count: int) -> list[int]:
+    """The last ``count`` tokens of a text, tokenizing only as much of its end as they need."""
+    if count <= 0:
+        return []
+    window, limit = count, _token_window_limit(count)
+    while True:
+        tokens = _encode(encoding, text[-window:])
+        if len(tokens) > count or window >= len(text) or window >= limit:
+            return tokens[-count:]
+        window *= 2
+
+
+def _token_window_limit(count: int) -> int:
+    """Most characters tokenized to find ``count`` tokens: a window this long holds more than ``count`` tokens."""
+    return (count + 1) * _MAX_TOKEN_BYTES
+
+
+def _encode(encoding: "tiktoken.Encoding", text: str) -> list[int]:
+    """Tokenize a text, cutting runs longer than ``_MAX_RUN_CHARS`` into pieces so the time stays linear.
+
+    A text without such runs tokenizes as a whole; a cut can change the count by about a token.
+    """
+    tokens: list[int] = []
+    start = 0
+    for run in _LONG_RUN.finditer(text):
+        tokens += encoding.encode(text[start : run.start()], disallowed_special=())
+        for piece in range(run.start(), run.end(), _MAX_RUN_CHARS):
+            tokens += encoding.encode(text[piece : min(piece + _MAX_RUN_CHARS, run.end())], disallowed_special=())
+        start = run.end()
+    tokens += encoding.encode(text[start:], disallowed_special=())
+    return tokens
+
+
+def _decode_tokens(encoding: "tiktoken.Encoding", tokens: list[int]) -> str:
+    # A cut can split a character's bytes; dropping the partial character keeps the text free of replacement marks.
+    return encoding.decode_bytes(tokens).decode("utf-8", errors="ignore")
 
 
 def generate_uuid() -> str:
@@ -159,14 +262,21 @@ def merge(a: Any, b: Any) -> dict[str, Any]:
 
 
 def serialize_file(file_obj: Any) -> Any:
-    """Serialize a file-like object (BytesIO, bytes) to a JSON-safe dict with base64 content.
+    """Serialize a file-like object (BytesIO, bytes) to a JSON-safe dict, as events carry it.
+
+    A file held in memory carries its bytes whole, whatever its size, as base64 ``content`` beside its ``size`` and
+    its ``name`` and ``mime_type`` where it has them: whatever receives the event may keep the file from them, and
+    leaves them out of an event too large for its transport. A :class:`DiskFile` stays on disk: it serializes to its
+    metadata (``name``, ``path``, ``size`` and ``mime_type``), without ``content``.
 
     Args:
-        file_obj: A BytesIO, bytes, or other object to serialize.
+        file_obj: A BytesIO, bytes, DiskFile, or other object to serialize.
 
     Returns:
-        A dict with base64-encoded content and metadata, or the original object if not binary.
+        A dict with base64-encoded content and metadata, a DiskFile's metadata, or the original object if not binary.
     """
+    if isinstance(file_obj, DiskFile):
+        return file_obj.to_dict()
     if isinstance(file_obj, BytesIO):
         name = getattr(file_obj, "name", None)
         content_type = getattr(file_obj, "content_type", None)
@@ -191,7 +301,7 @@ def serialize_files_in_value(value: Any) -> Any:
     Returns:
         The same structure with all BytesIO/bytes replaced by JSON-safe dicts.
     """
-    if isinstance(value, (BytesIO, bytes)):
+    if isinstance(value, (BytesIO, bytes, DiskFile)):
         return serialize_file(value)
     if isinstance(value, dict):
         return {k: serialize_files_in_value(v) for k, v in value.items()}
@@ -216,7 +326,7 @@ def _file_name_for_log(file_obj: Any, index: int | None = None) -> str:
 
 def _log_value_or_redaction(key: str, value: Any) -> Any:
     """The formatted value, or the placeholder when the key names a credential."""
-    if key in TRACING_REDACTED_KEYS:
+    if key in LOG_REDACTED_KEYS:
         return TRACING_REDACTED_PLACEHOLDER
     return format_value_for_log(value)
 
@@ -227,11 +337,11 @@ def format_value_for_log(value: Any) -> Any:
     Mirrors :func:`serialize_files_in_value` structure but never embeds file content —
     only ``name`` (or a ``file_{i}`` / ``<unnamed file>`` placeholder).
 
-    Values of :data:`TRACING_REDACTED_KEYS` are replaced too: the node lifecycle logs render
-    a validated input instance through here at DEBUG, and that instance carries the same
-    credentials the trace redacts.
+    Values of :data:`LOG_REDACTED_KEYS` are replaced too: the node lifecycle logs render
+    a validated input instance and the node's result through here at DEBUG, and those carry
+    the same credentials the trace redacts, and a desktop's stream URL, which the trace keeps.
     """
-    if isinstance(value, BytesIO):
+    if isinstance(value, (BytesIO, DiskFile)):
         return _file_name_for_log(value)
     if isinstance(value, bytes):
         return f"<bytes len={len(value)}>"
@@ -239,12 +349,12 @@ def format_value_for_log(value: Any) -> Any:
         return {k: _log_value_or_redaction(k, v) for k, v in value.items()}
     if isinstance(value, list):
         return [
-            _file_name_for_log(item, i) if isinstance(item, BytesIO) else format_value_for_log(item)
+            _file_name_for_log(item, i) if isinstance(item, (BytesIO, DiskFile)) else format_value_for_log(item)
             for i, item in enumerate(value)
         ]
     if isinstance(value, tuple):
         return tuple(
-            _file_name_for_log(item, i) if isinstance(item, BytesIO) else format_value_for_log(item)
+            _file_name_for_log(item, i) if isinstance(item, (BytesIO, DiskFile)) else format_value_for_log(item)
             for i, item in enumerate(value)
         )
     if isinstance(value, BaseModel):
@@ -421,6 +531,8 @@ def encode(value: Any) -> Any:
         return str(value)
     if isinstance(value, (datetime, date)):
         return value.isoformat()
+    if isinstance(value, DiskFile):
+        return value.to_dict()
     if isinstance(value, (BytesIO, bytes, Exception)) or callable(value):
         return format_value(value)
     return value

@@ -25,7 +25,7 @@ def llm_instance():
     llm = OpenAI(
         name="test-llm",
         connection=connection,
-        model="gpt-5-mini",
+        model="gpt-5.4-mini",
         temperature=0.1,
     )
     logger.info(f"LLM fixture ready: {llm.name} (model: {llm.model})")

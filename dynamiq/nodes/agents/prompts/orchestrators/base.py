@@ -28,7 +28,7 @@ Instructions:
 4. Provide a structured JSON response within <output> ... </output> that follows this format:
 
 <analysis>
-[Describe your reasoning about whether we respond or plan]
+[Briefly explain whether to respond or plan, and why]
 </analysis>
 
 <output>

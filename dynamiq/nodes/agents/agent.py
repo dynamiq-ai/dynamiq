@@ -142,7 +142,7 @@ class FunctionCall(BaseModel):
         except Exception:
             raise ActionParsingException(
                 "Your tool call is missing required fields. "
-                "Every tool call must include 'thought' (your reasoning) "
+                "Every tool call must include 'thought' (a few words on what the call does) "
                 "and the tool's parameters as top-level fields.",
                 recoverable=True,
             )
@@ -153,8 +153,8 @@ class FunctionCall(BaseModel):
         except Exception:
             raise ActionParsingException(
                 "Your final answer call is missing required fields. "
-                "The 'provide_final_answer' function must include 'thought' (your reasoning) "
-                "and 'answer' (your final response to the user).",
+                "The 'provide_final_answer' function must include 'thought' (a few words on what the answer "
+                "covers) and 'answer' (your final response to the user).",
                 recoverable=True,
             )
 
@@ -224,13 +224,17 @@ def default_cache_control(llm: Node) -> BaseModel | None:
     """Prompt caching config for providers that cache nothing without a breakpoint.
 
     Returns None when the node has no ``cache_control`` field, the model does not support
-    caching, or the caller already chose -- ``cache_control=False`` is how you opt out.
+    caching, or the caller already chose -- ``cache_control=False`` is how you opt out, and
+    breakpoints of their own (``cache_control_injection_points``) are a choice too: ours on
+    top could pass Anthropic's limit of 4 and fail every request.
 
     Keyed on the field's value, not ``model_fields_set``: deserialization marks every
     field as set, so that would read a YAML round trip as an opt-out.
     """
     field = type(llm).model_fields.get("cache_control")
     if field is None or llm.cache_control is not None:
+        return None
+    if (llm.model_extra or {}).get("cache_control_injection_points"):
         return None
 
     # `Bedrock` serves far more than Claude, and an unsupporting model rejects the request
@@ -1419,12 +1423,7 @@ class Agent(HistoryManagerMixin, BaseAgent):
         tool = self.tool_by_names.get(self.sanitize_tool_name(action))
 
         if not tool:
-            error_message = (
-                f"Unknown tool: {action}. Use only available tools and provide only the tool's name in the "
-                "action field. Do not include any additional reasoning. "
-                "Please correct the action field or state that you cannot answer the question."
-            )
-            return error_message, [], False, False, None
+            return self._unknown_tool_message(action), [], False, False, None
 
         if isinstance(action_input, dict):
             action_input, stripped_fields = strip_inaccessible_fields(tool.resolved_input_schema, action_input)
@@ -2876,7 +2875,9 @@ class Agent(HistoryManagerMixin, BaseAgent):
                             f"Agent {self.name} - {self.id}: {len(parallel_group)} parallel tool calls "
                             f"queued across {max_workers} workers (max_parallel_tool_calls)."
                         )
-                    with ContextAwareThreadPoolExecutor(max_workers=max_workers) as executor:
+                    executor = ContextAwareThreadPoolExecutor(max_workers=max_workers)
+                    # The executor waits for every call before the group's file names are forgotten.
+                    with self._parallel_tool_calls(), executor:
                         future_map = {}
                         for tool_payload in parallel_group:
                             check_cancellation(config)

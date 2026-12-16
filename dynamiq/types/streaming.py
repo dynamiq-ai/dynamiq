@@ -165,12 +165,13 @@ class AgentToolResultEventMessageData(BaseModel):
     status: str = "success"
 
     def to_dict(self, **kwargs) -> dict:
-        """Convert to dictionary with file objects serialized as base64.
+        """Convert to dictionary with file objects serialized as events carry them (``serialize_file``).
 
         Returns:
             dict: Dictionary representation with all BytesIO/bytes values
-                in files, result, input, and output converted to
-                ``{"content": "<base64>", "size": ..., "name": ..., "mime_type": ...}``.
+                in files, result, input, and output converted, whatever their size, to
+                ``{"content": "<base64>", "size": ..., "name": ..., "mime_type": ...}``, and every DiskFile
+                to ``{"name": ..., "path": ..., "size": ..., "mime_type": ...}``.
         """
         data = super().model_dump(**kwargs)
         data["files"] = serialize_files_in_value(self.files)
