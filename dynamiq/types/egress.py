@@ -63,7 +63,8 @@ class EgressPolicy(BaseModel):
     """Limits the HTTP requests a node makes to public IPv4 addresses, and bounds their size and duration.
 
     The host that runs workflows for others sets it: for every run with `set_default_egress_policy()`, or for one run
-    with `RunnableConfig.egress`. The HTTP API call node applies it; without a policy it connects anywhere, as before.
+    with `RunnableConfig.egress`. The HTTP API call node applies it, and so does the Mistral OCR node to a document URL
+    from its input; without a policy they connect anywhere, as before.
 
     Attributes:
         exempt_url_prefixes: URLs on the host's private network that its own tools call, such as

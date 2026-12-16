@@ -298,3 +298,40 @@ def test_yaml_roundtrip(tmp_path):
     assert kwargs["url"] == "https://api.example.ai/v1/knowledgebases/kb-123/vector-search"
     assert kwargs["json"] == {"query": "q", "limit": 7, "alpha": 0.5}  # node-level limit survived the roundtrip
     assert [doc.content for doc in result["documents"]] == ["hit"]
+
+
+def test_input_filters_narrow_the_configured_filters_instead_of_replacing_them(connection):
+    node = DynamiqKnowledgebaseVectorSearch(
+        connection=connection, knowledgebase_id="kb-123", filters={"department": "hr"}
+    )
+    node.client = MagicMock()
+    node.client.request.return_value = _mock_response({"data": []})
+
+    node.execute(
+        DynamiqKnowledgebaseVectorSearchInputSchema(query="q", filters={"department": "sales"}),
+        RunnableConfig(callbacks=[]),
+    )
+
+    assert node.client.request.call_args.kwargs["json"]["filters"] == {
+        "operator": "AND",
+        "conditions": [
+            {"field": "department", "operator": "==", "value": "hr"},
+            {"field": "department", "operator": "==", "value": "sales"},
+        ],
+    }
+
+
+def test_input_filters_that_cannot_be_combined_are_a_recoverable_error(connection):
+    node = DynamiqKnowledgebaseVectorSearch(
+        connection=connection, knowledgebase_id="kb-123", filters={"department": "hr"}
+    )
+    node.client = MagicMock()
+
+    with pytest.raises(ToolExecutionException, match="Invalid filters") as error:
+        node.execute(
+            DynamiqKnowledgebaseVectorSearchInputSchema(query="q", filters={"department": {"$ne": "hr"}}),
+            RunnableConfig(callbacks=[]),
+        )
+
+    assert error.value.recoverable
+    assert not node.client.request.called

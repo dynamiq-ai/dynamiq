@@ -1,7 +1,13 @@
 import enum
+import hashlib
 import json
 import os
 import re
+import ssl
+import stat
+import tempfile
+import threading
+import weakref
 from abc import ABC, abstractmethod
 from datetime import datetime, timedelta
 from enum import Enum
@@ -28,10 +34,9 @@ from dynamiq.utils.logger import logger
 from dynamiq.utils.user_agent import USER_AGENT
 
 if TYPE_CHECKING:
-    import ssl
-
     import httpx
     from chromadb import ClientAPI as ChromaClient
+    from clickhouse_connect.driver.client import Client as ClickHouseClient
     from google.cloud.bigquery import Client as BigQueryClient
     from google.cloud.documentai import DocumentProcessorServiceClient as DocumentAIClient
     from neo4j import Driver as Neo4jDriver
@@ -906,6 +911,54 @@ class BigQuery(BaseConnection):
         return client
 
 
+class BigQueryOAuth2(BaseConnection):
+    """
+    Represents a connection to Google BigQuery as the Google account that signed in, with its OAuth access token.
+
+    Queries run with that account's access and are billed to `project`. The token is used as it is: the connection
+    never refreshes it, so whoever holds the sign-in keeps it fresh, and a query after it expires fails until it is.
+
+    Attributes:
+        project (str): The project that runs the query jobs and is billed for them. The account needs permission to
+            run jobs there (roles/bigquery.jobUser).
+        location (str | None): Where query jobs run, as for BigQuery. Without it, BigQuery runs each job where the
+            datasets it reads are.
+        maximum_bytes_billed (int | None): The most bytes a query may bill, at least 10 MiB.
+        access_token (str): The OAuth access token, with a BigQuery scope.
+    """
+
+    project: str = Field(min_length=1)
+    location: str | None = None
+    maximum_bytes_billed: int | None = Field(default=None, ge=BIGQUERY_MINIMUM_BYTES_BILLED)
+    access_token: str = Field(min_length=1)
+
+    # Keeps the token out of validation errors.
+    model_config = ConfigDict(hide_input_in_errors=True)
+
+    def connect(self) -> "BigQueryClient":
+        """
+        Connects to BigQuery as the signed-in account.
+
+        Returns:
+            google.cloud.bigquery.Client: A client that bills its query jobs to `project` and runs them in `location`.
+        """
+        try:
+            from google.cloud.bigquery import Client
+        except ModuleNotFoundError as error:
+            if error.name != "google.cloud":
+                raise
+            raise ModuleNotFoundError(
+                "No module named 'google.cloud.bigquery'", name="google.cloud.bigquery"
+            ) from error
+        from google.oauth2.credentials import Credentials
+
+        # Without an expiry google-auth never tries to refresh the token, which it has no means to.
+        credentials = Credentials(token=self.access_token)
+        client = Client(project=self.project, credentials=credentials, location=self.location)
+        logger.debug(f"Connected to BigQuery as a signed-in account with project={self.project}.")
+        return client
+
+
 class Cohere(BaseApiKeyConnection):
     api_key: str = Field(default_factory=partial(get_env_var, "COHERE_API_KEY"))
 
@@ -1729,25 +1782,151 @@ class DeepSeek(BaseApiKeyConnection):
         pass
 
 
+# psycopg waits 130 s for each address it tries, and the MySQL driver as long as the operating system does, which
+# holds a run that long when a database can't be reached. A serverless database that paused, such as Aurora
+# Serverless at 0 ACUs, takes about 15 s to resume as a connection arrives.
+SQL_CONNECT_TIMEOUT_SECONDS = 30
+
+
+def _pem_files(**pems: str | None) -> tuple[tempfile.TemporaryDirectory | None, dict[str, str]]:
+    """Writes each PEM text given to a file that only this process's user can read, for drivers that take paths.
+
+    Returns:
+        The directory that holds the files, which deletes them as it is cleaned up, or None when nothing was given;
+        and the files' paths by name.
+    """
+    if not any(pems.values()):
+        return None, {}
+    directory = tempfile.TemporaryDirectory(prefix="dynamiq-tls-")
+    try:
+        paths = {}
+        for name, pem in pems.items():
+            if pem:
+                path = os.path.join(directory.name, f"{name}.pem")
+                with open(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as file:
+                    file.write(pem)
+                paths[name] = path
+    except BaseException:
+        directory.cleanup()
+        raise
+    return directory, paths
+
+
+class PostgreSQLSSL(BaseModel):
+    """
+    TLS for a PostgreSQL connection. libpq judges the settings as the connection opens, so settings that can't work
+    fail there, as a server that can't be reached does.
+
+    Attributes:
+        mode (str): libpq's sslmode. "verify-full" checks the server's certificate and its name against the host;
+            "verify-ca" checks the certificate alone; "require" encrypts without checking; "prefer", the default,
+            encrypts when the server can.
+        root_cert (str | None): The certificate authority that signed the server's certificate, as PEM text, or
+            "system" for the authorities the system trusts, which libpq takes with "verify-full" alone. Without it,
+            "verify-ca" and "verify-full" check against libpq's own file, ~/.postgresql/root.crt, and don't connect
+            when there is none.
+        cert (str | None): A client certificate, as PEM text, for a server that asks for one, with its key.
+        key (str | None): The client certificate's private key, as PEM text.
+    """
+
+    mode: Literal["disable", "allow", "prefer", "require", "verify-ca", "verify-full"] = "prefer"
+    root_cert: str | None = None
+    cert: str | None = None
+    key: str | None = Field(default=None, repr=False)
+
+    model_config = ConfigDict(hide_input_in_errors=True)
+
+    def libpq_params(self) -> tuple[tempfile.TemporaryDirectory | None, dict[str, str]]:
+        """libpq's TLS parameters, with each certificate and key in a file, and the directory that holds the files,
+        which deletes them as it is cleaned up."""
+        params = {"sslmode": self.mode}
+        root_cert = self.root_cert
+        if root_cert == "system":
+            # libpq's own "system" reads OpenSSL's default paths, which psycopg's binary package sets to a directory
+            # of its build: the system's bundle goes by the path Python's ssl module finds. With any other mode, libpq
+            # refuses "system", naming verify-full.
+            bundle = ssl.get_default_verify_paths().cafile if self.mode == "verify-full" else None
+            params["sslrootcert"] = bundle or "system"
+            root_cert = None
+        directory, paths = _pem_files(sslrootcert=root_cert, sslcert=self.cert, sslkey=self.key)
+        return directory, {**params, **paths}
+
+
+class SSHTunnel(BaseModel):
+    """
+    An SSH tunnel to reach a database server through, as the platform stores one with a PostgreSQL, MySQL or
+    ClickHouse connection. No connection opens one.
+
+    Attributes:
+        host (str): The SSH server's host name or address.
+        port (int): The SSH server's port.
+        user (str): The user to sign in to the SSH server as.
+        private_key (str | None): The private key to sign in with.
+        private_key_passphrase (str | None): The passphrase the private key is encrypted with.
+    """
+
+    host: str
+    port: int = 22
+    user: str
+    private_key: str | None = Field(default=None, repr=False)
+    private_key_passphrase: str | None = Field(default=None, repr=False)
+
+    model_config = ConfigDict(hide_input_in_errors=True)
+
+
 class PostgreSQL(BaseConnection):
+    """
+    Represents a connection to PostgreSQL.
+
+    Attributes:
+        host (str): The server's host name or address.
+        port (int): The server's port.
+        database (str): The database to connect to.
+        user (str): The user to sign in as.
+        password (str): The user's password.
+        ssl (PostgreSQLSSL | None): TLS settings. Without them, the connection encrypts when the server can.
+        ssh_tunnel (SSHTunnel | None): An SSH tunnel to reach the server through, which the connection doesn't open:
+            the SQL executor refuses a limited query on a connection that names one rather than connect directly.
+    """
+
     host: str = Field(default_factory=partial(get_env_var, "POSTGRESQL_HOST", "localhost"))
     port: int = Field(default_factory=partial(get_env_var, "POSTGRESQL_PORT", 5432))
     database: str = Field(default_factory=partial(get_env_var, "POSTGRESQL_DATABASE", "db"))
     user: str = Field(default_factory=partial(get_env_var, "POSTGRESQL_USER", "postgres"))
     password: str = Field(default_factory=partial(get_env_var, "POSTGRESQL_PASSWORD", "password"))
+    ssl: PostgreSQLSSL | None = None
+    ssh_tunnel: SSHTunnel | None = None
+
+    # Keeps the password and the TLS and SSH keys out of validation errors: pydantic hides an input as the model it
+    # validates says, not as PostgreSQLSSL or SSHTunnel does.
+    model_config = ConfigDict(hide_input_in_errors=True)
 
     def connect(self):
         try:
             import psycopg
 
-            conn = psycopg.connect(
-                host=self.host,
-                port=self.port,
-                dbname=self.database,
-                user=self.user,
-                password=self.password,
-                row_factory=psycopg.rows.dict_row,
-            )
+            files, tls = self.ssl.libpq_params() if self.ssl else (None, {})
+            try:
+                conn = psycopg.connect(
+                    host=self.host,
+                    port=self.port,
+                    dbname=self.database,
+                    user=self.user,
+                    password=self.password,
+                    row_factory=psycopg.rows.dict_row,
+                    connect_timeout=SQL_CONNECT_TIMEOUT_SECONDS,
+                    # Prepared statements fail behind a pooler in transaction mode, such as PgBouncer or Supavisor.
+                    prepare_threshold=None,
+                    **tls,
+                )
+            except BaseException:
+                if files is not None:
+                    files.cleanup()
+                raise
+            if files is not None:
+                # libpq reads the files again to cancel a query, over a connection of its own, so they go only with
+                # the connection.
+                weakref.finalize(conn, files.cleanup)
             conn.autocommit = True
             logger.debug(
                 f"Connected to PostgreSQL with host={self.host}, "
@@ -1871,18 +2050,48 @@ class Jina(Http):
 
 
 class MySQL(BaseConnection):
+    """
+    Represents a connection to MySQL or MariaDB.
+
+    Attributes:
+        host (str): The server's host name or address.
+        port (int): The server's port.
+        database (str): The database to connect to.
+        user (str): The user to sign in as.
+        password (str): The user's password.
+        ssh_tunnel (SSHTunnel | None): An SSH tunnel to reach the server through, which the connection doesn't open:
+            the SQL executor refuses a limited query on a connection that names one rather than connect directly.
+    """
+
     host: str = Field(default_factory=partial(get_env_var, "MYSQL_HOST", "localhost"))
     port: int = Field(default_factory=partial(get_env_var, "MYSQL_PORT", 3306))
     database: str = Field(default_factory=partial(get_env_var, "MYSQL_DATABASE", "db"))
     user: str = Field(default_factory=partial(get_env_var, "MYSQL_USER", "mysql"))
     password: str = Field(default_factory=partial(get_env_var, "MYSQL_PASSWORD", "password"))
+    ssh_tunnel: SSHTunnel | None = None
+
+    # Keeps the password and the SSH key out of validation errors: pydantic hides an input as the model it validates
+    # says, not as SSHTunnel does.
+    model_config = ConfigDict(hide_input_in_errors=True)
 
     def connect(self):
         import mysql.connector
+        from mysql.connector.constants import ClientFlag
 
         try:
             conn = mysql.connector.connect(
-                host=self.host, port=self.port, database=self.database, user=self.user, passwd=self.password
+                host=self.host,
+                port=self.port,
+                database=self.database,
+                user=self.user,
+                passwd=self.password,
+                connection_timeout=SQL_CONNECT_TIMEOUT_SECONDS,
+                # With several statements in one call the server runs them all, and the results nobody reads break
+                # every later query on the connection.
+                client_flags=[-ClientFlag.MULTI_STATEMENTS],
+                # The same protocol on every Python: the C extension, which the driver picks where a wheel of it ships,
+                # has no shutdown(), which drops the rows a query leaves unread rather than read them all.
+                use_pure=True,
             )
             conn.autocommit = True
             logger.debug(
@@ -1952,8 +2161,13 @@ class AWSRedshift(BaseConnection):
                 password=self.password,
                 client_encoding="utf-8",
                 row_factory=psycopg.rows.dict_row,
+                connect_timeout=SQL_CONNECT_TIMEOUT_SECONDS,
+                # After a prepared statement psycopg may send DEALLOCATE ALL, which Redshift refuses.
+                prepare_threshold=None,
             )
             conn.autocommit = True
+            # Redshift doesn't report the IntervalStyle psycopg needs to parse an interval, so it comes back as text.
+            conn.adapters.register_loader("interval", psycopg.types.string.TextLoader)
             logger.debug(
                 f"Connected to Amazon Redshift with host={self.host}, "
                 f"port={str(self.port)}, user={self.user}, "
@@ -1962,6 +2176,185 @@ class AWSRedshift(BaseConnection):
             return conn
         except Exception as e:
             raise ConnectionError(f"Failed to connect to Amazon Redshift : {str(e)}")
+
+
+_ca_directory_path: Path | None = None
+_ca_directory_lock = threading.Lock()
+
+
+def _ca_directory() -> Path:
+    """A directory for certificate authorities' files, private to this process's user, so no other user can plant a
+    file there for a connection to trust. It is made again should a cleanup of /tmp delete it, or anything leave it
+    other than as made."""
+    global _ca_directory_path
+    with _ca_directory_lock:
+        if _ca_directory_path is None or not _is_private_directory(_ca_directory_path):
+            _ca_directory_path = Path(tempfile.mkdtemp(prefix="dynamiq-ca-"))
+        return _ca_directory_path
+
+
+def _is_private_directory(path: Path) -> bool:
+    """Whether a path is a directory, not a link, that only this process's user can use, where the system says."""
+    try:
+        status = path.lstat()
+    except FileNotFoundError:
+        return False
+    if not stat.S_ISDIR(status.st_mode):
+        return False
+    # Windows has no user ids here: its temporary directories are each user's own.
+    effective_user = getattr(os, "geteuid", None)
+    return effective_user is None or (status.st_uid == effective_user() and not status.st_mode & 0o077)
+
+
+# ClickHouse's ports for its native protocol, which clickhouse-connect doesn't speak, and its HTTP ports with TLS.
+_CLICKHOUSE_NATIVE_PORTS = {9000: 8123, 9440: 8443}
+_CLICKHOUSE_TLS_PORTS = (443, 8443)
+
+
+def _tls_failure(error: BaseException) -> str | None:
+    """What failed in a TLS handshake under a driver's own error, which names only the request it was making."""
+    cause: BaseException | None = error
+    while cause is not None and not isinstance(cause, ssl.SSLError):
+        cause = cause.__cause__ or cause.__context__
+    if isinstance(cause, ssl.SSLCertVerificationError):
+        return (
+            f"the server's certificate couldn't be verified ({cause.verify_message}). If a certificate authority of "
+            "your own signed it, add that authority's certificate."
+        )
+    return f"the TLS handshake failed ({cause.reason or cause})." if cause is not None else None
+
+
+class ClickHouseSSL(BaseModel):
+    """
+    TLS for a ClickHouse connection.
+
+    Attributes:
+        root_cert (str): The certificate authority that signed the server's certificate, as PEM text, for a server
+            whose certificate no public authority signed.
+    """
+
+    root_cert: str = Field(min_length=1)
+
+
+class ClickHouse(BaseConnection):
+    """
+    Represents a connection to ClickHouse over its HTTP interface: ClickHouse Cloud or a server of one's own.
+
+    Attributes:
+        host (str): The server's host name, such as abc123.us-east-1.aws.clickhouse.cloud.
+        port (int | None): The HTTP port: 8443 with TLS, which ClickHouse Cloud serves, or 8123 without. The native
+            protocol's ports, 9000 and 9440, don't work. Without it, the port follows `secure`.
+        database (str | None): The database a query uses for tables it doesn't qualify.
+        username (str | None): The user to sign in as, with `password`. For the SQL tool's limits, a user that only
+            reads is best granted SELECT alone, or given a settings profile with readonly = 2: with readonly = 1 it
+            may set no limit, so its profile must set max_execution_time.
+        password (str | None): The user's password.
+        access_token (str | None): A ClickHouse Cloud access token (a JWT), in place of a username and password.
+        secure (bool | None): Whether to connect with TLS. Without it, TLS follows the port: on for 443 and 8443.
+        verify (bool | None): Whether to check the server's certificate. On unless set to False.
+        ssl (ClickHouseSSL | None): A certificate authority to check the server's certificate by.
+        ssh_tunnel (SSHTunnel | None): An SSH tunnel to reach the server through, which isn't supported: a
+            connection that names one refuses to connect rather than connect directly.
+    """
+
+    host: str = Field(min_length=1)
+    port: int | None = None
+    database: str | None = None
+    username: str | None = None
+    password: str | None = None
+    access_token: str | None = None
+    secure: bool | None = None
+    verify: bool | None = None
+    ssl: ClickHouseSSL | None = None
+    ssh_tunnel: SSHTunnel | None = None
+
+    # Keeps the password, the token and the SSH key out of validation errors.
+    model_config = ConfigDict(hide_input_in_errors=True)
+
+    def _endpoint(self) -> tuple[bool, int]:
+        """Whether to use TLS, and the port.
+
+        Raises:
+            ConnectionError: If the port is one of the native protocol's, or contradicts `secure`.
+        """
+        if self.port in _CLICKHOUSE_NATIVE_PORTS:
+            raise ConnectionError(
+                f"Port {self.port} is ClickHouse's native protocol, which this connection doesn't use: connect to the "
+                f"HTTP interface, port {_CLICKHOUSE_NATIVE_PORTS[self.port]}."
+            )
+        # A certificate authority to check the server by means TLS, which keeps the password off the wire.
+        secure = self.secure if self.secure is not None else self.port in _CLICKHOUSE_TLS_PORTS or self.ssl is not None
+        if self.port in _CLICKHOUSE_TLS_PORTS and not secure:
+            raise ConnectionError(f"Port {self.port} serves ClickHouse over TLS: turn secure on, or use port 8123.")
+        if self.port == 8123 and secure:
+            raise ConnectionError("Port 8123 serves ClickHouse without TLS: use port 8443 for TLS.")
+        return secure, self.port or (8443 if secure else 8123)
+
+    def connect(self) -> "ClickHouseClient":
+        """
+        Connects to ClickHouse and reads the server's settings.
+
+        Returns:
+            clickhouse_connect.driver.client.Client: A client that several threads may query at once.
+
+        Raises:
+            ConnectionError: If the connection's settings contradict each other, or the server refuses it.
+        """
+        import clickhouse_connect
+
+        if self.ssh_tunnel:
+            raise ConnectionError(
+                "ClickHouse connections through an SSH tunnel aren't supported: connect to the server directly."
+            )
+        secure, port = self._endpoint()
+        if self.access_token and (self.username or self.password):
+            raise ConnectionError(
+                "Sign in to ClickHouse with an access token or with a username and password, not both."
+            )
+        if self.access_token and not secure:
+            raise ConnectionError("A ClickHouse access token is only sent over TLS: turn secure on.")
+        if self.access_token:
+            credentials = {"access_token": self.access_token}
+        else:
+            # ClickHouse's own user, which a server of one's own starts with.
+            credentials = {"username": self.username or "default"}
+            if self.password is not None:
+                credentials["password"] = self.password
+        ca_cert = self._ca_cert_path() if self.ssl else None
+        try:
+            client = clickhouse_connect.get_client(
+                host=self.host,
+                port=port,
+                interface="https" if secure else "http",
+                database=self.database or None,
+                verify=self.verify is not False,
+                ca_cert=ca_cert,
+                connect_timeout=SQL_CONNECT_TIMEOUT_SECONDS,
+                # A backstop: a query's own time limit, and the executor's, stop it well before this.
+                send_receive_timeout=300,
+                # A session would let only one query run at a time on a client that runs share.
+                autogenerate_session_id=False,
+                show_clickhouse_errors="scrub",
+                tz_mode="aware",
+                **credentials,
+            )
+        except Exception as error:
+            raise ConnectionError(
+                f"Failed to connect to ClickHouse at {self.host}:{port}: {_tls_failure(error) or error}"
+            ) from error
+        logger.debug(f"Connected to ClickHouse at {self.host}:{port}, secure={secure}, database={self.database}.")
+        return client
+
+    def _ca_cert_path(self) -> str:
+        """The certificate authority in a file, as clickhouse-connect takes it. The file stays while the process
+        does, since each new connection to the server reads it, in a directory only this process's user can use."""
+        pem = self.ssl.root_cert
+        path = _ca_directory() / f"{hashlib.sha256(pem.encode()).hexdigest()}.pem"
+        if not path.exists():
+            with tempfile.NamedTemporaryFile("w", dir=path.parent, delete=False, suffix=".tmp") as file:
+                file.write(pem)
+            os.replace(file.name, path)
+        return str(path)
 
 
 class Elasticsearch(BaseConnection):

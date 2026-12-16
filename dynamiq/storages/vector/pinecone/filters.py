@@ -1,9 +1,10 @@
 from typing import Any
 
 from dynamiq.storages.vector.exceptions import VectorStoreFilterException
+from dynamiq.storages.vector.utils import normalize_filters
 
 
-def _normalize_filters(filters: dict[str, Any]) -> dict[str, Any]:
+def _normalize_filters(filters: dict[str, Any]) -> dict[str, Any] | None:
     """
     Converts filters to Pinecone compatible filters.
 
@@ -11,7 +12,7 @@ def _normalize_filters(filters: dict[str, Any]) -> dict[str, Any]:
         filters (dict[str, Any]): The filters to be normalized.
 
     Returns:
-        dict[str, Any]: Normalized filters compatible with Pinecone.
+        dict[str, Any] | None: Normalized filters compatible with Pinecone, or None when they constrain nothing.
 
     Raises:
         VectorStoreFilterException: If filters are not in the correct format.
@@ -23,6 +24,9 @@ def _normalize_filters(filters: dict[str, Any]) -> dict[str, Any]:
         msg = "Filters must be a dictionary"
         raise VectorStoreFilterException(msg)
 
+    filters = normalize_filters(filters)
+    if filters is None:
+        return None
     if "field" in filters:
         return _parse_comparison_condition(filters)
     return _parse_logical_condition(filters)
@@ -91,6 +95,9 @@ def _parse_comparison_condition(condition: dict[str, Any]) -> dict[str, Any]:
 
     value: Any = condition["value"]
 
+    if operator not in COMPARISON_OPERATORS:
+        msg = f"Unknown comparison operator '{operator}'. Pinecone supports: {sorted(COMPARISON_OPERATORS)}"
+        raise VectorStoreFilterException(msg)
     return COMPARISON_OPERATORS[operator](field, value)
 
 

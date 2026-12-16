@@ -62,7 +62,7 @@ from dynamiq.nodes.agents.hooks import (
     resolve_hook,
 )
 from dynamiq.nodes.agents.hooks.builtin import map_strings
-from dynamiq.nodes.agents.hooks.core import sanitize_tool_name
+from dynamiq.nodes.agents.hooks.core import current_tool_call_id, sanitize_tool_name
 from dynamiq.nodes.agents.prompts.manager import AgentPromptManager
 from dynamiq.nodes.agents.prompts.templates import AGENT_PROMPT_TEMPLATE
 from dynamiq.nodes.agents.shared_session import (
@@ -89,9 +89,9 @@ from dynamiq.nodes.agents.utils import (
     told_file_names,
     tool_output_text,
 )
-from dynamiq.nodes.cloning import carry_mock_exclusions, regenerate_node_ids
+from dynamiq.nodes.cloning import carry_mock_exclusions, regenerate_node_ids, reply_waiting_nodes
 from dynamiq.nodes.llms import BaseLLM
-from dynamiq.nodes.node import NodeDependency, ensure_config
+from dynamiq.nodes.node import NodeDependency, ensure_config, share_input_queues
 from dynamiq.nodes.schema_utils import strip_inaccessible_fields
 from dynamiq.nodes.tools.context_manager import ContextManagerTool
 from dynamiq.nodes.tools.file_tools import (
@@ -400,8 +400,8 @@ class Agent(AgentIterativeCheckpointMixin, Node):
         description=(
             "Hooks around user input, LLM calls, tool calls (sub-agents included) and the final answer. "
             "`type` is the hook's import path: a built-in (dynamiq.nodes.agents.hooks.PIIHook, PromptInjectionHook, "
-            "ToolPolicyHook, CallLimitHook, RegexHook, TransformHook; or the short name pii, prompt_injection, "
-            "tool_policy, call_limit, regex, transform) or a Python subclass of Hook."
+            "ToolPolicyHook, CallLimitHook, RegexHook, TransformHook, JudgementHook; or the short name pii, "
+            "prompt_injection, tool_policy, call_limit, regex, transform, judgement) or a Python subclass of Hook."
         ),
     )
     tool_output_sandbox_persistence: ToolOutputSandboxPersistenceConfig = Field(
@@ -770,9 +770,10 @@ class Agent(AgentIterativeCheckpointMixin, Node):
             tool.is_optimized_for_agents = True
 
         for hook in self.hooks:
-            detector = getattr(hook, "detector", None)
-            if isinstance(detector, Node) and detector.is_postponed_component_init:
-                detector.init_components(connection_manager)
+            for field_name in hook.embedded_node_fields:
+                node = getattr(hook, field_name, None)
+                if isinstance(node, Node) and node.is_postponed_component_init:
+                    node.init_components(connection_manager)
 
         if self.long_term_memory and self.long_term_memory.backend.embedder.is_postponed_component_init:
             self.long_term_memory.backend.embedder.init_components(connection_manager)
@@ -1058,11 +1059,18 @@ class Agent(AgentIterativeCheckpointMixin, Node):
                     videos.append(item)
 
             other_files = []
+            has_workspace = bool(self.sandbox_backend or self.file_store_backend)
             for file in input_data.files or []:
                 if is_image_file(file):
                     images.append(file)
+                    # The model sees it, and code and file tools need the file too. Media the model cannot
+                    # take is added to the files further down.
+                    if has_workspace and self.llm.is_vision_supported:
+                        other_files.append(file)
                 elif is_video_file(file):
                     videos.append(file)
+                    if has_workspace and self.llm.is_video_input_supported:
+                        other_files.append(file)
                 else:
                     other_files.append(file)
 
@@ -1936,8 +1944,10 @@ class Agent(AgentIterativeCheckpointMixin, Node):
         clone: bool = True,
         override_source_ids: list[str] | None = None,
         target_id: str | None = None,
+        keep_ids: frozenset[str] = frozenset(),
     ) -> tuple[Node, RunnableConfig]:
-        """Prepare a tool for isolated execution: optionally clone, regenerate IDs, align config overrides."""
+        """Prepare a tool for isolated execution: optionally clone, regenerate IDs (except ``keep_ids``), align config
+        overrides."""
         base_config = ensure_config(config)
         if tool is None:
             logger.warning(f"Agent {self.name} - {self.id}: no tool to clone for execution.")
@@ -1946,7 +1956,7 @@ class Agent(AgentIterativeCheckpointMixin, Node):
         id_map: dict[str, set[str]] = {}
         if clone:
             try:
-                tool = regenerate_node_ids(tool.clone(), id_map)
+                tool = regenerate_node_ids(tool.clone(), id_map, keep_ids=keep_ids)
             except Exception as e:
                 logger.warning(f"Agent {self.name} - {self.id}: failed to clone tool {tool.name}: {e}")
                 return tool, base_config
@@ -2137,11 +2147,14 @@ class Agent(AgentIterativeCheckpointMixin, Node):
 
     @staticmethod
     def _hook_to_dict(hook: Hook, dumped: dict, **kwargs) -> dict:
-        """A hook's detector is a node: serialized as the agent's other nodes are (``for_tracing`` included)."""
-        detector = getattr(hook, "detector", None)
-        if not isinstance(detector, Node):
-            return dumped
-        return {**dumped, "detector": detector.to_dict(**kwargs)}
+        """A hook's embedded nodes (a detector, a judge) are serialized as the agent's other nodes are
+        (``for_tracing`` included)."""
+        nodes = {
+            field_name: node.to_dict(**kwargs)
+            for field_name in hook.embedded_node_fields
+            if isinstance(node := getattr(hook, field_name, None), Node)
+        }
+        return {**dumped, **nodes} if nodes else dumped
 
     def _snapshot_hook_state(self) -> dict | None:
         """JSON-safe copy of the run's hook state for checkpoints."""
@@ -2404,6 +2417,8 @@ class Agent(AgentIterativeCheckpointMixin, Node):
         )
 
         is_child_agent = isinstance(tool, SubAgentTool)
+        # As the loop decides it: a delegate_final that tool_params put in the call doesn't make the answer final.
+        answer_is_final = delegate_final and is_child_agent
 
         def hook_call(tool_input: Any) -> ToolCall:
             return ToolCall(
@@ -2412,6 +2427,7 @@ class Agent(AgentIterativeCheckpointMixin, Node):
                 tool_id=tool.authored_id,
                 is_sub_agent=is_child_agent,
                 group=getattr(getattr(tool, "_owner_server", None), "name", None),
+                delegate_final=answer_is_final,
             )
 
         # Resolved before the sub-agent is built: a mocked delegation suppresses the whole
@@ -2550,8 +2566,14 @@ class Agent(AgentIterativeCheckpointMixin, Node):
             # wrapper — which short-circuits, keeping the sub-agent's LLM and tools from running.
             tool_to_run = resolved_agent if resolved_agent is not None else tool
             tool_config = ensure_config(config)
+            waiting_nodes = []
             if is_parallel and not is_child_agent and tool_to_run.is_clone_safe_for_parallel():
-                tool_to_run, tool_config = self._clone_tool_for_execution(tool_to_run, tool_config)
+                # A node waiting for a human reply is found by the id it asks under, so the call's copy keeps that id,
+                # and the parallel calls take turns on the input queue they then share, as a Map's items do.
+                waiting_nodes = reply_waiting_nodes(tool_to_run, merged_input)
+                tool_to_run, tool_config = self._clone_tool_for_execution(
+                    tool_to_run, tool_config, keep_ids=frozenset(node.id for node in waiting_nodes)
+                )
             if is_child_agent and tool.is_factory_mode and not is_delegation_mocked:
                 tool_to_run, tool_config = self._clone_tool_for_execution(
                     resolved_agent,
@@ -2617,14 +2639,17 @@ class Agent(AgentIterativeCheckpointMixin, Node):
                 if run_ctx is not None:
                     with run_ctx.lock:
                         run_ctx.pending_calls[reservation_id] = (run_ctx, hook_call(merged_input))
+                call_token = current_tool_call_id.set(tool_run_id)
                 try:
-                    tool_result = tool_to_run.run(
-                        input_data=merged_input,
-                        config=tool_config,
-                        run_depends=deepcopy(self._run_depends),
-                        **child_kwargs,
-                    )
+                    with share_input_queues(waiting_nodes, tool_config):
+                        tool_result = tool_to_run.run(
+                            input_data=merged_input,
+                            config=tool_config,
+                            run_depends=deepcopy(self._run_depends),
+                            **child_kwargs,
+                        )
                 finally:
+                    current_tool_call_id.reset(call_token)
                     if run_ctx is not None:
                         with run_ctx.lock:
                             run_ctx.pending_calls.pop(reservation_id, None)

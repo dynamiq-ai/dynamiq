@@ -1,17 +1,28 @@
+from collections.abc import Collection
 from typing import Any
 
 from dynamiq.storages.vector.exceptions import VectorStoreFilterException
+from dynamiq.storages.vector.utils import normalize_filters, qualify_metadata_fields
+
+# The longest value the `.keyword` sub-field of dynamic mapping holds.
+KEYWORD_IGNORE_ABOVE = 256
+DOCUMENT_ID_FIELD = "_id"
 
 
-def _normalize_filters(filters: dict[str, Any]) -> dict[str, Any]:
+def _normalize_filters(
+    filters: dict[str, Any], top_level_fields: Collection[str] | None = None
+) -> dict[str, Any] | None:
     """
     Converts filters to OpenSearch compatible filters.
 
     Args:
         filters (dict[str, Any]): The filters to be normalized.
+        top_level_fields (Collection[str] | None): The fields a document holds beside `metadata`. When given, every
+            other field but the document id, `_id`, is read as a metadata key, so `file_id` compares
+            `metadata.file_id`.
 
     Returns:
-        dict[str, Any]: Normalized filters compatible with OpenSearch.
+        dict[str, Any] | None: Normalized filters compatible with OpenSearch, or None when they constrain nothing.
 
     Raises:
         VectorStoreFilterException: If filters are not in the correct format.
@@ -20,6 +31,11 @@ def _normalize_filters(filters: dict[str, Any]) -> dict[str, Any]:
         msg = "Filters must be a dictionary"
         raise VectorStoreFilterException(msg)
 
+    filters = normalize_filters(filters)
+    if filters is None:
+        return None
+    if top_level_fields is not None:
+        filters = qualify_metadata_fields(filters, (*top_level_fields, DOCUMENT_ID_FIELD))
     if "field" in filters:
         return {LOGICAL_OPERATORS["AND"]: [_parse_comparison_condition(filters)]}
     return _parse_logical_condition(filters)
@@ -161,9 +177,54 @@ def _equal(field: str, value: Any) -> dict[str, Any]:
         raise VectorStoreFilterException(msg)
 
     if isinstance(value, str):
-        field = f"{field}.keyword"
+        return _whole_strings(field, [value])
 
     return {"match": {field: value}}
+
+
+def _whole_strings(field: str, values: list[str]) -> dict[str, Any]:
+    """
+    Creates a filter for a field holding one of the strings whole, however the field is mapped.
+
+    Dynamic mapping indexes a string as analyzed text with an exact `.keyword` sub-field, and a query on the text would
+    also find values that only share words with the string, such as "eng-leads" for "eng", so the sub-field is
+    compared. A field mapped as keyword or date has no such sub-field and is compared itself. A text value too long
+    for the sub-field to hold compares by all its words. The query has the same number of clauses for any number of
+    strings, so long lists stay under the cluster's clause limit.
+
+    Args:
+        field (str): The field to compare.
+        values (list[str]): The strings to compare against.
+
+    Returns:
+        dict[str, Any]: A filter matching documents whose field holds one of the strings.
+    """
+    keyword = f"{field}.keyword"
+    # Top-level fields, such as the content, are analyzed text without the sub-field, on which `terms` would match
+    # single words, so they compare the sub-field only and match nothing.
+    if not field.startswith("metadata.") and field != DOCUMENT_ID_FIELD:
+        return {"terms": {keyword: values}}
+    on_field = [{"terms": {field: values}}]
+    on_field += [
+        {"match": {field: {"query": value, "operator": "and", "lenient": True}}}
+        for value in values
+        if len(value) > KEYWORD_IGNORE_ABOVE
+    ]
+    return {
+        "bool": {
+            "should": [
+                {"terms": {keyword: values}},
+                {
+                    "bool": {
+                        "should": on_field,
+                        "must_not": [{"exists": {"field": keyword}}],
+                        "minimum_should_match": 1,
+                    }
+                },
+            ],
+            "minimum_should_match": 1,
+        }
+    }
 
 
 def _greater_than(field: str, value: Any) -> dict[str, Any]:
@@ -271,8 +332,7 @@ def _contains_any(field: str, value: Any) -> dict[str, Any]:
     Creates a 'contains any' (union) comparison filter.
 
     Matches documents whose ``field`` (which may be an array) contains at least one of the
-    given values, using OpenSearch's ``terms`` query. When all values are strings the
-    ``.keyword`` sub-field is used for exact matching, mirroring ``_equal``.
+    given values. Strings compare whole, as in ``_equal``.
 
     Args:
         field (str): The field to compare.
@@ -288,10 +348,7 @@ def _contains_any(field: str, value: Any) -> dict[str, Any]:
         msg = f"{field}'s value must be a list when using 'contains_any' comparator in OpenSearch"
         raise VectorStoreFilterException(msg)
 
-    if value and all(isinstance(v, str) for v in value):
-        field = f"{field}.keyword"
-
-    return {"terms": {field: value}}
+    return _any_of(field, value)
 
 
 def _not_equal(field: str, value: Any) -> dict[str, Any]:
@@ -315,8 +372,7 @@ def _in(field: str, value: Any) -> dict[str, Any]:
     """
     Creates an 'in' comparison filter using OpenSearch's ``terms`` query.
 
-    When all values are strings the ``.keyword`` sub-field is used for exact matching,
-    mirroring ``_equal``.
+    Strings compare whole, as in ``_equal``.
 
     Args:
         field (str): The field to compare.
@@ -332,10 +388,27 @@ def _in(field: str, value: Any) -> dict[str, Any]:
         msg = f"{field}'s value must be a list when using 'in' or 'not in' comparators in OpenSearch"
         raise VectorStoreFilterException(msg)
 
-    if value and all(isinstance(v, str) for v in value):
-        field = f"{field}.keyword"
+    return _any_of(field, value)
 
-    return {"terms": {field: value}}
+
+def _any_of(field: str, values: list[Any]) -> dict[str, Any]:
+    """
+    Creates a filter for a field holding one of the values, comparing strings whole and other values as they are.
+
+    Args:
+        field (str): The field to compare.
+        values (list[Any]): The values to compare against.
+
+    Returns:
+        dict[str, Any]: A filter matching documents whose field holds one of the values.
+    """
+    strings = [v for v in values if isinstance(v, str)]
+    others = [v for v in values if not isinstance(v, str)]
+    if not strings:
+        return {"terms": {field: values}}
+    if not others:
+        return _whole_strings(field, strings)
+    return {"bool": {"should": [_whole_strings(field, strings), {"terms": {field: others}}], "minimum_should_match": 1}}
 
 
 def _not_in(field: str, value: Any) -> dict[str, Any]:

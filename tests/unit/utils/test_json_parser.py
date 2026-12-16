@@ -241,3 +241,13 @@ def test_multiple_issues_single_quotes_trailing_comma_python_literals():
 def test_empty_json_object_and_array():
     assert parse_llm_json_output("{}") == {}
     assert parse_llm_json_output("[]") == []
+
+
+def test_comment_after_string_ending_in_escaped_backslash():
+    response = '{"path": "C:\\\\", // the drive root\n "ok": true}'
+    assert parse_llm_json_output(response) == {"path": "C:\\", "ok": True}
+
+
+def test_escaped_quote_inside_string_does_not_end_it():
+    input_str = '{"quote": "say \\"hi\\" // not a comment", /* gone */ "n": 1}'
+    assert json.loads(clean_json_string(input_str)) == {"quote": 'say "hi" // not a comment', "n": 1}

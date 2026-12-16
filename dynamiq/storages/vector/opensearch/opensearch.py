@@ -11,6 +11,7 @@ from dynamiq.storages.vector.base import BaseVectorStore, BaseVectorStoreParams,
 from dynamiq.storages.vector.exceptions import VectorStoreException
 from dynamiq.storages.vector.opensearch.filters import _normalize_filters
 from dynamiq.storages.vector.policies import DuplicatePolicy
+from dynamiq.storages.vector.utils import normalize_deletion_filters
 from dynamiq.types import Document
 from dynamiq.types.dry_run import DryRunConfig
 from dynamiq.utils.logger import logger
@@ -367,8 +368,10 @@ class OpenSearchVectorStore(BaseVectorStore, DryRunMixin):
 
         knn_query = {embedding_key: {"vector": query_embedding, "k": top_k}}
 
-        if filters:
-            normalized_filters = _normalize_filters(filters)
+        normalized_filters = (
+            _normalize_filters(filters, top_level_fields=(content_key, embedding_key)) if filters else None
+        )
+        if normalized_filters:
             knn_query[embedding_key]["filter"] = {"bool": normalized_filters}
 
         body = {
@@ -502,7 +505,9 @@ class OpenSearchVectorStore(BaseVectorStore, DryRunMixin):
             logger.warning("No filters provided. No documents will be deleted.")
             return
 
-        filters = _normalize_filters(filters)
+        filters = _normalize_filters(
+            normalize_deletion_filters(filters), top_level_fields=(self.content_key, self.embedding_key)
+        )
         bool_query = {"bool": filters}
 
         body = {"query": bool_query}

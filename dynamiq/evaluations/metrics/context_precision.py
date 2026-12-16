@@ -1,6 +1,7 @@
 from pydantic import BaseModel, PrivateAttr, field_validator, model_validator
 from dynamiq.evaluations import BaseEvaluator
 from dynamiq.evaluations.llm_evaluator import LLMEvaluator
+from dynamiq.evaluations.metrics.utils import parse_binary_verdict
 from dynamiq.nodes.llms import BaseLLM
 from dynamiq.utils.logger import logger
 
@@ -283,11 +284,7 @@ class ContextPrecisionEvaluator(BaseEvaluator):
                 continue
 
             result_item = evaluation_result["results"][0]
-            verdict_raw = result_item.get("verdict", "0")
-            try:
-                verdict = int(verdict_raw) if not isinstance(verdict_raw, str) else int(verdict_raw.strip())
-            except (ValueError, AttributeError):
-                verdict = 0
+            verdict = int(parse_binary_verdict(result_item.get("verdict")))
             verdicts.append(verdict)
             verdict_details.append(result_item.get("reason", "No reasoning provided"))
 

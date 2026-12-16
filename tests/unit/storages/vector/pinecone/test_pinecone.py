@@ -3,6 +3,7 @@ from unittest.mock import MagicMock
 import pytest
 
 from dynamiq.storages.vector.pinecone.pinecone import PineconeVectorStore, validate_pinecone_index_name
+from dynamiq.types import Document
 
 
 @pytest.mark.parametrize(
@@ -86,3 +87,16 @@ def test_get_documents_by_id_empty_returns_empty_without_query() -> None:
     store = _bare_pinecone_store()
     assert store.get_documents_by_id([]) == []
     store._index.fetch.assert_not_called()
+
+
+def test_write_documents_without_embedding_raises_and_writes_nothing() -> None:
+    store = _bare_pinecone_store()
+    store.batch_size = 100
+    store._track_documents = MagicMock()
+    # A stand-in vector would rank first for some queries and fail an index of another dimension.
+    documents = [Document(id="a", content="tea", embedding=[0.1]), Document(id="b", content="chess")]
+
+    with pytest.raises(ValueError, match="1 document"):
+        store.write_documents(documents)
+
+    store._index.upsert.assert_not_called()

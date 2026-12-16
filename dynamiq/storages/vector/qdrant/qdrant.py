@@ -26,6 +26,7 @@ from dynamiq.storages.vector.qdrant.converters import (
     convert_qdrant_point_to_dynamiq_document,
 )
 from dynamiq.storages.vector.qdrant.filters import convert_filters_to_qdrant
+from dynamiq.storages.vector.utils import normalize_deletion_filters, raise_for_documents_without_embedding
 from dynamiq.types import Document
 from dynamiq.types.dry_run import DryRunConfig
 
@@ -344,9 +345,6 @@ class QdrantVectorStore(BaseVectorStore, DryRunMixin):
             msg = "Filter must be a dictionary or an instance of `qdrant_client.http.models.Filter`"
             raise ValueError(msg)
 
-        if filters and not isinstance(filters, rest.Filter) and "operator" not in filters:
-            raise ValueError("Filter must contain an 'operator' key")
-
         return list(
             self.get_documents_generator(
                 filters,
@@ -373,6 +371,9 @@ class QdrantVectorStore(BaseVectorStore, DryRunMixin):
 
         Returns:
             The number of documents written to the document store.
+
+        Raises:
+            ValueError: If an element is not a Document or a document has no embedding.
         """
         if not self._collection_exists(self.index_name):
             if self.create_if_not_exist:
@@ -393,6 +394,7 @@ class QdrantVectorStore(BaseVectorStore, DryRunMixin):
             if not isinstance(doc, Document):
                 msg = f"DocumentStore.write_documents() expects a list of Documents but got an element of {type(doc)}."
                 raise ValueError(msg)
+        raise_for_documents_without_embedding(documents)
 
         if len(documents) == 0:
             logger.warning("Calling QdrantDocumentStore.write_documents() with empty list")
@@ -494,6 +496,8 @@ class QdrantVectorStore(BaseVectorStore, DryRunMixin):
             filters (dict[str, Any]): The filters to apply to the document list.
         """
         if filters:
+            if not isinstance(filters, rest.Filter):
+                filters = normalize_deletion_filters(filters)
             documents = self.filter_documents(filters=filters)
             if document_ids := [doc.id for doc in documents]:
                 self.delete_documents(document_ids=document_ids)
