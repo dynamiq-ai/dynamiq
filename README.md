@@ -630,6 +630,7 @@ if __name__ == "__main__":
 - [MCP servers as tools](https://github.com/dynamiq-ai/dynamiq/tree/main/examples/components/tools/mcp_server_as_tool)
 - Code sandboxes for agents: [E2B](https://github.com/dynamiq-ai/dynamiq/blob/main/examples/components/agents/agents/agent_e2b_sandbox.py), [Daytona](https://github.com/dynamiq-ai/dynamiq/blob/main/examples/components/agents/agents/agent_daytona_sandbox.py) and [AWS Bedrock AgentCore](https://github.com/dynamiq-ai/dynamiq/blob/main/examples/components/agents/agents/agent_bedrock_agentcore_sandbox.py)
 - With the Dynamiq platform: [artifacts](https://github.com/dynamiq-ai/dynamiq/blob/main/examples/components/agents/agents/agent_artifacts.py), versioned documents an agent publishes, and a [memory store](https://github.com/dynamiq-ai/dynamiq/blob/main/examples/components/agents/agents/agent_memory_store.py), notes an agent keeps across conversations
+- [HydraDB text-to-Cypher](examples/use_cases/agents_use_cases/hydradb_text2cypher_agent.py): a read-only Cypher agent. HydraDB speaks Bolt, so this uses the `neo4j` driver already installed with Dynamiq. Start the server with the "Run with Docker" command in the [HydraDB README](https://github.com/hydra-db/hydradb/blob/v0.6.0/README.md#run-with-docker), image `ghcr.io/hydra-db/hydradb:0.6.0`.
 
 The package also installs the `dynamiq` command, which works with the Dynamiq platform from a terminal: it deploys workflows as apps and invokes them, and manages knowledge bases, datasets, evaluations and more. Run `dynamiq --help`.
 
