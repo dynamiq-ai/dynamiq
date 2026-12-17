@@ -8,6 +8,7 @@ from dynamiq.connections.managers import ConnectionManager
 from dynamiq.executors.context import ContextAwareThreadPoolExecutor
 from dynamiq.flows import Flow
 from dynamiq.nodes import Node
+from dynamiq.nodes.agents.hooks.core import Hook, hook_class_of
 from dynamiq.nodes.managers import NodeManager
 from dynamiq.nodes.node import ConnectionNode, NodeDependency
 from dynamiq.prompts import Prompt
@@ -584,21 +585,34 @@ class WorkflowYAMLLoader:
             node_depends.append(dependency)
         return node_depends
 
+    @staticmethod
+    def get_hook_class(hook_type: Any) -> type[Hook]:
+        """The hook class a hook config's ``type`` names; ``Hook`` when it names none, which the agent then
+        reports as it builds the hook."""
+        try:
+            return hook_class_of(str(hook_type))
+        except ValueError:
+            return Hook
+
     @classmethod
     def get_hooks_with_initialized_nodes(cls, hooks_data: Any, **kwargs) -> Any:
-        """Pass agent hook configs through untouched (their ``type`` is a hook's, not a node's), except for a
-        ``detector``: a node config (``type: dynamiq.nodes.detectors.PromptInjectionDetector``) is built like any
-        nested node, and in the earlier ``kind`` form the ``connection`` reference is resolved to the workflow
-        connection."""
+        """Pass agent hook configs through untouched (their ``type`` is a hook's, not a node's), except for the
+        nodes a hook embeds, in the fields its class lists in ``embedded_node_fields``: a node config there, with its
+        ``type``, is built like any nested node. In the earlier ``kind`` form of a ``detector`` the ``connection``
+        reference is resolved to the workflow connection."""
         if not isinstance(hooks_data, list):
             return hooks_data
         resolved = []
         for hook_data in hooks_data:
+            if isinstance(hook_data, dict):
+                hook_class = cls.get_hook_class(hook_data.get("type"))
+                for field_name in hook_class.embedded_node_fields:
+                    node_data = hook_data.get(field_name)
+                    if isinstance(node_data, dict) and cls.is_node_type(node_data.get("type")):
+                        node = cls.get_updated_node_init_data_with_initialized_nodes({field_name: node_data}, **kwargs)
+                        hook_data = {**hook_data, field_name: node[field_name]}
             detector = hook_data.get("detector") if isinstance(hook_data, dict) else None
-            if isinstance(detector, dict) and cls.is_node_type(detector.get("type")):
-                node = cls.get_updated_node_init_data_with_initialized_nodes({"detector": detector}, **kwargs)
-                hook_data = {**hook_data, "detector": node["detector"]}
-            elif (
+            if (
                 isinstance(detector, dict)
                 and detector.get("connection") is not None
                 and not isinstance(detector["connection"], BaseConnection)

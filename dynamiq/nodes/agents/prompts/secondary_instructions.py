@@ -16,9 +16,12 @@ DELEGATION_INSTRUCTIONS_XML = (
     "<answer> yourself; the system will return the agent's result directly."
 )
 
+# Compaction runs on its own near the context limit, and each one costs a summary call and the cached history: an
+# agent told to compact "proactively" pays both early, for context it still had room for.
 CONTEXT_MANAGER_INSTRUCTIONS = """## Context Management
-- Use the context-manager tool proactively when conversation is getting long
-- Save critical info (IDs, filenames) in "notes" field BEFORE calling - previous messages will be summarized"""
+- Near the context limit, older messages are replaced by a summary automatically. Call the context-manager tool \
+yourself only between phases of work, once the details of earlier steps are no longer needed, and put the exact \
+values you still need in its notes."""
 
 AGENT_NOTES_FILENAME = "agent_notes.md"
 

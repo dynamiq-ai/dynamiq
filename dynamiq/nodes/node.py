@@ -18,14 +18,16 @@ from datetime import datetime
 from functools import cached_property
 from queue import Empty
 from types import FunctionType, ModuleType
-from typing import TYPE_CHECKING, Any, Callable, ClassVar, Union
+from typing import TYPE_CHECKING, Any, Callable, ClassVar, Union, get_args, get_origin
 from uuid import uuid4
 
 from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, computed_field, create_model, model_validator
+from pydantic_core import PydanticUndefined
 
 from dynamiq.cache.utils import cache_wf_entity, cache_wf_entity_async
 from dynamiq.callbacks import BaseCallbackHandler, NodeCallbackHandler, TracingCallbackHandler
 from dynamiq.callbacks.base import READS_STREAM_SERIALIZATION_ONLY
+from dynamiq.callbacks.tracing import compact_node_for_tracing
 from dynamiq.checkpoints.checkpoint import CheckpointNodeMixin
 from dynamiq.checkpoints.types import RunPausedException
 from dynamiq.connections import BaseConnection
@@ -154,6 +156,15 @@ def _copy_serialized(value: Any) -> Any:
 
 # retry waits are spread by this fraction so nodes failing together do not all wake at once
 RETRY_JITTER_RATIO = 0.1
+
+
+def is_streaming_event_message(data: Any) -> bool:
+    """Whether ``data``, read off an input stream, is a message some reader of the stream could take."""
+    try:
+        StreamingEventMessage.model_validate_json(data)
+    except ValueError:
+        return False
+    return True
 
 
 def is_retryable_error(exc: BaseException) -> bool:
@@ -441,6 +452,56 @@ class NodeOutputReferences:
         return NodeOutputReference(node=self.node, output_key=key)
 
 
+@functools.cache
+def _tracing_field_defaults(node_class: type["Node"]) -> dict[str, Any]:
+    """The defaults of a node class's fields as ``to_dict`` dumps them, so a trace can tell a False that turns off
+    what is on by default from one that is just unset.
+
+    A default factory is called once per class; a field whose factory needs other fields is skipped.
+    """
+    defaults = {}
+    for name, field_info in node_class.model_fields.items():
+        if field_info.default_factory is None:
+            default = field_info.default
+            if default is PydanticUndefined:
+                continue
+        else:
+            try:
+                default = field_info.get_default(call_default_factory=True, validated_data={})
+            except Exception as e:
+                logger.warning(f"Skipping default factory for field {name} of node class '{node_class.__name__}': {e}")
+                continue
+        defaults[name] = default.model_dump() if isinstance(default, BaseModel) else default
+    return defaults
+
+
+def _annotation_has(annotation: Any, predicate: Callable[[Any], bool]) -> bool:
+    return predicate(annotation) or any(_annotation_has(arg, predicate) for arg in get_args(annotation))
+
+
+def _is_model(annotation: Any) -> bool:
+    return isinstance(annotation, type) and issubclass(annotation, BaseModel)
+
+
+def _is_free_form(annotation: Any) -> bool:
+    origin = get_origin(annotation)
+    return annotation is dict or origin is dict or (origin is list and Any in get_args(annotation))
+
+
+@functools.cache
+def _tracing_data_fields(node_class: type["Node"]) -> frozenset[str]:
+    """The fields of a node class that hold free-form data, typed as a dict or a list of anything with no pydantic
+    model in it: a request body, params, filters, kwargs. A trace keeps their values as they are, since a False or an
+    ``"enabled": False`` there is data, not a setting turned off.
+    """
+    return frozenset(
+        name
+        for name, field_info in node_class.model_fields.items()
+        if _annotation_has(field_info.annotation, _is_free_form)
+        and not _annotation_has(field_info.annotation, _is_model)
+    )
+
+
 class Node(BaseModel, Runnable, DryRunMixin, CheckpointNodeMixin, ABC):
     """
     Abstract base class for all nodes in the workflow.
@@ -498,7 +559,11 @@ class Node(BaseModel, Runnable, DryRunMixin, CheckpointNodeMixin, ABC):
     )
     is_output_persisted_in_sandbox_allowed: bool = Field(
         default=False,
-        description="Whether output persistence to sandbox is allowed when this node is used as an agent tool.",
+        description=(
+            "Whether a large output of this node, used as an agent tool, is saved to the agent's sandbox and shown "
+            "as a preview. An output the agent cuts is kept whole in its sandbox or file store either way, unless "
+            "the agent's tool_output_sandbox_persistence is turned off."
+        ),
     )
     action_type: ActionType | None = Field(default=None, description="Action type classification for streaming.")
 
@@ -1012,6 +1077,16 @@ class Node(BaseModel, Runnable, DryRunMixin, CheckpointNodeMixin, ABC):
     def to_dict_exclude_secure_params(self):
         return self.to_dict_exclude_params | {"connection": True}
 
+    @property
+    def to_dict_exclude_tracing_params(self) -> dict[str, bool]:
+        """Fields a trace leaves out of this node's configuration, besides those ``to_dict`` leaves out."""
+        return {
+            "is_postponed_component_init": True,
+            "callbacks": True,
+            "input_param_modes": True,
+            "action_type": True,
+        }
+
     def to_dict(self, include_secure_params: bool = False, **kwargs) -> dict:
         """Converts the instance to a dictionary.
 
@@ -1048,6 +1123,29 @@ class Node(BaseModel, Runnable, DryRunMixin, CheckpointNodeMixin, ABC):
         if for_tracing:
             data = {k: v for k, v in data.items() if v is not None or k in ("input", "output")}
         return data
+
+    def to_tracing_dict(self) -> dict:
+        """Converts the instance to the dictionary a trace stores for each of its runs."""
+        serialized = self.to_dict(for_tracing=True)
+        try:
+            excluded = self.to_dict_exclude_tracing_params
+            kept = {key: value for key, value in serialized.items() if key not in excluded}
+            node_class = type(self)
+            return compact_node_for_tracing(kept, _tracing_field_defaults(node_class), _tracing_data_fields(node_class))
+        except Exception as e:
+            logger.warning(self._node_run_log(f"traces its full configuration, compacting it failed: {e}"))
+            return serialized
+
+    def _callback_dict(
+        self,
+        for_tracing: bool = False,
+        callback: NodeCallbackHandler | BaseCallbackHandler | TracingCallbackHandler | None = None,
+    ) -> dict:
+        if not for_tracing:
+            return self.to_dict()
+        if getattr(callback, "compact_run_data_enabled", False):
+            return self.to_tracing_dict()
+        return self.to_dict(for_tracing=True)
 
     def send_streaming_approval_message(
         self,
@@ -1098,15 +1196,25 @@ class Node(BaseModel, Runnable, DryRunMixin, CheckpointNodeMixin, ABC):
         with self._input_queue_turn(config):
             self.run_on_node_execute_stream(callbacks=config.callbacks, event=event, **kwargs)
 
-            while True:
-                output: ApprovalInputData = self.get_input_streaming_event(
-                    event=approval_config.event, event_msg_type=ApprovalStreamingInputEventMessage, config=config
-                ).data
-                if request_id is None or output.request_id == request_id:
-                    return output
-                logger.warning(
-                    self._node_run_log(f"ignoring an approval answer that is not for request {request_id}.")
-                )
+            # Replies for other calls on the stream, such as an MCP form's answer after a resume; put back for them.
+            others: list[str] = []
+            try:
+                while True:
+                    output: ApprovalInputData = self.get_input_streaming_event(
+                        event=approval_config.event,
+                        event_msg_type=ApprovalStreamingInputEventMessage,
+                        config=config,
+                        others=others,
+                    ).data
+                    if request_id is None or output.request_id == request_id:
+                        return output
+                    logger.warning(
+                        self._node_run_log(f"ignoring an approval answer that is not for request {request_id}.")
+                    )
+            finally:
+                streaming = getattr(config.nodes_override.get(self.id), "streaming", None) or self.streaming
+                for reply in others:
+                    streaming.input_queue.put(reply)
 
     def send_console_approval_message(self, template: str, config: RunnableConfig = None) -> ApprovalInputData:
         """
@@ -1994,13 +2102,17 @@ class Node(BaseModel, Runnable, DryRunMixin, CheckpointNodeMixin, ABC):
         return {}
 
     @contextmanager
-    def _input_queue_turn(self, config: RunnableConfig) -> Iterator[None]:
-        """Hold the node's input queue for one request and its reply, if a Map shares it (see share_input_queues)."""
+    def _input_queue_turn(self, config: RunnableConfig, until: Callable[[], bool] | None = None) -> Iterator[bool]:
+        """Hold the node's input queue for one request and its reply, if a Map shares it (see share_input_queues).
+
+        Yields whether the turn came: waiting for it ends early, without it, once ``until`` holds, as it may once the
+        turn is taken, before a missed request stops the node from asking.
+        """
         streaming = getattr(config.nodes_override.get(self.id), "streaming", None) or self.streaming
         with _shared_input_queues_guard:
             shared = _shared_input_queues.get(getattr(streaming.input_queue, "not_empty", None))
         if shared is None:
-            yield
+            yield True
             return
         deadline = _execution_deadline.get()
 
@@ -2012,15 +2124,21 @@ class Node(BaseModel, Runnable, DryRunMixin, CheckpointNodeMixin, ABC):
 
         while not shared.lock.acquire(timeout=0.5):
             check_still_wanted()
+            if until is not None and until():
+                yield False
+                return
         try:
             check_still_wanted()
+            if until is not None and until():
+                yield False
+                return
             if shared.missed:
                 logger.warning(
                     self._node_run_log("not asking: the reply to an earlier request on its input queue never came.")
                 )
                 raise InputStreamingTimeoutError(node_id=self.id, timeout=streaming.timeout)
             try:
-                yield
+                yield True
             except InputStreamingTimeoutError:
                 shared.missed = True
                 raise
@@ -2032,6 +2150,7 @@ class Node(BaseModel, Runnable, DryRunMixin, CheckpointNodeMixin, ABC):
         event_msg_type: "type[StreamingEventMessage]" = StreamingEventMessage,
         event: str | None = None,
         config: RunnableConfig = None,
+        others: list[str] | None = None,
     ) -> StreamingEventMessage:
         """
         Get the input streaming event from the input streaming.
@@ -2040,6 +2159,9 @@ class Node(BaseModel, Runnable, DryRunMixin, CheckpointNodeMixin, ABC):
             event_msg_type (Type[StreamingEventMessage], optional): The event message type to use.
             event (str, optional): The event to use for the message.
             config (RunnableConfig, optional): Configuration for the runnable.
+            others (list[str], optional): Where to keep, as they came, the messages read meanwhile that are for
+                another reader of the stream (another event, or another type); without it they are dropped. The
+                caller puts them back on the stream once its own wait ends.
 
         Returns:
             StreamingEventMessage: The validated streaming event message.
@@ -2090,6 +2212,9 @@ class Node(BaseModel, Runnable, DryRunMixin, CheckpointNodeMixin, ABC):
                 if event and event_msg.event != event:
                     raise ValueError()
             except ValueError:
+                if others is not None and is_streaming_event_message(data):
+                    others.append(data)
+                    continue
                 logger.error(
                     f"Invalid streaming event data: {data}. "
                     f"Allowed event: {event}, event_msg_type: {event_msg_type}"
@@ -2121,7 +2246,7 @@ class Node(BaseModel, Runnable, DryRunMixin, CheckpointNodeMixin, ABC):
                 if isinstance(callback, TracingCallbackHandler):
                     dict_kwargs["for_tracing"] = True
                     input_data = input_data.to_dict(for_tracing=True) if hasattr(input_data, "to_dict") else input_data
-                callback.on_node_start(self.to_dict(**dict_kwargs), input_data, **kwargs)
+                callback.on_node_start(self._callback_dict(callback=callback, **dict_kwargs), input_data, **kwargs)
             except Exception as e:
                 logger.error(f"Error running callback {callback.__class__.__name__}: {e}")
 
@@ -2147,7 +2272,7 @@ class Node(BaseModel, Runnable, DryRunMixin, CheckpointNodeMixin, ABC):
                     output_data = (
                         output_data.to_dict(for_tracing=True) if hasattr(output_data, "to_dict") else output_data
                     )
-                callback.on_node_end(self.to_dict(**dict_kwargs), output_data, **kwargs)
+                callback.on_node_end(self._callback_dict(callback=callback, **dict_kwargs), output_data, **kwargs)
             except Exception as e:
                 logger.error(f"Error running callback {callback.__class__.__name__}: {e}")
 
@@ -2170,7 +2295,7 @@ class Node(BaseModel, Runnable, DryRunMixin, CheckpointNodeMixin, ABC):
                 dict_kwargs = {}
                 if isinstance(callback, TracingCallbackHandler):
                     dict_kwargs["for_tracing"] = True
-                callback.on_node_error(self.to_dict(**dict_kwargs), error, **kwargs)
+                callback.on_node_error(self._callback_dict(callback=callback, **dict_kwargs), error, **kwargs)
             except Exception as e:
                 logger.error(f"Error running callback {callback.__class__.__name__}: {e}")
 
@@ -2198,7 +2323,11 @@ class Node(BaseModel, Runnable, DryRunMixin, CheckpointNodeMixin, ABC):
                     dict_kwargs["for_tracing"] = True
                     input_data = input_data.to_dict(for_tracing=True) if hasattr(input_data, "to_dict") else input_data
                 callback.on_node_skip(
-                    self.to_dict(**dict_kwargs), skip_data, input_data, human_feedback=human_feedback, **kwargs
+                    self._callback_dict(callback=callback, **dict_kwargs),
+                    skip_data,
+                    input_data,
+                    human_feedback=human_feedback,
+                    **kwargs,
                 )
             except Exception as e:
                 logger.error(f"Error running callback {callback.__class__.__name__}: {e}")
@@ -2220,7 +2349,7 @@ class Node(BaseModel, Runnable, DryRunMixin, CheckpointNodeMixin, ABC):
                 dict_kwargs = {}
                 if isinstance(callback, TracingCallbackHandler):
                     dict_kwargs["for_tracing"] = True
-                callback.on_node_canceled(self.to_dict(**dict_kwargs), **kwargs)
+                callback.on_node_canceled(self._callback_dict(callback=callback, **dict_kwargs), **kwargs)
             except Exception as e:
                 logger.error(f"Error running callback {callback.__class__.__name__}: {e}")
 
@@ -2247,7 +2376,9 @@ class Node(BaseModel, Runnable, DryRunMixin, CheckpointNodeMixin, ABC):
                 if isinstance(callback, TracingCallbackHandler):
                     dict_kwargs["for_tracing"] = True
                     input_data = input_data.to_dict(for_tracing=True) if hasattr(input_data, "to_dict") else input_data
-                callback.on_node_execute_start(self.to_dict(**dict_kwargs), input_data, **kwargs)
+                callback.on_node_execute_start(
+                    self._callback_dict(callback=callback, **dict_kwargs), input_data, **kwargs
+                )
             except Exception as e:
                 logger.error(f"Error running callback {callback.__class__.__name__}: {e}")
 
@@ -2273,7 +2404,9 @@ class Node(BaseModel, Runnable, DryRunMixin, CheckpointNodeMixin, ABC):
                     output_data = (
                         output_data.to_dict(for_tracing=True) if hasattr(output_data, "to_dict") else output_data
                     )
-                callback.on_node_execute_end(self.to_dict(**dict_kwargs), output_data, **kwargs)
+                callback.on_node_execute_end(
+                    self._callback_dict(callback=callback, **dict_kwargs), output_data, **kwargs
+                )
             except Exception as e:
                 logger.error(f"Error running callback {callback.__class__.__name__}: {e}")
 
@@ -2296,7 +2429,7 @@ class Node(BaseModel, Runnable, DryRunMixin, CheckpointNodeMixin, ABC):
                 dict_kwargs = {}
                 if isinstance(callback, TracingCallbackHandler):
                     dict_kwargs["for_tracing"] = True
-                callback.on_node_execute_error(self.to_dict(**dict_kwargs), error, **kwargs)
+                callback.on_node_execute_error(self._callback_dict(callback=callback, **dict_kwargs), error, **kwargs)
             except Exception as e:
                 logger.error(f"Error running callback {callback.__class__.__name__}: {e}")
 
@@ -2317,7 +2450,7 @@ class Node(BaseModel, Runnable, DryRunMixin, CheckpointNodeMixin, ABC):
                 dict_kwargs = {}
                 if isinstance(callback, TracingCallbackHandler):
                     dict_kwargs["for_tracing"] = True
-                callback.on_node_execute_run(self.to_dict(**dict_kwargs), **kwargs)
+                callback.on_node_execute_run(self._callback_dict(callback=callback, **dict_kwargs), **kwargs)
             except Exception as e:
                 logger.error(f"Error running callback {callback.__class__.__name__}: {e}")
 
@@ -2359,11 +2492,11 @@ class Node(BaseModel, Runnable, DryRunMixin, CheckpointNodeMixin, ABC):
         """The node's `to_dict()` for a stream event, reused from `serializations` when a scope provides it."""
         dict_kwargs = {"for_tracing": True} if for_tracing else {}
         if serializations is None:
-            return self.to_dict(**dict_kwargs)
+            return self._callback_dict(**dict_kwargs)
         key = (id(self), for_tracing)
         if (entry := serializations.get(key)) is None:
             # The entry holds the node too, so its id cannot be reused by another node while the scope lives.
-            entry = serializations[key] = (self, self.to_dict(**dict_kwargs))
+            entry = serializations[key] = (self, self._callback_dict(**dict_kwargs))
         if read_only:
             return entry[1]
         # A copy per event, as fresh as a new `to_dict()`: a callback editing its dict at any depth cannot change what

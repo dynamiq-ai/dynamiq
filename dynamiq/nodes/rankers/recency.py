@@ -145,7 +145,7 @@ class TimeWeightedDocumentRanker(Node):
             # days will be the number of days since 01 January, 2022
         """
         date_object = datetime.strptime(date_string, date_format)
-        current_date = datetime.now()
+        current_date = datetime.now(date_object.tzinfo)
         return (current_date - date_object).days
 
     @staticmethod
@@ -210,7 +210,7 @@ class TimeWeightedDocumentRanker(Node):
             date_format (str): The format of the date string (default: "%d %B, %Y").
 
         Returns:
-            list[Document]: List of candidates with adjusted scores, sorted by the new scores.
+            list[Document]: Copies of the candidates with adjusted scores, sorted by the new scores.
 
         Example:
 
@@ -229,6 +229,13 @@ class TimeWeightedDocumentRanker(Node):
         # unscored ones are ordered among themselves by recency.
         any_scored = any(candidate.score is not None for candidate in candidates)
         recency: dict[int, float] = {}
+        # Copies, so the caller's documents keep their own scores; model_copy is shallow, so metadata is copied too.
+        candidates = [
+            candidate.model_copy(
+                update={"metadata": None if candidate.metadata is None else dict(candidate.metadata)}
+            )
+            for candidate in candidates
+        ]
         for candidate in candidates:
             if candidate.metadata and (date := candidate.metadata.get(date_field)):
                 days = TimeWeightedDocumentRanker.date_to_days(

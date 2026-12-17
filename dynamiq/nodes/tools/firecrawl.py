@@ -215,6 +215,10 @@ class FirecrawlTool(ConnectionNode):
 
     model_config = ConfigDict(arbitrary_types_allowed=True, populate_by_name=True)
 
+    @property
+    def to_dict_exclude_tracing_params(self) -> dict[str, bool]:
+        return super().to_dict_exclude_tracing_params | {"headers": True}
+
     def _build_scrape_data(self, url: str, overrides: FirecrawlInputSchema) -> dict:
         """Build the request payload for the Firecrawl API."""
 

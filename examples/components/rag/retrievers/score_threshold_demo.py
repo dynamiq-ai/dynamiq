@@ -125,8 +125,7 @@ def _build_documents() -> list[Document]:
 
 def _embed_documents(documents: list[Document]) -> list[Document]:
     embedder = CohereEmbedder(model=DOC_MODEL, input_type="search_document", dimensions=EMBEDDING_DIMENSIONS)
-    embedder.embed_documents(documents)
-    return documents
+    return embedder.embed_documents(documents)["documents"]
 
 
 def _embed_query() -> list[float]:
@@ -141,8 +140,7 @@ def _ensure_cohere_config() -> None:
 
 def _prepare_dataset() -> tuple[list[Document], list[float]]:
     _ensure_cohere_config()
-    docs = _build_documents()
-    _embed_documents(docs)
+    docs = _embed_documents(_build_documents())
     query_embedding = _embed_query()
     return docs, query_embedding
 

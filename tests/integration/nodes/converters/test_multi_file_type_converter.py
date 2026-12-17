@@ -3,21 +3,27 @@
 These exercise three guarantees of the concurrency change:
     1. Correctness and output ordering with multiple files of different types.
     2. That per-file conversions actually run concurrently (proved with a barrier and
-       a sleep-based timing assertion).
+       overlapping sleep-based conversions).
     3. That error semantics match the prior sequential behavior (first failure raises).
 """
 
 import threading
 import time
 from io import BytesIO
+from typing import Any, Literal
 
 import pytest
+from PIL import Image
 
 from dynamiq.callbacks import TracingCallbackHandler
+from dynamiq.nodes.converters.csv import CSVConverter
 from dynamiq.nodes.converters.multi_file_type_converter import MultiFileTypeConverter
 from dynamiq.nodes.converters.text import TextFileConverter
 from dynamiq.nodes.extractors.extractors import FileTypeExtractor
+from dynamiq.nodes.node import Node
+from dynamiq.nodes.types import NodeGroup
 from dynamiq.runnables import RunnableConfig, RunnableStatus
+from dynamiq.types import Document
 
 
 def _txt(content: str, name: str) -> BytesIO:
@@ -117,30 +123,35 @@ def test_conversions_run_concurrently_via_barrier(converter):
 
 
 def test_parallel_is_faster_than_sequential(converter):
-    """Wall-clock for N sleep-mocked files is ~one sleep, not N sleeps."""
+    """Every one of N sleep-mocked files starts before any finishes, so the batch takes ~one sleep, not N.
+
+    Comparing the recorded intervals rather than the batch's wall-clock keeps the test stable on a loaded runner.
+    """
     n = 8
-    sleep_s = 0.05
+    sleep_s = 0.2
     files = [_txt(f"body {i}", f"f{i}.txt") for i in range(n)]
 
+    lock = threading.Lock()
+    starts, ends = [], []
     original_run = TextFileConverter.run
 
     def slow_run(self, *args, **kwargs):
+        with lock:
+            starts.append(time.perf_counter())
         time.sleep(sleep_s)
+        with lock:
+            ends.append(time.perf_counter())
         return original_run(self, *args, **kwargs)
 
     TextFileConverter.run = slow_run
     try:
-        start = time.perf_counter()
         result = converter.run(input_data={"files": files})
-        elapsed = time.perf_counter() - start
     finally:
         TextFileConverter.run = original_run
 
     assert result.status == RunnableStatus.SUCCESS
-    sequential_estimate = n * sleep_s
-    assert (
-        elapsed < sequential_estimate / 2
-    ), f"Expected parallel run << {sequential_estimate:.3f}s sequential, got {elapsed:.3f}s"
+    assert len(starts) == n
+    assert max(starts) < min(ends), "Expected every conversion to start before the first one finished"
 
 
 def test_max_workers_caps_concurrency(converter):
@@ -436,3 +447,133 @@ def test_no_documents_raises(converter):
     """An empty resolved file set fails just as before."""
     result = converter.run(input_data={"file_paths": ["/path/that/does/not/exist.txt"]})
     assert result.status == RunnableStatus.FAILURE
+
+
+class _OCRConverter(Node):
+    group: Literal[NodeGroup.CONVERTERS] = NodeGroup.CONVERTERS
+    name: str = "ocr-converter"
+
+    def execute(self, input_data, config: RunnableConfig | None = None, **kwargs) -> dict[str, Any]:
+        # Reads from where the stream stands, as LLMPDFConverter does.
+        scan = input_data["files"][0].read()
+        return {"documents": [Document(content="Text read from the scan", metadata={"bytes_read": len(scan)})]}
+
+
+def test_scanned_pdf_is_converted_by_the_fallback_converter():
+    canvas = pytest.importorskip("reportlab.pdfgen.canvas")
+    image_reader = pytest.importorskip("reportlab.lib.utils").ImageReader
+    scanned = BytesIO()
+    pdf = canvas.Canvas(scanned)
+    pdf.drawImage(image_reader(Image.new("RGB", (64, 64), "gray")), 72, 72, 200, 200)
+    pdf.save()
+    scanned.seek(0)
+    scanned.name = "scanned.pdf"
+    node = MultiFileTypeConverter(fallback_converter=_OCRConverter())
+    node.init_components()
+
+    result = node.run(input_data={"files": [scanned]})
+
+    assert result.status == RunnableStatus.SUCCESS
+    assert _contents(result.output["documents"]) == ["Text read from the scan"]
+    # The PDF converter that gave up on the file read it first; the fallback still gets all of it.
+    assert result.output["documents"][0].metadata["bytes_read"] == len(scanned.getvalue())
+
+
+def test_scanned_pdf_without_a_fallback_converter_fails_naming_the_reason():
+    canvas = pytest.importorskip("reportlab.pdfgen.canvas")
+    image_reader = pytest.importorskip("reportlab.lib.utils").ImageReader
+    scanned = BytesIO()
+    pdf = canvas.Canvas(scanned)
+    pdf.drawImage(image_reader(Image.new("RGB", (64, 64), "gray")), 72, 72, 200, 200)
+    pdf.save()
+    scanned.seek(0)
+    scanned.name = "scanned.pdf"
+    node = MultiFileTypeConverter()
+    node.init_components()
+
+    result = node.run(input_data={"files": [scanned]})
+
+    assert result.status == RunnableStatus.FAILURE
+    assert "scanned.pdf" in result.error.message
+    assert "no extractable text" in result.error.message
+
+
+def test_utf16_tab_separated_export_is_split_into_columns():
+    # Excel's "Unicode Text" export: UTF-16 with a byte order mark, columns separated by tabs.
+    export = BytesIO("\ufeffname\tcity\r\nAnna\tParis\r\n".encode("utf-16-le"))
+    export.name = "people.csv"
+    node = MultiFileTypeConverter(converters=[CSVConverter()])
+    node.init_components()
+
+    result = node.run(input_data={"files": [export]})
+
+    assert result.status == RunnableStatus.SUCCESS
+    assert _contents(result.output["documents"]) == ["name: Anna\ncity: Paris"]
+
+
+def _blank_pdf(name: str) -> BytesIO:
+    from pypdf import PdfWriter
+
+    blank = BytesIO()
+    writer = PdfWriter()
+    writer.add_blank_page(width=200, height=200)
+    writer.write(blank)
+    blank.seek(0)
+    blank.name = name
+    return blank
+
+
+def test_file_with_nothing_to_extract_is_skipped_without_losing_the_other_files(converter):
+    files = [_txt("Travel policy", "good.txt"), _blank_pdf("blank.pdf"), _txt("", "empty.txt")]
+
+    result = converter.run(input_data={"files": files})
+
+    assert result.status == RunnableStatus.SUCCESS
+    assert _contents(result.output["documents"]) == ["Travel policy"]
+
+
+def test_every_file_skipped_fails_naming_each_file_and_reason(converter):
+    result = converter.run(input_data={"files": [_blank_pdf("blank.pdf"), _txt("", "empty.txt")]})
+
+    assert result.status == RunnableStatus.FAILURE
+    assert "blank.pdf: PDF file 'blank.pdf'" in result.error.message
+    assert "no extractable text" in result.error.message
+    assert "empty.txt: Text file 'empty.txt' contains no extractable content." in result.error.message
+
+
+class _FailingConverter(Node):
+    group: Literal[NodeGroup.CONVERTERS] = NodeGroup.CONVERTERS
+    name: str = "failing-converter"
+
+    def execute(self, input_data, config: RunnableConfig | None = None, **kwargs) -> dict[str, Any]:
+        raise RuntimeError("OCR service unavailable")
+
+
+def test_fallback_failure_reports_the_first_converters_reason_too():
+    node = MultiFileTypeConverter(fallback_converter=_FailingConverter())
+    node.init_components()
+
+    result = node.run(input_data={"files": [_blank_pdf("blank.pdf")]})
+
+    assert result.status == RunnableStatus.FAILURE
+    assert "no extractable text" in result.error.message
+    assert "OCR service unavailable" in result.error.message
+
+
+class _EmptyConverter(Node):
+    group: Literal[NodeGroup.CONVERTERS] = NodeGroup.CONVERTERS
+    name: str = "empty-converter"
+
+    def execute(self, input_data, config: RunnableConfig | None = None, **kwargs) -> dict[str, Any]:
+        return {"documents": []}
+
+
+@pytest.mark.parametrize("fallback", [_FailingConverter(), _EmptyConverter()], ids=["fails", "finds-nothing"])
+def test_file_with_nothing_to_extract_is_skipped_when_the_fallback_cannot_read_it_either(fallback):
+    node = MultiFileTypeConverter(fallback_converter=fallback)
+    node.init_components()
+
+    result = node.run(input_data={"files": [_txt("Travel policy", "good.txt"), _txt("", "empty.txt")]})
+
+    assert result.status == RunnableStatus.SUCCESS
+    assert [document.content for document in result.output["documents"]] == ["Travel policy"]

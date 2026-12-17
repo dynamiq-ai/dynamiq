@@ -170,6 +170,9 @@ def to_openai_strict_function(fn: dict) -> dict:
     for key in ("description", "title"):
         if key in parameters:
             new_parameters[key] = parameters[key]
+    for key in ("$defs", "definitions"):
+        if isinstance(parameters.get(key), dict):
+            new_parameters[key] = {name: to_openai_strict_property(schema) for name, schema in parameters[key].items()}
 
     out["parameters"] = new_parameters
     out["strict"] = True
@@ -217,6 +220,8 @@ def clean_strict_subset_schema(schema: Any) -> Any:
             cleaned["properties"] = {k: clean_strict_subset_schema(v) for k, v in value.items()}
         elif key == "items" and isinstance(value, dict):
             cleaned["items"] = clean_strict_subset_schema(value)
+        elif key in ("$defs", "definitions") and isinstance(value, dict):
+            cleaned[key] = {name: clean_strict_subset_schema(schema) for name, schema in value.items()}
         elif key in ("anyOf", "oneOf", "allOf") and isinstance(value, list):
             branches = [clean_strict_subset_schema(v) if isinstance(v, dict) else v for v in value]
             if key in ("anyOf", "oneOf"):

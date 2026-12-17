@@ -13,6 +13,8 @@ from dynamiq.nodes.node import ConnectionNode, ErrorHandling, ensure_config
 from dynamiq.nodes.types import NodeGroup
 from dynamiq.runnables import RunnableConfig
 from dynamiq.types.cancellation import check_cancellation
+from dynamiq.types.egress import EgressPolicy, get_default_egress_policy
+from dynamiq.utils import egress
 
 SUPPORTED_MIME_TYPES = [
     "application/pdf",
@@ -180,7 +182,9 @@ class MistralOCR(ConnectionNode):
             is_url = isinstance(file, str) and (file.startswith("http") or file.startswith("https"))
 
             if is_url:
-                ocr_result = self._parse_from_url(file)
+                # The URL comes from the run's input, so the MIME probe goes out under the egress policy.
+                policy = config.egress or get_default_egress_policy()
+                ocr_result = self._parse_from_url(file, policy)
             elif isinstance(file, BytesIO) and is_image_file(file):
                 ocr_result = self._parse_image(file)
             elif isinstance(file, str) and os.path.isfile(file):
@@ -282,25 +286,38 @@ class MistralOCR(ConnectionNode):
         else:
             raise ValueError(f"Failed to upload file: {response.status_code} {response.text}")
 
-    def _get_mime_type_from_header(self, document_url: str) -> str:
+    def _get_mime_type_from_header(self, document_url: str, policy: EgressPolicy | None = None) -> str:
         """
         Get the MIME type from the header of the document using its URL.
 
         Args:
             document_url (str): The URL of the document.
+            policy (EgressPolicy | None): The egress policy the HEAD request is sent under, if any.
 
         Returns:
             str: The MIME type of the document obtained via HTTP HEAD request.
 
         Raises:
-            ValueError: If the Content-Type header is missing or empty.
+            ValueError: If the egress policy refuses the request.
         """
         import requests
 
-        head_response = requests.head(
-            document_url,
-            timeout=self.mime_type_request_timeout,
-        )
+        if policy is None:
+            head_response = requests.head(
+                document_url,
+                timeout=self.mime_type_request_timeout,
+            )
+        else:
+            try:
+                head_response = egress.send(
+                    policy,
+                    method="HEAD",
+                    url=document_url,
+                    timeout=self.mime_type_request_timeout,
+                    allow_redirects=False,
+                )
+            except egress.EgressError as e:
+                raise ValueError(f"Request refused: {e}") from e
         mime_type = head_response.headers.get("Content-Type", "")
 
         return mime_type
@@ -337,12 +354,14 @@ class MistralOCR(ConnectionNode):
     def _parse_from_url(
         self,
         document_url: str,
+        policy: EgressPolicy | None = None,
     ) -> dict[str, Any]:
         """
         Parse a document from a URL using Mistral OCR.
 
         Args:
             document_url (str): The URL of the document to process.
+            policy (EgressPolicy | None): The egress policy for the MIME probe of a URL taken from the run's input.
 
         Returns:
             dict[str, Any]: The OCR results containing extracted text and other data.
@@ -355,7 +374,7 @@ class MistralOCR(ConnectionNode):
             mime_type, _ = mimetypes.guess_type(document_url)
 
             if not mime_type:
-                mime_type = self._get_mime_type_from_header(document_url)
+                mime_type = self._get_mime_type_from_header(document_url, policy)
 
             if mime_type and mime_type in IMAGE_MIME_TYPES:
                 payload["document"] = {"type": "image_url", "image_url": document_url}

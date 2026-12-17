@@ -4,13 +4,15 @@ import numbers
 import re
 from typing import Any
 
+from dynamiq.storages.vector.utils import normalize_filters
+
 # A field name, or `$meta`, optionally followed by JSON path segments such as `["key"]` or `[0]`. A key may hold any
 # character; only a backslash-escaped quote or backslash can appear inside it, so it cannot end the string early.
 FIELD_PATTERN = re.compile(r'(?:\$meta|[A-Za-z_][A-Za-z0-9_]*)(?:\[(?:\d+|"(?:[^"\\]|\\.)*")\])*')
 
 
 class Filter:
-    LOGICAL_OPERATORS = {"AND": " and ", "OR": " or ", "NOT": "not "}
+    LOGICAL_OPERATORS = {"AND": " and ", "OR": " or ", "NOT": " and "}
     COMPARISON_OPERATORS = {
         "==": "==",
         "!=": "!=",
@@ -30,15 +32,20 @@ class Filter:
         Args:
             filter_criteria (Dict[str, Any]): The filters to apply.
         """
-        self.filter_criteria = filter_criteria
+        self.filter_criteria = normalize_filters(filter_criteria) if filter_criteria else filter_criteria
+        # Criteria such as an AND group without conditions normalize to None: they constrain nothing.
+        self._constrains_nothing = bool(filter_criteria) and self.filter_criteria is None
 
     def build_filter_expression(self) -> str:
         """
         Builds the filter expression string from the filter criteria.
 
         Returns:
-            str: The constructed filter expression string compatible with the database.
+            str: The constructed filter expression string compatible with the database, empty when the criteria
+                constrain nothing.
         """
+        if self._constrains_nothing:
+            return ""
         return self._parse_filter(self.filter_criteria)
 
     def _parse_filter(self, filter_term: dict[str, Any]) -> str:
@@ -57,7 +64,9 @@ class Filter:
                 raise ValueError(f"Unsupported logical operator: {operator}")
 
             sub_expressions = [self._parse_filter(cond) for cond in filter_term["conditions"]]
-            return f"({self.LOGICAL_OPERATORS[operator].join(sub_expressions)})"
+            expression = f"({self.LOGICAL_OPERATORS[operator].join(sub_expressions)})"
+            # NOT negates the whole group: not (c1 and c2), consistent with the Weaviate and Turbopuffer filters.
+            return f"not {expression}" if operator == "NOT" else expression
 
         elif "field" in filter_term and "operator" in filter_term and "value" in filter_term:
             field = filter_term["field"]

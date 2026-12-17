@@ -13,8 +13,9 @@ from dynamiq.cli.config import Settings
 
 KIND_CHOICE = click.Choice([k.value for k in ArtifactKind])
 
-# The platform keeps an artifact's latest 50 versions, so one page holds every version it has.
-MAX_VERSIONS = 50
+# The platform keeps up to 200 versions of an artifact (dynamiq-ai/mono#1991) and lists them newest first, so one
+# page of 200 holds every version it has.
+MAX_VERSIONS = 200
 
 artifact = click.Group(
     name="artifact",

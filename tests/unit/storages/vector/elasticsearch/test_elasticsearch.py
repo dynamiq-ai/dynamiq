@@ -3,6 +3,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from dynamiq.storages.vector import ElasticsearchVectorStore
+from dynamiq.storages.vector.elasticsearch.filters import _whole_strings
 from dynamiq.storages.vector.exceptions import VectorStoreException
 from dynamiq.types import Document
 
@@ -114,7 +115,8 @@ def test_delete_all_documents(es_vector_store, mock_es_client):
 
 
 def test_delete_documents_by_filters(es_vector_store, mock_es_client, mock_es_filters):
-    norm_filters = {"must": [{"match": {"company": "BMW"}}, {"range": {"year": {"gt": 2010}}}]}
+    # Documents keep their metadata in a `metadata` object, so bare keys filter it.
+    norm_filters = {"must": [_whole_strings("metadata.company", ["BMW"]), {"range": {"metadata.year": {"gt": 2010}}}]}
 
     es_vector_store.delete_documents_by_filters(mock_es_filters)
 

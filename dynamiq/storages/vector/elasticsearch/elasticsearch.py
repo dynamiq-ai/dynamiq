@@ -11,6 +11,7 @@ from dynamiq.storages.vector.base import BaseVectorStore, BaseVectorStoreParams,
 from dynamiq.storages.vector.elasticsearch.filters import _normalize_filters
 from dynamiq.storages.vector.exceptions import VectorStoreException
 from dynamiq.storages.vector.policies import DuplicatePolicy
+from dynamiq.storages.vector.utils import normalize_deletion_filters
 from dynamiq.types import Document
 from dynamiq.types.dry_run import DryRunConfig
 from dynamiq.utils.logger import logger
@@ -329,8 +330,9 @@ class ElasticsearchVectorStore(BaseVectorStore, DryRunMixin):
             }
         }
 
+        top_level_fields = (content_key or self.content_key, embedding_key)
+        filters = _normalize_filters(filters, top_level_fields=top_level_fields) if filters else None
         if filters:
-            filters = _normalize_filters(filters)
             query["knn"]["filter"] = {"bool": filters}
 
         response = self.client.search(
@@ -466,7 +468,9 @@ class ElasticsearchVectorStore(BaseVectorStore, DryRunMixin):
             logger.warning("No filters provided. No documents will be deleted.")
             return
 
-        filters = _normalize_filters(filters)
+        filters = _normalize_filters(
+            normalize_deletion_filters(filters), top_level_fields=(self.content_key, self.embedding_key)
+        )
         bool_query = {"bool": filters}
 
         self.client.delete_by_query(index=self.index_name, query=bool_query, refresh=True)
@@ -483,7 +487,7 @@ class ElasticsearchVectorStore(BaseVectorStore, DryRunMixin):
         """Delete documents whose metadata holds one of the file IDs.
 
         File IDs are matched exactly on ``metadata.file_id``. The shared file ID filter cannot be used: it names a
-        top-level ``file_id`` field and uses the "in" operator, which these filters do not support.
+        top-level ``file_id`` field, not ``metadata.file_id``.
 
         Args:
             file_ids (list[str]): The file IDs to filter by.

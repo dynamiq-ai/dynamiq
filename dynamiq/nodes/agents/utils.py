@@ -3,7 +3,8 @@ import html
 import io
 import json
 import re
-from collections.abc import Callable
+import threading
+from collections.abc import Callable, Iterable
 from datetime import datetime
 from typing import Any, Sequence
 
@@ -11,6 +12,7 @@ import filetype
 from lxml import etree as LET  # nosec: B410
 from pydantic import BaseModel, ConfigDict, Field, field_serializer, model_validator
 
+from dynamiq.checkpoints.types import RunPausedException
 from dynamiq.nodes.agents.exceptions import JSONParsingError, ParsingError, TagNotFoundError, XMLParsingError
 from dynamiq.prompts import (
     Message,
@@ -22,15 +24,23 @@ from dynamiq.prompts import (
     VisionMessageImageURL,
     VisionMessageTextContent,
 )
-from dynamiq.storages.file.base import FileInfo
+from dynamiq.sandboxes.base import TOOL_OUTPUT_FOLDER
+from dynamiq.storages.file.base import FileInfo, StorageError
+from dynamiq.storages.file.in_memory import InMemoryFileStore
 from dynamiq.utils.logger import logger
-from dynamiq.utils.utils import CHARS_PER_TOKEN
+from dynamiq.utils.utils import CHARS_PER_TOKEN, generate_uuid
 
 TOOL_MAX_TOKENS = 64000
 
+# How many of the files of one tool call the model is told by name.
+TOOL_FILES_NAMED = 20
+
 
 class ToolOutputSandboxPersistenceConfig(BaseModel):
-    """Configuration for persisting large tool outputs to sandbox files."""
+    """Configuration for persisting large tool outputs to sandbox files.
+
+    ``enabled`` also lets an agent keep the whole of an output longer than it shows the model in its workspace.
+    """
 
     enabled: bool = True
     dump_threshold_chars: int = 7000
@@ -938,36 +948,13 @@ def create_message_from_input(input_data: dict) -> Message | VisionMessage:
 
     for image in images:
         try:
-            if isinstance(image, str):
-                if image.startswith(("http://", "https://", "data:")):
-                    image_url = image
-                else:
-                    with open(image, "rb") as file:
-                        image_bytes = file.read()
-                        image_url = bytes_to_data_url(image_bytes)
-            else:
-                if isinstance(image, io.BytesIO):
-                    image_bytes = image.getvalue()
-                else:
-                    image_bytes = image
-                image_url = bytes_to_data_url(image_bytes)
-
-            content.append(VisionMessageImageContent(image_url=VisionMessageImageURL(url=image_url)))
+            content.append(VisionMessageImageContent(image_url=VisionMessageImageURL(url=media_url(image))))
         except Exception as e:
             logger.error(f"Error processing image: {str(e)}")
 
     for video in videos:
         try:
-            if isinstance(video, str):
-                if video.startswith(("http://", "https://", "data:", "gs://")):
-                    video_url = video
-                else:
-                    with open(video, "rb") as file:
-                        video_url = bytes_to_data_url(file.read())
-            else:
-                video_bytes = video.getvalue() if isinstance(video, io.BytesIO) else video
-                video_url = bytes_to_data_url(video_bytes)
-
+            video_url = media_url(video, VIDEO_URL_PREFIXES)
             content.append(VisionMessageFileContent(file=VisionMessageFileData(file_data=video_url)))
         except Exception as e:
             logger.error(f"Error processing video: {str(e)}")
@@ -1088,6 +1075,29 @@ def bytes_to_data_url(image_bytes: bytes) -> str:
         raise ValueError(f"Failed to convert image to data URL: {str(e)}")
 
 
+# The strings an image or a video may be: URLs the model's provider fetches, a video's from Cloud Storage too, and
+# data URLs. Any other string, a local path among them, is refused and never read: the agent's process may serve
+# other tenants, and its files, such as /proc/self/environ, are not a run's to send its model.
+IMAGE_URL_PREFIXES = ("data:", "http://", "https://")
+VIDEO_URL_PREFIXES = (*IMAGE_URL_PREFIXES, "gs://")
+
+
+def media_url(media: str | bytes | io.BytesIO, url_prefixes: tuple[str, ...] = IMAGE_URL_PREFIXES) -> str:
+    """Return the URL a model is given for an image or a video: a URL as it stands, or the bytes as a data URL.
+
+    Raises:
+        ValueError: For a string that is no such URL, such as a local path, which is never read.
+    """
+    if isinstance(media, str):
+        if not media.startswith(url_prefixes):
+            raise ValueError(
+                f"{media[:200]!r} is not a URL. Give an image or a video as an http(s) or data: URL, as bytes or as "
+                "a file object: a local path is not read."
+            )
+        return media
+    return bytes_to_data_url(media.getvalue() if isinstance(media, io.BytesIO) else media)
+
+
 def decode_text_payload(value: bytes | bytearray) -> str | None:
     """The text a byte string holds, or ``None`` when it is genuinely binary.
 
@@ -1127,6 +1137,32 @@ def summarize_binary_tool_output(output: dict) -> str:
     if name:
         return f"Produced {produced}, returned as file '{name}'."
     return f"Produced {produced}."
+
+
+def tool_output_text(output: dict) -> str:
+    """What the model reads of a tool's output, whole: its content as text, or a line naming the binary it holds."""
+    content = output.get("content")
+    if isinstance(content, (bytes, bytearray)) and not decode_text_payload(content):
+        return summarize_binary_tool_output(output)
+    return process_tool_output_for_agent(content=content, truncate=False)
+
+
+def told_file_names(names: Sequence[str], left_out: int = 0, why: str = "") -> str:
+    """The files of one tool call as the model is told them: the first ``TOOL_FILES_NAMED`` by name, then how many
+    more there are, so a call that returns thousands of files does not fill the model's context with their names.
+
+    ``left_out`` counts the files the agent left out of the result, which have no name here: the count told holds
+    them with the names cut, so the model reads one total, and ``why`` says why they were left out, with how many
+    they are when names were cut too.
+    """
+    cut = max(len(names) - TOOL_FILES_NAMED, 0)
+    named = ", ".join(names[:TOOL_FILES_NAMED])
+    if not cut + left_out:
+        return named
+    told = f"{named} and {cut + left_out:,} more" if named else f"{left_out:,} more"
+    if left_out and why:
+        told += f" ({left_out:,} of them as {why})" if cut else f" ({why})"
+    return told
 
 
 def _json_fallback(value: Any) -> str:
@@ -1273,6 +1309,135 @@ def infer_tool_file_context_segment(tool_name: str, tool_input: dict | str | Non
     return normalize_tool_segment(tool_name)
 
 
+# An in-memory file store holds what it keeps in the agent's process for as long as the agent lives, so the outputs
+# kept whole there are capped: a tool that returns a large body on every call must not grow the process without bound.
+KEPT_OUTPUT_MAX_BYTES = 8 * 1024 * 1024
+KEPT_OUTPUTS_MAX_BYTES = 64 * 1024 * 1024
+
+
+class KeptOutputs:
+    """Keeps the whole of the tool outputs an agent cuts in its in-memory file store, which it spills to in the store's
+    place: no output past ``KEPT_OUTPUT_MAX_BYTES``, which is refused and so cut as when nothing can keep it, and
+    ``KEPT_OUTPUTS_MAX_BYTES`` of them together at most, the oldest dropped first to make room for a new one.
+
+    Only the run that cut an output reads it, by the path the cut names, so the agent drops them when its next run
+    starts.
+    """
+
+    def __init__(self, backend: InMemoryFileStore):
+        self.backend = backend
+        # The size of each output kept, by path, oldest first.
+        self._sizes: dict[str, int] = {}
+        self._lock = threading.Lock()
+
+    def store(
+        self,
+        file_path: str,
+        content: str,
+        content_type: str | None = None,
+        metadata: dict[str, Any] | None = None,
+        overwrite: bool = False,
+    ) -> FileInfo:
+        """Keep ``content`` at ``file_path``, as ``FileStore.store`` does.
+
+        Raises:
+            StorageError: ``content`` is past ``KEPT_OUTPUT_MAX_BYTES``.
+        """
+        data = content.encode("utf-8")
+        if len(data) > KEPT_OUTPUT_MAX_BYTES:
+            raise StorageError(
+                f"{len(data)} bytes, past the {KEPT_OUTPUT_MAX_BYTES} an output kept in memory may hold",
+                operation="store",
+                path=file_path,
+            )
+        with self._lock:
+            # One output fits within the cap by itself, so this ends before every output is dropped.
+            while sum(self._sizes.values()) + len(data) > KEPT_OUTPUTS_MAX_BYTES:
+                oldest = next(iter(self._sizes))
+                del self._sizes[oldest]
+                self.backend.delete(oldest)
+            stored = self.backend.store(
+                file_path=file_path, content=data, content_type=content_type, metadata=metadata, overwrite=overwrite
+            )
+            self._sizes[file_path] = len(data)
+            return stored
+
+    def adopt(self, paths: Iterable[str]) -> None:
+        """Count the outputs the store holds at ``paths`` among those kept, as a resumed run keeps the ones the run it
+        resumes kept; the next output kept makes room for itself."""
+        with self._lock:
+            for path in paths:
+                self._sizes[path] = len(self.backend.retrieve(path))
+
+    def drop(self) -> None:
+        """Delete every output kept."""
+        with self._lock:
+            for path in self._sizes:
+                self.backend.delete(path)
+            self._sizes.clear()
+
+
+def _spill_tool_output(
+    prepared: str, tool_name: str, call_id: str | None, workspace: Any, max_chars: int
+) -> str | None:
+    """Keep the whole of an output longer than ``max_chars`` in the workspace, and show its head and tail.
+
+    Args:
+        prepared: The output, as the model would read it.
+        tool_name: The tool that returned it.
+        call_id: The call that returned it; the file is named after it.
+        workspace: The agent's sandbox or file store.
+        max_chars: How many characters the model is shown, the note naming the file included.
+
+    Returns:
+        The head and the tail of the output around a note naming the file that holds all of it, or None when it
+        could not be saved.
+    """
+    tool_segment = normalize_tool_segment(tool_name, fallback="tool")
+    call_segment = normalize_tool_segment(call_id or generate_uuid(), fallback="call")
+    file_path = f"{TOOL_OUTPUT_FOLDER}/{tool_segment}/{call_segment}.txt"
+    try:
+        stored = workspace.store(
+            file_path=file_path,
+            content=prepared,
+            content_type="text/plain",
+            metadata={"source": "agent_tool_output", "tool_name": tool_name},
+            overwrite=True,
+        )
+    except RunPausedException:
+        raise
+    except Exception as exc:
+        # The error's text, not the error: a handler that keeps log records would keep the frames its traceback holds,
+        # and with them the output.
+        logger.warning(f"Failed to keep the whole output of tool {tool_name} at {file_path}: {exc}")
+        return None
+
+    total = len(prepared)
+    note = "\n...[Showing {shown} of {total} characters; the whole output is in {path}]...\n"
+    # The note says how much is shown, which depends on its own length: sized with the total, it is never too short.
+    half = max(0, max_chars - len(note.format(shown=total, total=total, path=stored.path))) // 2
+    return prepared[:half] + note.format(shown=2 * half, total=total, path=stored.path) + prepared[total - half :]
+
+
+def _cut_tool_output(
+    prepared: str,
+    tool_name: str,
+    *,
+    max_tokens: int,
+    spill_to: Any | None,
+    call_id: str | None,
+    spill_enabled: bool,
+) -> str:
+    """The output as the model is shown it: whole, or past its limit cut to its head and tail, whose whole is kept
+    in ``spill_to`` when there is one."""
+    max_chars = max_tokens * CHARS_PER_TOKEN
+    if spill_enabled and spill_to is not None and len(prepared) > max_chars:
+        spilled = _spill_tool_output(prepared, tool_name, call_id, spill_to, max_chars)
+        if spilled is not None:
+            return spilled
+    return process_tool_output_for_agent(content=prepared, max_tokens=max_tokens, truncate=True)
+
+
 def process_tool_output_with_sandbox_persistence(
     content: Any,
     tool_name: str,
@@ -1283,12 +1448,15 @@ def process_tool_output_with_sandbox_persistence(
     sandbox_persistence_config: ToolOutputSandboxPersistenceConfig | None = None,
     max_tokens: int = TOOL_MAX_TOKENS,
     truncate: bool = True,
+    spill_to: Any | None = None,
+    call_id: str | None = None,
 ) -> str:
     """
     Process tool output and persist large payloads to sandbox files when available.
 
     If the processed output exceeds a threshold, the full content is stored in the given sandbox
-    and a preview is returned.
+    and a preview is returned. Otherwise an output longer than ``max_tokens`` allows is kept whole in
+    ``spill_to`` and the model is shown its head and tail, with a note naming the file.
 
     Args:
         content (Any): Tool output, any type.
@@ -1300,6 +1468,9 @@ def process_tool_output_with_sandbox_persistence(
         sandbox_persistence_config (ToolOutputSandboxPersistenceConfig | None): Persistence behavior config.
         max_tokens (int): Max allowed tokens for returned string.
         truncate (bool): Whether to truncate if over threshold and no sandbox persistence.
+        spill_to (Any | None): The agent's sandbox or file store, to keep the whole of an output that is cut;
+            None cuts it as before.
+        call_id (str | None): The tool call that returned the output, which names the file that keeps it.
 
     Returns:
         str: Content, possibly a preview and sandbox path if large.
@@ -1311,11 +1482,20 @@ def process_tool_output_with_sandbox_persistence(
     if not truncate:
         return prepared
 
-    if len(prepared) <= config.dump_threshold_chars:
-        return process_tool_output_for_agent(content=prepared, max_tokens=max_tokens, truncate=truncate)
-
-    if not config.enabled or not save_tool_output_to_sandbox or sandbox is None:
-        return process_tool_output_for_agent(content=prepared, max_tokens=max_tokens, truncate=truncate)
+    if (
+        len(prepared) <= config.dump_threshold_chars
+        or not config.enabled
+        or not save_tool_output_to_sandbox
+        or sandbox is None
+    ):
+        return _cut_tool_output(
+            prepared,
+            tool_name,
+            max_tokens=max_tokens,
+            spill_to=spill_to,
+            call_id=call_id,
+            spill_enabled=config.enabled,
+        )
 
     tool_segment = normalize_tool_segment(tool_name, fallback="tool")
     action_segment = infer_tool_action_segment(tool_input)

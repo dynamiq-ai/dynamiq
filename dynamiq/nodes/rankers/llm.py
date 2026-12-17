@@ -1,3 +1,4 @@
+import re
 from typing import Any, ClassVar, Literal
 
 from pydantic import BaseModel, Field
@@ -8,7 +9,7 @@ from dynamiq.nodes.node import Node, NodeDependency, NodeGroup, ensure_config
 from dynamiq.prompts import prompts
 from dynamiq.runnables import RunnableConfig, RunnableStatus
 from dynamiq.types import Document
-from dynamiq.types.cancellation import check_cancellation
+from dynamiq.types.cancellation import CanceledException, check_cancellation
 from dynamiq.utils.logger import logger
 
 DEFAULT_PROMPT = """
@@ -19,6 +20,28 @@ The passage is:
 {{passage}}
 Write the answer final answer: 'Yes' or 'No'
 """
+
+# A reply that opens with "yes", after any quotes, markup or an "Answer:" label, as models often write it.
+# A reply that restates the choice, such as "Yes or No? No.", is not a yes.
+_YES_VERDICT = re.compile(r"^\W*(?:(?:final\s+)?answer\W*)?yes\b(?!\W*(?:or|/)\W*no\b)", re.IGNORECASE)
+# A labelled verdict on the last line, after reasoning: "Final answer: Yes", "The answer is No", {"prediction": "Yes"}.
+# It overrides an opening "Yes", as in "Yes, but it is off topic.\nFinal answer: No".
+_TRAILING_VERDICT = re.compile(
+    r"^\W*(?:the\s+)?(?:final\s+)?(?:answer|verdict|prediction)(?:\s+is)?\W*(yes|no)\W*$", re.IGNORECASE
+)
+
+
+def _is_yes_verdict(reply: Any) -> bool:
+    """Whether an LLM reply judges the passage relevant."""
+    if isinstance(reply, list):
+        # Some providers return the content as a list of parts.
+        reply = "\n".join(part.get("text", "") if isinstance(part, dict) else str(part) for part in reply)
+    elif not isinstance(reply, str):
+        reply = str(reply)
+    lines = [line for line in reply.splitlines() if line.strip()]
+    if lines and (trailing := _TRAILING_VERDICT.match(lines[-1])):
+        return trailing.group(1).lower() == "yes"
+    return _YES_VERDICT.match(reply) is not None
 
 
 class LLMDocumentRankerInputSchema(BaseModel):
@@ -202,7 +225,7 @@ class LLMDocumentRanker(Node):
         with ContextAwareThreadPoolExecutor() as executor:
             llm_results = list(
                 executor.map(
-                    lambda input_data: self.call_llm(input_data, prompt, config, **run_kwargs),
+                    lambda input_data: self._judge_document(input_data, prompt, config, **run_kwargs),
                     inputs,
                 )
             )
@@ -210,17 +233,27 @@ class LLMDocumentRanker(Node):
         logger.debug(
             f"Node {self.name} - {self.id}: LLM processed {len(llm_results)} documents"
         )
+        if llm_results and all(result is None for result in llm_results):
+            raise ValueError("LLMDocumentRanker LLM execution failed for every document")
 
         selected_documents = []
 
         for result, document in zip(llm_results, documents):
-            if result == "Yes":
+            if result and _is_yes_verdict(result):
                 selected_documents.append(document)
 
         logger.debug(
             f"Node {self.name} - {self.id}: LLM selected {len(selected_documents)} documents for context"
         )
         return selected_documents[: self.top_k]
+
+    def _judge_document(self, input_data, prompt, config, **run_kwargs) -> str | None:
+        """Return the LLM's reply for one passage, or None when its call failed, so one failure drops one passage."""
+        try:
+            return self.call_llm(input_data, prompt, config, **run_kwargs)
+        except ValueError as e:
+            logger.warning(f"Node {self.name} - {self.id}: passage not selected, its LLM call failed: {e}")
+            return None
 
     def call_llm(self, input_data, prompt, config, **run_kwargs):
         """
@@ -255,6 +288,8 @@ class LLMDocumentRanker(Node):
             **run_kwargs,
         )
         self._run_depends = [NodeDependency(node=self.llm).to_dict(for_tracing=True)]
+        if llm_result.status == RunnableStatus.CANCELED:
+            raise CanceledException()
         if llm_result.status != RunnableStatus.SUCCESS:
             logger.error(f"Node {self.name} - {self.id}: LLM execution failed: {llm_result.error.to_dict()}")
             raise ValueError("LLMDocumentRanker LLM execution failed")

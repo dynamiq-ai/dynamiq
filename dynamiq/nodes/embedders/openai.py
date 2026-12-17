@@ -64,6 +64,7 @@ class OpenAIDocumentEmbedder(DocumentEmbedder):
                 model=self.model,
                 dimensions=self.dimensions,
                 client=self.client,
+                **self.document_text_params,
             )
 
 

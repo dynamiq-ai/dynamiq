@@ -77,7 +77,7 @@ def test_node_caching(
             run.type == RunType.NODE
             and run.metadata["node"]["group"] == NodeGroup.LLMS.value
         ):
-            assert not run.metadata["is_output_from_cache"]
+            assert not run.metadata.get("is_output_from_cache", False)
             assert (
                 len(
                     mock_redis.keys(f"{cache_namespace}:{run.metadata['node']['id']}:*")
@@ -112,5 +112,5 @@ def test_node_caching(
             run.type == RunType.NODE
             and run.metadata["node"]["group"] == NodeGroup.LLMS.value
         ):
-            assert bool(run.metadata["is_output_from_cache"]) is is_output_from_cache
+            assert run.metadata.get("is_output_from_cache", False) is is_output_from_cache
             assert len(mock_redis.keys(f"{cache_namespace}:{run.metadata['node']['id']}:*")) == node_redis_keys

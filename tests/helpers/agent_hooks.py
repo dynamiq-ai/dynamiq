@@ -153,6 +153,7 @@ class Recorder:
 
     def __init__(self):
         self.prompts: list[list[Message]] = []
+        self.schemas: list[dict[str, Any]] = []  # tool and response format schemas sent with each prompt
 
     @property
     def calls(self) -> int:
@@ -175,6 +176,7 @@ def scripted(agent: Agent, mode: InferenceMode, steps: list[tuple]):
             index = counter["n"]
             counter["n"] += 1
             recorder.prompts.append(list(kwargs["prompt"].messages))
+            recorder.schemas.append({"tools": kwargs.get("tools"), "response_format": kwargs.get("response_format")})
         step = steps[min(index, len(steps) - 1)]
         result = MagicMock(spec=RunnableResult)
         result.status = RunnableStatus.SUCCESS

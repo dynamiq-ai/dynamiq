@@ -9,15 +9,17 @@ from unittest.mock import MagicMock
 
 import pytest
 import yaml
-from google.api_core.exceptions import BadRequest
+from google.api_core.exceptions import BadRequest, Unauthorized
+from google.auth.exceptions import RefreshError
 from google.cloud import bigquery
 from google.cloud.bigquery import ScalarQueryParameter, SchemaField
 from google.cloud.bigquery.table import Row
 
 from dynamiq import Workflow
-from dynamiq.connections import BigQuery, PostgreSQL
+from dynamiq.connections import BigQuery, BigQueryOAuth2, PostgreSQL
 from dynamiq.flows import Flow
 from dynamiq.nodes.tools.sql_executor import (
+    _RELEASED_DESCRIPTIONS,
     BIGQUERY_DEFAULT_MAXIMUM_BYTES_BILLED,
     DESCRIPTION_BIGQUERY,
     DESCRIPTION_BIGQUERY_WRITES_ALLOWED,
@@ -82,6 +84,14 @@ def connection():
             "token_uri": "https://oauth2.googleapis.com/token",
         },
     )
+
+
+@pytest.mark.parametrize("writes_allowed", [False, True])
+@pytest.mark.parametrize("released", _RELEASED_DESCRIPTIONS)
+def test_a_description_saved_by_a_released_version_gives_way_to_this_ones(client, connection, released, writes_allowed):
+    tool = SQLExecutor(connection=connection, writes_allowed=writes_allowed, description=released)
+
+    assert tool.description == (DESCRIPTION_BIGQUERY_WRITES_ALLOWED if writes_allowed else DESCRIPTION_BIGQUERY)
 
 
 def test_a_select_runs_with_the_default_limits(client, connection):
@@ -384,6 +394,38 @@ def test_an_agent_gets_bigquery_s_own_error_message(client, connection):
     assert result.error.recoverable
 
 
+@pytest.mark.parametrize(
+    "error",
+    [
+        Unauthorized("Request had invalid authentication credentials."),
+        RefreshError("invalid_grant: Invalid JWT Signature."),
+    ],
+)
+def test_an_agent_hears_to_stop_when_google_refuses_the_key(client, connection, error):
+    client.query.side_effect = error
+
+    result = SQLExecutor(connection=connection).run({"query": QUERY})
+
+    assert result.error.message == (
+        "BigQuery: Google refused this connection's service account key, which may have been deleted or disabled, so "
+        "every query would fail. Tell the person to connect BigQuery again with a working key."
+    )
+    assert result.error.recoverable
+
+
+def test_an_agent_hears_to_stop_when_google_refuses_the_sign_in(client):
+    client.query.side_effect = Unauthorized("Request had invalid authentication credentials.")
+    connection = BigQueryOAuth2(project="analytics-prod", access_token="ya29.expired")
+
+    result = SQLExecutor(connection=connection).run({"query": QUERY})
+
+    assert result.error.message == (
+        "BigQuery: Google refused the sign-in this connection uses, which has expired or was revoked, so every query "
+        "would fail now. Tell the person; if their next request is refused too, they connect BigQuery again."
+    )
+    assert result.error.recoverable
+
+
 def test_queries_on_a_shared_client_run_at_once(client, connection):
     """The BigQuery client is thread-safe, so it does not take the lock that DB-API connections need."""
     job = answer(client)
@@ -477,3 +519,143 @@ def test_yaml_roundtrip(client, connection, tmp_path):
     assert roundtrip_node.query_timeout_seconds == 30
     assert roundtrip_node.writes_allowed is True
     assert roundtrip_node.description == DESCRIPTION_BIGQUERY_WRITES_ALLOWED
+
+
+IDS = "SELECT id FROM `shop.sales.orders`"
+ID_SCHEMA = [SchemaField("id", "INTEGER")]
+
+
+class Pages:
+    """What job.result(page_size=...) returns: the result's schema and total, and its rows a page at a time."""
+
+    def __init__(self, pages, schema, total_rows, served, before_page):
+        self.schema = schema
+        self.total_rows = total_rows
+        self._pages = pages
+        self._served = served
+        self._before_page = before_page
+
+    @property
+    def pages(self):
+        if not self.schema:
+            raise RuntimeError("a result without a schema has no pages: reading them asks the API for nothing")
+        return self._serve()
+
+    def _serve(self):
+        for index, page in enumerate(self._pages):
+            if self._before_page:
+                self._before_page(index)
+            self._served.append(len(page))
+            yield page
+
+
+def answer_in_pages(client, records, *, schema=ID_SCHEMA, statement_type="SELECT", before_page=None):
+    """Make the client answer the dry run, and the query with its rows in pages of the size the tool asks for.
+    Returns the size of each page served."""
+    rows = make_rows(schema, records)
+    dry_run = MagicMock(statement_type=statement_type, total_bytes_processed=2048)
+    job = MagicMock(job_id="job-1")
+    served = []
+
+    def result(timeout=None, page_size=None, max_results=None):
+        kept = rows[:max_results]
+        size = page_size or max(len(kept), 1)
+        pages = [kept[start : start + size] for start in range(0, len(kept), size)]
+        return Pages(pages, schema, len(rows), served, before_page)
+
+    job.result.side_effect = result
+    client.query.side_effect = lambda query, job_config=None, **kwargs: dry_run if job_config.dry_run else job
+    return served
+
+
+def file_text(result):
+    assert result.status == RunnableStatus.SUCCESS, result.error
+    files = result.output.get("files") or []
+    assert len(files) == 1, result.output
+    with files[0].open() as handle:
+        return handle.read().decode()
+
+
+def test_a_result_written_to_a_file_holds_every_row_in_pages_of_100_000(client, connection):
+    served = answer_in_pages(client, [(number,) for number in range(1, 100_002)])
+    tool = SQLExecutor(connection=connection, max_rows=5)
+
+    result = tool.run({"query": IDS, "output_file": "ids.jsonl"})
+
+    lines = file_text(result).splitlines()
+    assert (len(lines), lines[0], lines[-1]) == (100_001, '{"id":1}', '{"id":100001}')
+    assert result.output["content"].split("\n")[0] == "Wrote 100,001 rows (1.2 MiB) as JSON Lines."
+    # Each page is a request of its own, so BigQuery reads larger pages than the other engines.
+    assert served == [100_000, 1]
+
+
+@pytest.mark.parametrize("query_timeout_seconds", [60, 900])
+def test_reading_the_pages_stops_at_a_deadline_of_its_own(client, connection, mocker, tmp_path, query_timeout_seconds):
+    mocker.patch("dynamiq.utils.files._folder", str(tmp_path.resolve()))
+    answer_in_pages(client, [(number,) for number in range(1, 100_002)])
+    # The clock is read as the pages start, then after each page but the last.
+    mocker.patch("dynamiq.nodes.tools.sql_executor.monotonic", side_effect=[0, 601], create=True)
+    tool = SQLExecutor(connection=connection, query_timeout_seconds=query_timeout_seconds)
+
+    result = tool.run({"query": IDS, "output_file": "ids.jsonl"})
+
+    assert result.status == RunnableStatus.FAILURE
+    assert (result.error.recoverable, result.error.message) == (
+        True,
+        "Stopped writing the file after 100,000 of 100,001 rows (1.2 MiB): writing a result may take at most 600 "
+        "seconds, so no file was saved. Aggregate in SQL or narrow the query: filter the rows or select fewer "
+        "columns.",
+    )
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_reading_the_pages_may_take_600_seconds_whatever_the_query_s_timeout(client, connection, mocker):
+    answer_in_pages(client, [(number,) for number in range(1, 100_002)])
+    mocker.patch("dynamiq.nodes.tools.sql_executor.monotonic", side_effect=[0, 600], create=True)
+    tool = SQLExecutor(connection=connection, query_timeout_seconds=60)
+
+    result = tool.run({"query": IDS, "output_file": "ids.jsonl"})
+
+    assert len(file_text(result).splitlines()) == 100_001
+
+
+def test_a_result_larger_than_the_file_may_hold_says_how_many_rows_fit(client, connection, mocker, tmp_path):
+    mocker.patch("dynamiq.utils.files._folder", str(tmp_path.resolve()))
+    answer_in_pages(client, [(number,) for number in range(1, 6)])
+    tool = SQLExecutor(connection=connection, output_file_max_bytes=30)
+
+    result = tool.run({"query": IDS, "output_file": "ids.jsonl"})
+
+    assert result.status == RunnableStatus.FAILURE
+    assert (result.error.recoverable, result.error.message) == (
+        True,
+        "Stopped writing the file after 3 of 5 rows (27 bytes): a result file holds at most 30 bytes, so no file was "
+        "saved. Aggregate in SQL or narrow the query: filter the rows or select fewer columns.",
+    )
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_a_statement_that_returns_no_rows_writes_no_file(client, connection):
+    query = "UPDATE `shop.sales.orders` SET status = 'paid' WHERE TRUE"
+    answer_in_pages(client, [], schema=[], statement_type="UPDATE")
+    tool = SQLExecutor(connection=connection, writes_allowed=True)
+
+    result = tool.run({"query": query, "output_file": "out.jsonl"})
+
+    assert result.status == RunnableStatus.SUCCESS, result.error
+    assert result.output == {
+        "content": f'Query "{query}" executed successfully. It returns no rows, so no file was written.'
+    }
+
+
+def test_a_run_cancelled_between_pages_ends_cancelled(client, connection):
+    config = RunnableConfig()
+    answer_in_pages(
+        client,
+        [(number,) for number in range(1, 100_002)],
+        before_page=lambda index: index and config.cancellation.token.cancel(),
+    )
+
+    result = SQLExecutor(connection=connection).run({"query": IDS, "output_file": "ids.jsonl"}, config)
+
+    assert result.status == RunnableStatus.CANCELED

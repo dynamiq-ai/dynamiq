@@ -55,7 +55,7 @@ class DynamiqTracingClient(BaseTracingClient):
                 option=orjson.OPT_NON_STR_KEYS,
             )
             response = requests.post(  # nosec
-                urljoin(self.base_url, "/v1/traces"),
+                urljoin(self.base_url.rstrip("/") + "/", "v1/traces"),
                 data=trace_data,
                 headers={
                     "Content-Type": "application/json",
