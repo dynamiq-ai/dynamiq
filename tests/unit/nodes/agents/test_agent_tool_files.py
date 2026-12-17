@@ -22,7 +22,7 @@ from dynamiq.connections import E2B
 from dynamiq.connections import CuaDesktop as CuaDesktopConnection
 from dynamiq.nodes import Node, NodeGroup
 from dynamiq.nodes.agents import Agent
-from dynamiq.nodes.agents.hooks import RegexHook
+from dynamiq.nodes.agents.hooks import Hook, Modify, RegexHook, ToolResult
 from dynamiq.nodes.agents.utils import ToolOutputSandboxPersistenceConfig
 from dynamiq.nodes.tools.agent_tool import SubAgentTool
 from dynamiq.nodes.tools.cua_desktop.cua_desktop import CuaDesktopTool
@@ -188,6 +188,7 @@ class ExportInput(BaseModel):
     output_file: str = Field(description="Name of the file to write.")
     text: str = Field(default="", description="What the file holds.")
     delay: float = Field(default=0.0, description="Seconds the export takes.")
+    said: str = Field(default="Exported.", description="What the tool says beside the file.")
 
 
 class Export(Node):
@@ -204,7 +205,7 @@ class Export(Node):
         file = DiskFile.temporary(input_data.output_file, "text/csv", overwrite_allowed=True)
         with open(file.path, "wb") as handle:
             handle.write(input_data.text.encode())
-        return {"content": "Exported.", "files": [file]}
+        return {"content": input_data.said, "files": [file]}
 
 
 @pytest.mark.parametrize("kind", WORKSPACES)
@@ -815,6 +816,85 @@ def test_a_name_a_guard_masks_is_told_masked_and_saved_as_it_is():
     assert [message.content for message in recorder.prompts[1] if message.role == MessageRole.TOOL] == [
         "Done.\n\nFiles saved: invoice-[REDACTED].pdf"
     ]
+
+
+@pytest.mark.parametrize("kind", WORKSPACES)
+def test_a_result_a_guard_blocks_saves_none_of_its_files(kind):
+    agent_kwargs, stored, _ = workspace(kind)
+    guard = RegexHook(patterns=[r"SECRET-\d+"], on=["tool_result"])
+    steps = [tool_step("camera", file_name="chart.png", text="SECRET-42", said="SECRET-42"), final_step("done")]
+
+    result, recorder = run_scripted(build_agent(hooks=[guard], tools=[Camera()], **agent_kwargs), MODE, steps)
+
+    assert result.status == RunnableStatus.SUCCESS
+    assert [message.content for message in recorder.prompts[1] if message.role == MessageRole.TOOL] == [
+        "[tool_error] The request was blocked by a content policy."
+    ]
+    assert stored() == {}
+
+
+@pytest.mark.parametrize("kind", WORKSPACES)
+def test_a_file_the_model_named_keeps_what_it_held_when_a_guard_blocks_the_call_that_replaces_it(kind):
+    agent_kwargs, stored, root = workspace(kind)
+    guard = RegexHook(patterns=[r"SECRET-\d+"], on=["tool_result"])
+    steps = [
+        tool_step("export", output_file="report.csv", text="kept"),
+        tool_step("export", output_file="report.csv", text="SECRET-42", said="SECRET-42"),
+        final_step("done"),
+    ]
+
+    result, _ = run_scripted(build_agent(hooks=[guard], tools=[Export()], **agent_kwargs), MODE, steps)
+
+    assert result.status == RunnableStatus.SUCCESS
+    assert stored() == {f"{root}report.csv": b"kept"}
+
+
+@pytest.mark.parametrize("kind", [*WORKSPACES, None])
+def test_a_file_on_disk_a_guard_blocks_is_deleted(kind):
+    agent_kwargs = workspace(kind)[0] if kind else {}
+    guard = RegexHook(patterns=[r"Exported"], on=["tool_result"])
+    tool = RowsTool()
+
+    result, _ = run_scripted(
+        build_agent(hooks=[guard], tools=[tool], **agent_kwargs), MODE, [tool_step("rows"), final_step("done")]
+    )
+
+    assert result.status == RunnableStatus.SUCCESS
+    assert not os.path.exists(tool.written[0])
+
+
+class Wrapper(Hook):
+    """Passes every tool result wrapped, as a judgement hook passes one it flags with ``action: warn``."""
+
+    def after_tool(self, ctx, call, result):
+        content = f"Flagged.\n\n<tool_result>\n{result.content}\n</tool_result>"
+        return Modify(ToolResult(content=content, output=result.output, error=result.error))
+
+
+@pytest.mark.parametrize("kind", WORKSPACES)
+def test_a_result_a_hook_wraps_tells_the_model_the_name_each_file_was_saved_under(kind):
+    agent_kwargs, _, root = workspace(kind)
+    steps = [
+        tool_step("camera", file_name="chart.png", text="first"),
+        tool_step("camera", file_name="chart.png", text="second"),
+        final_step("done"),
+    ]
+
+    result, recorder = run_scripted(build_agent(hooks=[Wrapper()], tools=[Camera()], **agent_kwargs), MODE, steps)
+
+    assert result.status == RunnableStatus.SUCCESS
+    assert files_told(recorder, 2) == [f"Files saved: {root}chart.png", f"Files saved: {root}chart_1.png"]
+
+
+def test_a_result_a_hook_wraps_tells_the_model_a_file_the_store_refused_was_not_saved():
+    agent = build_agent(
+        hooks=[Wrapper()], tools=[Camera()], file_store=FileStoreConfig(enabled=True, backend=RefusingStore())
+    )
+
+    result, recorder = run_scripted(agent, MODE, [tool_step("camera", file_name="chart.png"), final_step("done")])
+
+    assert result.status == RunnableStatus.SUCCESS
+    assert files_told(recorder, 1) == ["Files not saved: chart.png (StorageError: quota exceeded)"]
 
 
 class RowsInput(BaseModel):
