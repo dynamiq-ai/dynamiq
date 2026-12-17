@@ -738,9 +738,14 @@ class BaseLLM(ConnectionNode):
         Returns:
             dict: A dictionary containing the generated content and tool calls if present.
         """
-        content = response.choices[0].message.content
+        message = response.choices[0].message
+        content = message.content
+        if not content:
+            refusal = getattr(message, "refusal", None)
+            if isinstance(refusal, str) and refusal:
+                content = refusal
         result = {"content": content}
-        if tool_calls := response.choices[0].message.tool_calls:
+        if tool_calls := message.tool_calls:
             tool_calls_parsed = []
             for tc in tool_calls:
                 call = tc.model_dump()
