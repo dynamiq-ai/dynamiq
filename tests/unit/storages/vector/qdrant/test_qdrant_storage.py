@@ -241,6 +241,14 @@ def test_delete_all_documents_restores_payload_indexes(mock_qdrant_client):
     mock_qdrant_client.create_payload_index.assert_called_once()
 
 
+def test_delete_all_documents_does_not_copy_init_from(mock_qdrant_client):
+    store = QdrantVectorStore(client=mock_qdrant_client, init_from={"collection": "source"})
+
+    store.delete_documents(delete_all=True)
+
+    assert "init_from" not in mock_qdrant_client.create_collection.call_args.kwargs
+
+
 FILE_IDS = {
     "a": "report-2024",
     "b": "report-2024-v2",

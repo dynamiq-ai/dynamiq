@@ -481,6 +481,7 @@ class QdrantVectorStore(BaseVectorStore, DryRunMixin):
                 use_sparse_embeddings=self.use_sparse_embeddings,
                 sparse_idf=self.sparse_idf,
                 delete_existing=False,
+                copy_init_from=False,
             )
             self._create_payload_index(self.index_name, self.payload_fields_to_index)
         elif document_ids:
@@ -1096,6 +1097,7 @@ class QdrantVectorStore(BaseVectorStore, DryRunMixin):
         use_sparse_embeddings: bool | None = None,
         sparse_idf: bool = False,
         delete_existing: bool = True,
+        copy_init_from: bool = True,
     ) -> bool:
         """Recreates the Qdrant collection with the specified parameters.
 
@@ -1109,6 +1111,7 @@ class QdrantVectorStore(BaseVectorStore, DryRunMixin):
                 for BM42.
             delete_existing: Whether to delete the collection first if it exists. When False, a collection that
                 another writer created in the meantime is kept.
+            copy_init_from: Whether to fill the new collection from `init_from`. False leaves it empty.
 
         Returns:
             bool: Whether this call created the collection.
@@ -1155,7 +1158,7 @@ class QdrantVectorStore(BaseVectorStore, DryRunMixin):
                 wal_config=self.wal_config,
                 quantization_config=self.quantization_config,
                 # qdrant-client 1.16 rejects init_from, so it is only sent when set.
-                **({"init_from": self.init_from} if self.init_from is not None else {}),
+                **({"init_from": self.init_from} if copy_init_from and self.init_from is not None else {}),
             )
         except UnexpectedResponse as exc:
             if getattr(exc, "status_code", None) == 404:
