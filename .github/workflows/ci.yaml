@@ -6,7 +6,8 @@ on:
       - main
   pull_request:
     branches:
-      - '*'
+      # '*' does not match a '/', so a PR whose base is a branch like feat/x would skip most jobs.
+      - '**'
 
 jobs:
   build:
