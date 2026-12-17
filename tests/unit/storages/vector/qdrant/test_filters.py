@@ -1,4 +1,5 @@
 import pytest
+from qdrant_client import QdrantClient
 from qdrant_client.http import models
 
 from dynamiq.storages.vector.exceptions import VectorStoreFilterException as FilterError
@@ -87,8 +88,8 @@ def test_build_in_condition():
     result = _build_in_condition("metadata.field", ["value1", "value2"])
     expected = models.Filter(
         should=[
-            models.FieldCondition(key="metadata.field", match=models.MatchText(text="value1")),
-            models.FieldCondition(key="metadata.field", match=models.MatchText(text="value2")),
+            models.FieldCondition(key="metadata.field", match=models.MatchValue(value="value1")),
+            models.FieldCondition(key="metadata.field", match=models.MatchValue(value="value2")),
         ]
     )
     assert result.model_dump() == expected.model_dump()
@@ -115,7 +116,7 @@ def test_convert_filters_to_qdrant_with_contains_any():
 def test_build_ne_condition():
     result = _build_ne_condition("metadata.field", "value")
     expected = models.Filter(
-        must_not=[models.FieldCondition(key="metadata.field", match=models.MatchText(text="value"))]
+        must_not=[models.FieldCondition(key="metadata.field", match=models.MatchValue(value="value"))]
     )
     assert result.model_dump() == expected.model_dump()
 
@@ -249,3 +250,24 @@ def test_convert_filters_to_qdrant_keeps_every_top_level_comparison():
 
     assert result.must[1] == _cond("b")
     assert result.must[0].must_not[0].key == "metadata.a"
+
+
+@pytest.mark.parametrize(
+    ("filters", "expected"),
+    [
+        ({"field": "topic", "operator": "in", "value": []}, 0),
+        ({"field": "topic", "operator": "not in", "value": []}, 3),
+        ({"topic": []}, 0),
+    ],
+    ids=["in-nothing", "not-in-nothing", "pair-with-empty-list"],
+)
+def test_empty_value_list_matches_no_point_for_in_and_every_point_for_not_in(filters, expected):
+    # Qdrant reads an empty "should" as no constraint, so a delete by such a filter would empty the collection.
+    client = QdrantClient(":memory:")
+    client.create_collection("docs", vectors_config=models.VectorParams(size=2, distance=models.Distance.COSINE))
+    client.upsert(
+        "docs",
+        [models.PointStruct(id=i, vector=[0.1, 0.2], payload={"topic": t}) for i, t in enumerate(["a", "b", "c"])],
+    )
+
+    assert client.count("docs", count_filter=convert_filters_to_qdrant(filters), exact=True).count == expected

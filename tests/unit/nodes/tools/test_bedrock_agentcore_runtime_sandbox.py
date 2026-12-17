@@ -385,3 +385,11 @@ def test_close_swallows_stop_errors():
     sandbox.close.side_effect = RuntimeError("already gone")
 
     tool.close()
+
+
+def test_execute_shell_command_returns_stderr_of_a_successful_command():
+    tool = make_tool()
+    sandbox = make_sandbox_mock()
+    sandbox.run_command_shell.return_value = shell_ok(stderr="warning")
+
+    assert tool._execute_shell_command("make", sandbox) == "[stderr] warning"

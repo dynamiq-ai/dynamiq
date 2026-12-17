@@ -203,3 +203,20 @@ def test_yaml_roundtrip(tmp_path):
         "filters": {"allowed_principals": {"$intersects": ["group:a"]}},  # locked filters survived
     }
     assert result == {"content": "hit", "documents": [{"id": "e1"}]}
+
+
+def test_input_filters_narrow_the_configured_filters_instead_of_replacing_them(connection):
+    configured = {"field": "team", "operator": "contains_any", "value": ["a"]}
+    node = DynamiqKnowledgebaseGraphSearch(connection=connection, knowledgebase_id="kb-123", filters=configured)
+    node.client = MagicMock()
+    node.client.request.return_value = _mock_response({"content": ""})
+
+    node.execute(
+        DynamiqKnowledgebaseGraphSearchInputSchema(query="q", filters={"source": "wiki"}),
+        RunnableConfig(callbacks=[]),
+    )
+
+    assert node.client.request.call_args.kwargs["json"]["filters"] == {
+        "operator": "AND",
+        "conditions": [configured, {"field": "source", "operator": "==", "value": "wiki"}],
+    }

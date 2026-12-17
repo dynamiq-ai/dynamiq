@@ -214,6 +214,67 @@ def test_cypher_executor_rejects_write_when_disallowed(cypher_executor_factory, 
         executor.execute(input_data, runnable_config)
 
 
+@pytest.mark.parametrize(
+    "query",
+    [
+        "CALL apoc.cypher.doIt('CRE' + 'ATE (n:Test) RETURN n', {})",
+        "CALL apoc.periodic.iterate('MATCH (n) RETURN n', 'DETA' + 'CH DEL' + 'ETE n', {})",
+        "CALL apoc.do.when(true, 'CRE' + 'ATE (n)', '', {})",
+        "RETURN apoc.cypher.runFirstColumnSingle('MATCH (n) RETURN count(n)', {})",
+        "MATCH (a), (b) CALL apoc.refactor.mergeNodes([a, b]) YIELD node RETURN node",
+        "CALL db.index.fulltext.createNodeIndex('idx', ['Person'], ['name'])",
+        "CALL `apoc`.`create`.`addLabels`(n, ['Admin'])",
+        "CALL apoc.nodes.delete([1], 10)",
+        "CALL neptune.algo.pageRank.mutate({writeProperty: 'rank'})",
+    ],
+)
+def test_cypher_executor_rejects_procedure_write_when_disallowed(query, cypher_executor_factory, runnable_config):
+    mock_store = MagicMock()
+    executor = cypher_executor_factory(mock_store)
+
+    input_data = CypherInputSchema(query=query, writes_allowed=False)
+
+    with pytest.raises(ToolExecutionException, match="writes_allowed is false"):
+        executor.execute(input_data, runnable_config)
+    mock_store.run_cypher.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        "CALL db.labels() YIELD label RETURN label",
+        "CALL db.index.fulltext.queryNodes('idx', 'Ada') YIELD node RETURN node",
+        "MATCH (n:Dataset) RETURN n.offset AS result SKIP 10",
+    ],
+)
+def test_cypher_executor_allows_read_queries_when_writes_disallowed(query, cypher_executor_factory, runnable_config):
+    mock_store = MagicMock()
+    mock_store.run_cypher.return_value = (
+        [],
+        SimpleNamespace(query=query, counters=None, result_available_after=0),
+        [],
+    )
+    executor = cypher_executor_factory(mock_store)
+
+    executor.execute(CypherInputSchema(query=query, writes_allowed=False, routing="w"), runnable_config)
+
+    assert mock_store.run_cypher.call_args.kwargs["routing"] == "r"
+
+
+def test_cypher_executor_keeps_routing_when_writes_allowed(cypher_executor_factory, runnable_config):
+    mock_store = MagicMock()
+    mock_store.run_cypher.return_value = (
+        [],
+        SimpleNamespace(query="CREATE (n)", counters=None, result_available_after=0),
+        [],
+    )
+    executor = cypher_executor_factory(mock_store)
+
+    executor.execute(CypherInputSchema(query="CREATE (n:Person)", routing="w"), runnable_config)
+
+    assert mock_store.run_cypher.call_args.kwargs["routing"] == "w"
+
+
 def test_cypher_executor_requires_query_in_execute_mode():
     with pytest.raises(ValidationError):
         CypherInputSchema(mode="execute")
