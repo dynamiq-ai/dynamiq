@@ -121,7 +121,7 @@ def test_convert_filters_to_query_supports_not_group():
     where_clause, params = _convert_filters_to_query(filters)
     assert (
         where_clause.as_string(None)
-        == " WHERE (NOT ((metadata->>'status')::text = %s AND (metadata->>'lang')::text = %s))"
+        == " WHERE (((metadata->>'status')::text = %s AND (metadata->>'lang')::text = %s) IS NOT TRUE)"
     )
     assert params == ("x", "en")
 
@@ -135,7 +135,9 @@ def test_convert_filters_to_query_not_nested_inside_and():
         ],
     }
     where_clause, params = _convert_filters_to_query(filters)
-    assert "AND (NOT ((metadata->>'status')::text = %s))" in where_clause.as_string(None)
+    assert where_clause.as_string(None) == (
+        " WHERE ((metadata->>'file_id')::text = %s AND (((metadata->>'status')::text = %s) IS NOT TRUE))"
+    )
     assert params == ("a", "x")
 
 

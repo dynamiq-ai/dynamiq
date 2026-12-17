@@ -127,7 +127,9 @@ def _parse_logical_condition(condition: dict[str, Any]) -> tuple[str, list[Any]]
     elif operator == "OR":
         sql_query = f"({' OR '.join(query_parts)})"
     elif operator == "NOT":
-        sql_query = f"(NOT ({' AND '.join(query_parts)}))"
+        # IS NOT TRUE, not NOT: a row whose field is missing makes the group NULL, and NOT NULL would drop it, unlike
+        # `!=` and `not in` here, which keep such rows.
+        sql_query = f"(({' AND '.join(query_parts)}) IS NOT TRUE)"
     else:
         msg = f"Unknown logical operator '{operator}'"
         raise VectorStoreFilterException(msg)
