@@ -6,7 +6,7 @@ import time
 import zipfile
 from enum import Enum
 from typing import Any, ClassVar, Coroutine, Literal
-from urllib.parse import urlparse
+from urllib.parse import parse_qsl, quote, urlparse, urlsplit
 
 import httpx
 from browserbase import AsyncBrowserbase
@@ -375,9 +375,23 @@ class Stagehand(ConnectionNode):
         return isinstance(getattr(self, "connection", None), ExistingChromium)
 
     def _browser_error_detail(self, error: Exception) -> str:
-        if self._is_existing_chromium_connection():
+        detail = str(error)
+        if not self._is_existing_chromium_connection():
+            return detail
+        # The operator's endpoint and the token in its query string stay out of what the agent and the logs see. The
+        # rest of the message stays, since it is what the agent needs to recover, such as an element that is missing.
+        try:
+            endpoint = self._cdp_url or self.connection.get_cdp_url()
+        except ValueError:
             return type(error).__name__
-        return str(error)
+        parts = urlsplit(endpoint)
+        replacements = {endpoint: "<cdp-url>", parts._replace(query="").geturl(): "<cdp-url>"}
+        for value in [parts.query, *(value for _, value in parse_qsl(parts.query))]:
+            if value:
+                replacements[value] = replacements[quote(value, safe="")] = "<redacted>"
+        for secret in sorted(replacements, key=len, reverse=True):
+            detail = detail.replace(secret, replacements[secret])
+        return detail or type(error).__name__
 
     def _uses_local_stagehand_server(self) -> bool:
         """Drive the configured browser over CDP using Stagehand's bundled local server."""

@@ -190,7 +190,21 @@ class TestExistingChromium:
             await tool._init_client()
 
         assert "private-fixture" not in "".join(traceback.format_exception(exc.value))
+        assert "Browser rejected <cdp-url>" in str(exc.value)
         assert tool._cdp_url is None
+
+    def test_error_detail_keeps_the_message_and_hides_the_endpoint(self, monkeypatch):
+        endpoint = "wss://chrome.example.test/devtools/browser/id?token=private/fixture"
+        monkeypatch.setenv("DYNAMIQ_STAGEHAND_CDP_URL", endpoint)
+        tool = bare_stagehand(connection=ExistingChromium(cdp_url_env="DYNAMIQ_STAGEHAND_CDP_URL"))
+        error = RuntimeError(
+            "No element matches 'Submit' on wss://chrome.example.test/devtools/browser/id "
+            "(token=private%2Ffixture, raw private/fixture)"
+        )
+
+        detail = tool._browser_error_detail(error)
+
+        assert detail == "No element matches 'Submit' on <cdp-url> (token=<redacted>, raw <redacted>)"
 
 
 class TestCallKwargsMapping:
