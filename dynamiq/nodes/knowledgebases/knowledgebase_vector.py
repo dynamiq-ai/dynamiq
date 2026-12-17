@@ -8,6 +8,8 @@ from dynamiq.nodes.agents.exceptions import ToolExecutionException
 from dynamiq.nodes.node import ConnectionNode, ensure_config
 from dynamiq.nodes.types import ActionType
 from dynamiq.runnables import RunnableConfig
+from dynamiq.storages.vector.exceptions import VectorStoreFilterException
+from dynamiq.storages.vector.utils import merge_filters
 from dynamiq.types import Document
 from dynamiq.types.cancellation import check_cancellation
 from dynamiq.utils.logger import logger
@@ -50,7 +52,8 @@ class DynamiqKnowledgebaseVectorSearchInputSchema(BaseModel):
     query: str = Field(..., description="Parameter to provide a query to retrieve documents.")
     filters: dict[str, Any] = Field(
         default_factory=dict,
-        description="Parameter to provide filters to apply for retrieving specific documents.",
+        description="Parameter to provide filters to apply for retrieving specific documents. They are combined "
+        "with AND with the filters configured on the tool, so they can only narrow its scope, never widen it.",
     )
     limit: int | None = Field(default=None, description="Parameter to provide how many documents to retrieve.")
     similarity_threshold: float | None = Field(
@@ -112,8 +115,17 @@ class DynamiqKnowledgebaseVectorSearch(ConnectionNode):
         return f"{self.connection.url.rstrip('/')}/v1/knowledgebases/{self.knowledgebase_id}/vector-search"
 
     def _build_request_kwargs(self, input_data: DynamiqKnowledgebaseVectorSearchInputSchema) -> dict[str, Any]:
-        """Build the kwargs for the search request. Input overrides node-level defaults."""
-        filters = input_data.filters or self.filters
+        """Build the kwargs for the search request.
+
+        Input overrides node-level defaults, except filters: input filters are combined with the configured ones with
+        AND, so a caller can narrow the configured scope but never widen it.
+        """
+        try:
+            filters = merge_filters(self.filters, input_data.filters)
+        except (ValueError, VectorStoreFilterException) as e:
+            raise ToolExecutionException(
+                f"Invalid filters: {e}. Please correct the filters and try again.", recoverable=True
+            ) from e
         limit = input_data.limit if input_data.limit is not None else self.limit
         similarity_threshold = (
             input_data.similarity_threshold

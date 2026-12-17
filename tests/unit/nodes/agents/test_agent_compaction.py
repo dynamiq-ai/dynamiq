@@ -1,17 +1,19 @@
 """Context compaction inside a running agent."""
 
+import json
 from unittest.mock import MagicMock, patch
 
 import pytest
 
+from dynamiq.nodes.agents.prompts.react.instructions import HISTORY_SUMMARIZATION_PROMPT_REPLACE
 from dynamiq.nodes.agents.utils import SummarizationConfig
-from dynamiq.nodes.tools.context_manager import ContextManagerTool
+from dynamiq.nodes.tools.context_manager import MERGE_SUMMARIES_PROMPT, ContextManagerTool
 from dynamiq.nodes.types import InferenceMode
-from dynamiq.prompts import MessageRole
+from dynamiq.prompts import Message, MessageRole
 from dynamiq.runnables import RunnableResult, RunnableStatus
 from dynamiq.runnables.base import RunnableResultError
 from dynamiq.types.streaming import InputStreamingTimeoutError
-from tests.helpers.agent_hooks import SearchTool, build_agent, encode, final_step, parallel_step, tool_step
+from tests.helpers.agent_hooks import SearchTool, build_agent, encode, final_step, make_llm, parallel_step, tool_step
 
 
 def run_function_calling(steps, max_preserved_tokens: int):
@@ -114,7 +116,7 @@ def run_with_summarizer(mode, steps, summary: str, context_window: int | None = 
         result = MagicMock(spec=RunnableResult)
         result.status = RunnableStatus.SUCCESS
         last = str(getattr(kwargs["prompt"].messages[-1], "content", ""))
-        if "summary of the conversation history" in last or "Merge them into a single" in last:
+        if last in (HISTORY_SUMMARIZATION_PROMPT_REPLACE, MERGE_SUMMARIES_PROMPT):
             summaries["calls"] += 1
             result.output = {"content": summary}
             return result
@@ -208,3 +210,112 @@ def test_a_compaction_batched_with_a_final_answer_keeps_the_call_its_replies_ans
 
     assert result.status == RunnableStatus.SUCCESS
     assert orphan_tool_replies(requests[2]) == []
+
+
+def summarizer_input(messages: list[Message], token_limit: int | None = None) -> str:
+    """The text the context manager gives its LLM to summarize ``messages``, in its first summary call."""
+    llm = make_llm()
+    if token_limit is not None:
+        llm.get_token_limit = MagicMock(return_value=token_limit)
+    sent: list[str] = []
+
+    def run(**kwargs):
+        sent.append("\n".join(str(message.content) for message in kwargs["prompt"].messages))
+        result = MagicMock(spec=RunnableResult)
+        result.status = RunnableStatus.SUCCESS
+        result.output = {"content": "summary"}
+        return result
+
+    with patch.object(llm, "run", side_effect=run):
+        result = ContextManagerTool(llm=llm).run(input_data={"messages": messages})
+
+    assert result.status == RunnableStatus.SUCCESS
+    return sent[0]
+
+
+def test_the_summarizer_gets_the_agents_actions_without_its_thoughts():
+    # Claude 5-family models refuse (stop reason `refusal`) to summarize a transcript that carries the agent's step
+    # explanations; on long histories every retry was refused, so compaction dropped the history unsummarized.
+    def call(arguments: dict, name: str = "search") -> list[dict]:
+        return [{"id": "call_1", "type": "function", "function": {"name": name, "arguments": json.dumps(arguments)}}]
+
+    parallel_calls = {
+        "thought": "FC THOUGHT",
+        "tools": [
+            {"name": "search", "input": {"query": "fees"}, "thought": "NESTED THOUGHT"},
+            {"name": "search", "input": {"query": "limits"}, "thought": "NESTED THOUGHT"},
+        ],
+    }
+    messages = [
+        Message(role=MessageRole.USER, content="Find the refund window."),
+        Message(role=MessageRole.ASSISTANT, content="", tool_calls=call({"thought": "FC THOUGHT", "query": "policy"})),
+        Message(role=MessageRole.TOOL, content="Refunds are accepted within 30 days.", tool_call_id="call_1"),
+        Message(role=MessageRole.ASSISTANT, content="", tool_calls=call(parallel_calls, name="run-parallel")),
+        Message(
+            role=MessageRole.ASSISTANT,
+            content="Checking the exchange policy next.\n<output>\n  <thought>PREAMBLE THOUGHT</thought>\n"
+            '  <action>search</action>\n  <action_input>{"query": "store credit"}</action_input>\n</output>',
+        ),
+        Message(
+            role=MessageRole.ASSISTANT,
+            content='Thought: TEXT THOUGHT\nAction: search\nAction Input: {"query": "warranty"}',
+        ),
+        Message(
+            role=MessageRole.ASSISTANT,
+            content="<output><thought>XML THOUGHT</thought><action>search</action>"
+            '<action_input>{"query": "returns"}</action_input></output>',
+        ),
+        Message(
+            role=MessageRole.ASSISTANT,
+            content=json.dumps({"thought": "JSON THOUGHT", "action": "search", "action_input": {"query": "exchange"}}),
+        ),
+        Message(
+            role=MessageRole.ASSISTANT, content='Thought: INLINE THOUGHT. Action: search Action Input: {"q": "inline"}'
+        ),
+        Message(role=MessageRole.ASSISTANT, content=json.dumps({"thought": "kept data", "note": "not a reply"})),
+        Message(
+            role=MessageRole.ASSISTANT, content="Thought: LAST THOUGHT\nOutput Files: /tmp/refunds.csv\nAnswer: Done."
+        ),
+    ]
+    sent = summarizer_input(messages)
+
+    assert "THOUGHT" not in sent
+    kept_values = ("policy", "30 days.", "fees", "limits", "store credit", "warranty", "returns", "exchange", "inline")
+    for kept in (*kept_values, "kept data", "/tmp/refunds.csv"):
+        assert kept in sent
+
+
+def test_a_structured_output_reply_cut_to_fit_the_summarizer_still_loses_its_thought():
+    reply = {"thought": "CUT THOUGHT", "action": "search", "action_input": {"query": "loyalty points " * 400}}
+    sent = summarizer_input([Message(role=MessageRole.ASSISTANT, content=json.dumps(reply))], token_limit=1000)
+
+    assert "[... truncated due to context limit ...]" in sent
+    assert "CUT THOUGHT" not in sent
+    assert '"action": "search"' in sent
+    assert "loyalty points" in sent
+
+
+def test_the_summarizer_keeps_reply_content_that_only_looks_like_a_thought():
+    messages = [
+        Message(role=MessageRole.USER, content="How do I mark the model's notes in the template?"),
+        Message(
+            role=MessageRole.ASSISTANT,
+            content="Thought: Explaining the format.\nAnswer: Wrap each note in <thought>short note</thought> tags.",
+        ),
+        Message(
+            role=MessageRole.ASSISTANT,
+            content="<output><thought>Explaining the tags.</thought>"
+            "<answer>Use <thought>tags</thought> in the template.</answer></output>",
+        ),
+        # A final answer in the caller's response format, which has fields of these names.
+        Message(
+            role=MessageRole.ASSISTANT,
+            content=json.dumps({"action": "buy", "thought": "momentum is strong", "ticker": "ACME"}),
+        ),
+    ]
+    sent = summarizer_input(messages)
+
+    assert "Wrap each note in <thought>short note</thought> tags." in sent
+    assert "Use <thought>tags</thought> in the template." in sent
+    assert "momentum is strong" in sent
+    assert "Explaining" not in sent

@@ -1,12 +1,13 @@
 """Files uploaded to an agent that has neither a sandbox nor a file store of its own."""
 
 import io
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock, PropertyMock, patch
 
 import pytest
 
 from dynamiq.nodes.types import InferenceMode
 from dynamiq.runnables import RunnableResult, RunnableStatus
+from dynamiq.storages.file.base import FileStoreConfig
 from dynamiq.storages.file.in_memory import InMemoryFileStore
 from tests.helpers.agent_hooks import ALL_MODES, SearchTool, build_agent, encode, final_step, run_scripted, tool_step
 
@@ -122,3 +123,29 @@ def test_a_resumed_run_does_not_see_the_files_an_earlier_conversation_uploaded()
     _, recorder = run_scripted(agent, mode, [tool_step("file-list"), final_step("ok")], input_extra={"user_id": "bob"})
 
     assert "salaries.csv" not in recorder.sent_text(1)
+
+
+@pytest.mark.parametrize(
+    "name, data, capability, data_url",
+    [
+        ("logo.png", b"\x89PNG\r\n\x1a\n" + b"\x00" * 24, "is_vision_supported", "data:image/png;base64,"),
+        (
+            "demo.mp4",
+            b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00mp42isom" + b"\x00" * 20,
+            "is_video_input_supported",
+            "data:video/mp4;base64,",
+        ),
+    ],
+)
+def test_uploaded_media_is_both_shown_to_the_model_and_saved_as_a_file(name, data, capability, data_url):
+    store = InMemoryFileStore()
+    agent = build_agent(tools=[SearchTool()], file_store=FileStoreConfig(enabled=True, backend=store))
+
+    with patch.object(type(agent.llm), capability, new_callable=PropertyMock, return_value=True):
+        result, recorder = run_scripted(
+            agent, InferenceMode.FUNCTION_CALLING, [final_step("ok")], input_extra={"files": [upload(name, data)]}
+        )
+
+    assert result.status == RunnableStatus.SUCCESS
+    assert store.retrieve(name) == data
+    assert data_url in recorder.sent_text(0)

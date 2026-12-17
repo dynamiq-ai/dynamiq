@@ -45,6 +45,7 @@ def get_ollama_workflow(
     [
         ("ollama/llama32", "ollama/llama32"),
         ("llama32", "ollama/llama32"),
+        ("ollama_chat/llama32", "ollama_chat/llama32"),
     ],
 )
 def test_workflow_with_ollama_llm(mock_llm_response_text, mock_llm_executor, model, expected_model):

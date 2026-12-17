@@ -989,7 +989,7 @@ class TestReasoningReplay:
         assert result.status == RunnableStatus.SUCCESS, result.error
         calling, summarizing, answering = router.bodies
         assert not any("reasoning_details" in message for message in calling["messages"])
-        assert "Provide a concise summary" in json.dumps(summarizing["messages"])
+        assert "Summarize the conversation above." in json.dumps(summarizing["messages"])
         assert any(
             str(message.get("content")).startswith("Observation: Searched for x.") for message in answering["messages"]
         )

@@ -531,3 +531,11 @@ def test_backward_compatible_imports():
     assert AgentCoreSession is not None
     assert AgentCoreThrottlingError is not None
     assert AgentCoreInvocationResult is not None
+
+
+def test_shell_command_returns_stderr_of_a_successful_command(agentcore_tool, mock_agentcore):
+    mock_agentcore["handlers"]["executeCommand"] = lambda kwargs: make_stream(
+        make_result(stdout="done", stderr="warning")
+    )
+
+    assert agentcore_tool._execute_shell_command("make", agentcore_tool._create_sandbox()) == "done\n[stderr] warning"

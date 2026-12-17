@@ -3,11 +3,12 @@
 import base64
 import mimetypes
 import os
+from collections.abc import Sequence
 from datetime import datetime
 from fnmatch import fnmatchcase
 from io import BytesIO
 from pathlib import Path
-from typing import Any, BinaryIO, Collection
+from typing import Any, BinaryIO
 
 from pydantic import ConfigDict
 
@@ -163,18 +164,20 @@ class InMemoryFileStore(FileStore):
 
         return files_list
 
-    def to_checkpoint_state(self, max_bytes: int, file_paths: Collection[str] | None = None) -> dict[str, Any]:
+    def to_checkpoint_state(self, max_bytes: int, file_paths: Sequence[str] | None = None) -> dict[str, Any]:
         """Return the stored files in a JSON-safe form, for a checkpoint to carry.
 
-        Only the files at ``file_paths`` are taken when it is given. Files are taken in the order
-        they were stored while their contents fit in ``max_bytes``. A file that does not fit is
-        left out with a warning, so the checkpoint stays small enough to save.
+        Only the files at ``file_paths`` are taken when it is given, in its order; otherwise every
+        file, in the order they were stored. Files are taken while their contents fit in
+        ``max_bytes``. A file that does not fit is left out with a warning, so the checkpoint stays
+        small enough to save.
         """
         files: dict[str, dict[str, Any]] = {}
         skipped: list[str] = []
         total = 0
-        for file_path, file_data in self._files.items():
-            if file_paths is not None and file_path not in file_paths:
+        for file_path in self._files if file_paths is None else file_paths:
+            file_data = self._files.get(file_path)
+            if file_data is None:
                 continue
             if total + file_data["size"] > max_bytes:
                 skipped.append(file_path)

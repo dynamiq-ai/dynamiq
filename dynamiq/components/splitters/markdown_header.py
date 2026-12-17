@@ -27,7 +27,7 @@ class MarkdownHeaderSplitterComponent(BaseModel):
     ]
 
     headers_to_split_on: list[tuple[str, str]] | None = None
-    strip_headers: bool = True
+    strip_headers: bool = False
     return_each_line: bool = False
 
     @model_validator(mode="after")
@@ -105,7 +105,12 @@ class MarkdownHeaderSplitterComponent(BaseModel):
                     active_headers.pop(popped_key, None)
                 header_stack.append((level, header_match[1]))
                 active_headers[header_match[1]] = header_match[2]
-                if not self.strip_headers:
+                if self.strip_headers:
+                    continue
+                if self.return_each_line:
+                    # Emitted now: content lines go out as they are read, so a buffered heading would follow them.
+                    chunks.append({"content": line, "metadata": dict(active_headers)})
+                else:
                     current_lines.append(line)
                 continue
 

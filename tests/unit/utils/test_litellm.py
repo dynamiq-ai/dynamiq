@@ -1,3 +1,5 @@
+import sys
+
 import litellm
 import pytest
 
@@ -43,3 +45,12 @@ def test_wrappers_forward_to_litellm(mocker, wrapper, target):
 
     assert getattr(lazy_litellm, wrapper)("test-model", extra=1) == "result"
     forwarded.assert_called_once_with("test-model", extra=1)
+
+
+def test_default_encoding_falls_back_to_tiktoken_when_litellm_moves_its_module(mocker):
+    # None in sys.modules makes the import raise ImportError, as if litellm had moved the module.
+    mocker.patch.dict(sys.modules, {"litellm.litellm_core_utils.default_encoding": None})
+    get_encoding = mocker.patch("tiktoken.get_encoding", return_value="cl100k_base encoding")
+
+    assert lazy_litellm.get_default_encoding() == "cl100k_base encoding"
+    get_encoding.assert_called_once_with("cl100k_base")

@@ -4,6 +4,7 @@ from unittest.mock import MagicMock, patch
 import httpx
 import openai
 import pytest
+from psycopg.conninfo import conninfo_to_dict
 
 from dynamiq.connections.connections import AWS as AWSConnection
 from dynamiq.connections.connections import Dynamiq as DynamiqConnection
@@ -13,6 +14,7 @@ from dynamiq.connections.connections import HTTPMethod
 from dynamiq.connections.connections import Milvus as MilvusConnection
 from dynamiq.connections.connections import MilvusDeploymentType
 from dynamiq.connections.connections import OpenAI as OpenAIConnection
+from dynamiq.connections.connections import PostgreSQL as PostgreSQLConnection
 from dynamiq.connections.connections import Qdrant as QdrantConnection
 from dynamiq.connections.connections import _shared_ssl_context
 from dynamiq.utils.user_agent import USER_AGENT
@@ -340,3 +342,20 @@ async def test_openai_clients_load_the_ca_bundle_once(ca_bundle_loads):
     assert isinstance(async_client, openai.AsyncOpenAI)
     assert (async_client.api_key, str(async_client.base_url)) == ("k", "https://api.openai.test/v1/")
     await async_client.close()
+
+
+@pytest.mark.parametrize("value", ["plain", "p#ss", "p/ss", "p?ss", "p@ss", "p:ss", "p%41ss", "p ss"])
+def test_postgresql_conn_params_keeps_reserved_characters(value):
+    connection = PostgreSQLConnection(
+        host="db.example.test", port=5433, database=f"db-{value}", user=f"user-{value}", password=value
+    )
+
+    params = conninfo_to_dict(connection.conn_params)
+
+    assert params == {
+        "host": "db.example.test",
+        "port": "5433",
+        "dbname": f"db-{value}",
+        "user": f"user-{value}",
+        "password": value,
+    }

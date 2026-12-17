@@ -12,7 +12,7 @@ from dynamiq.nodes import NodeGroup
 from dynamiq.nodes.agents.exceptions import ActionParsingException, ToolExecutionException
 from dynamiq.nodes.agents.utils import FileMappedInput
 from dynamiq.nodes.node import ConnectionNode, ensure_config
-from dynamiq.nodes.tools.utils import sanitize_filename
+from dynamiq.nodes.tools.utils import refuse_missing_files, sanitize_filename
 from dynamiq.runnables import RunnableConfig
 from dynamiq.storages.file.base import FileInfo
 from dynamiq.types.cancellation import check_cancellation
@@ -67,26 +67,32 @@ class RequestPayloadType(str, enum.Enum):
     JSON = "json"
 
 
-def handle_file_upload(input_data: dict[str, str | bytes] | FileMappedInput) -> dict[str, io.BytesIO]:
+def handle_file_upload(input_data: dict[str, str | bytes] | FileMappedInput | None) -> dict[str, io.BytesIO]:
     """
     Handles file uploading and converts all inputs to BytesIO objects.
 
     Args:
         input_data: Dictionary mapping parameter names to file objects to upload or FileMappedInput object.
+            None uploads no file.
 
     Returns:
         dict[str, io.BytesIO]: Dictionary mapping parameter names to BytesIO objects.
 
     Raises:
+        ToolExecutionException: If a name is left that no stored file has.
         ValueError: If invalid file data type is provided.
     """
     files_data = {}
     if isinstance(input_data, FileMappedInput):
         files = input_data.input
         files_map = {getattr(f, "name", f"file_{id(f)}"): f for f in input_data.files}
-    else:
-        files = input_data
+    elif input_data is None or isinstance(input_data, dict):
+        files = input_data or {}
+        # The agent puts each stored file the model names in place of its name, so a name left has no stored file.
+        refuse_missing_files(list(files.values()))
         files_map = {}
+    else:
+        raise ValueError('Map each form field to the file it uploads, e.g. {"file": "report.csv"}.')
 
     for param_name, file in files.items():
         if isinstance(file, bytes):
@@ -136,7 +142,7 @@ class HttpApiCallInputSchema(BaseModel):
         default={},
         description="Parameter to provide files to the request. Maps parameter names to file paths for file uploads. "
         "Provide strings for file IDs from files.",
-        map_from_storage=True,
+        json_schema_extra={"map_from_storage": True, "named_files_only": True},
     )
 
     model_config = ConfigDict(arbitrary_types_allowed=True)
@@ -156,7 +162,7 @@ class HttpApiCallInputSchema(BaseModel):
 
     @field_validator("files", mode="before")
     @classmethod
-    def files_validator(cls, input_data: dict[str, str | bytes] | FileMappedInput):
+    def files_validator(cls, input_data: dict[str, str | bytes] | FileMappedInput | None):
         """Validate and process files."""
         return handle_file_upload(input_data)
 

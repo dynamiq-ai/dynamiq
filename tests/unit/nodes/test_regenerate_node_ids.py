@@ -1,9 +1,12 @@
+from dynamiq.connections import MCPSse, MCPStreamableHTTP
 from dynamiq.flows import Flow
 from dynamiq.nodes import InputTransformer, OutputTransformer
 from dynamiq.nodes.cloning import regenerate_node_ids, reply_waiting_nodes
 from dynamiq.nodes.node import NodeDependency, NodeOutputReference
-from dynamiq.nodes.operators import Choice, ChoiceOption, DecisionTable, Expression, Pass, Rules, SubWorkflow
+from dynamiq.nodes.operators import Choice, ChoiceOption, DecisionTable, Expression, Map, Pass, Rules, SubWorkflow
+from dynamiq.nodes.tools.agent_tool import SubAgentTool
 from dynamiq.nodes.tools.human_feedback import HumanFeedbackAction, HumanFeedbackTool
+from dynamiq.nodes.tools.mcp import MCPServer, MCPTool
 from dynamiq.nodes.types import (
     ChoiceCondition,
     ConditionOperator,
@@ -15,6 +18,26 @@ from dynamiq.nodes.types import (
 )
 from dynamiq.nodes.utils import Input, Output
 from dynamiq.types.feedback import ApprovalConfig
+from tests.helpers.agent_hooks import build_agent
+
+MCP_URL = "https://calendarmcp.example.com/mcp/v1"
+
+
+def mcp_tool(tool_id: str, elicitation_enabled: bool = True, connection=None) -> MCPTool:
+    return MCPTool(
+        id=tool_id,
+        name="create_event",
+        description="Creates a calendar event.",
+        json_input_schema={"type": "object", "properties": {"summary": {"type": "string"}}},
+        connection=connection or MCPStreamableHTTP(url=MCP_URL),
+        elicitation_enabled=elicitation_enabled,
+    )
+
+
+def mcp_server(server_id: str, elicitation_enabled: bool = True, **kwargs) -> MCPServer:
+    return MCPServer(
+        id=server_id, connection=MCPStreamableHTTP(url=MCP_URL), elicitation_enabled=elicitation_enabled, **kwargs
+    )
 
 
 def test_a_node_reachable_twice_gets_one_new_id_and_id_paths_follow_it():
@@ -465,9 +488,7 @@ def test_the_nodes_waiting_for_a_reply_are_the_feedback_tools_and_the_approval_g
 
 def test_the_agents_a_hook_approval_is_asked_under_wait_for_a_reply():
     from dynamiq.nodes.agents.hooks import ALLOW, Hook, ToolPolicyHook
-    from dynamiq.nodes.tools.agent_tool import SubAgentTool
     from dynamiq.types.feedback import FeedbackMethod
-    from tests.helpers.agent_hooks import build_agent
 
     class Screen(Hook):
         """A custom hook acting before tool calls, which may answer with an Ask."""
@@ -498,6 +519,83 @@ def test_the_agents_a_hook_approval_is_asked_under_wait_for_a_reply():
     # An inherited hook asks in every agent beneath the one that has it.
     inheriting = build_agent([asking(inherit=True)], id="parent", tools=[sub_agent(build_agent([], id="helper"))])
     assert waiting(inheriting) == {"parent", "helper"}
+
+
+def test_the_mcp_tools_and_servers_that_ask_the_person_wait_for_a_reply():
+    nodes = [
+        mcp_tool("asks"),
+        mcp_tool("quiet", elicitation_enabled=False),
+        mcp_tool("over-sse", connection=MCPSse(url=MCP_URL)),
+        Map(id="each", node=mcp_server("server")),
+        Map(id="each-quiet", node=mcp_server("quiet-server", elicitation_enabled=False)),
+    ]
+    node = SubWorkflow(id="sub", name="sub", flow=Flow(id="flow", nodes=nodes))
+
+    # A tool with elicitation off never asks, nor does one over a transport other than streamable HTTP.
+    assert {waiting.id for waiting in reply_waiting_nodes(node)} == {"asks", "server"}
+
+
+def test_the_agents_an_mcp_servers_question_is_asked_under_wait_for_a_reply():
+    def waiting(node):
+        return {node.id for node in reply_waiting_nodes(node)}
+
+    def sub_agent(agent):
+        return SubAgentTool(agent=agent, name=agent.id, description="helps")
+
+    # An MCP tool without an input stream of its own asks on the stream of the agent that runs it.
+    assert waiting(build_agent(tools=[mcp_tool("asks")], id="agent")) == {"agent", "asks"}
+    assert waiting(build_agent(tools=[mcp_tool("quiet", elicitation_enabled=False)], id="agent")) == set()
+    # A server that lists its tools at each run keeps them, and itself, out of the agent's fields.
+    per_run = mcp_server("server", discover_per_run=True)
+    assert waiting(build_agent(tools=[per_run], id="agent")) == {"agent"}
+    quiet_per_run = mcp_server("quiet-server", elicitation_enabled=False, discover_per_run=True)
+    assert waiting(build_agent(tools=[quiet_per_run], id="agent")) == set()
+    # A sub-agent without an input stream of its own asks under the agent that runs it.
+    asking_child = build_agent(tools=[mcp_tool("asks")], id="child")
+    quiet_child = build_agent(tools=[mcp_tool("quiet", elicitation_enabled=False)], id="other")
+    parent = build_agent([], id="parent", tools=[sub_agent(asking_child), sub_agent(quiet_child)])
+    assert waiting(parent) == {"parent", "child", "asks"}
+
+
+def test_a_run_whose_input_turns_asking_on_waits_for_a_reply_from_mcp_tools_set_off():
+    def waiting(node, run_input):
+        return {node.id for node in reply_waiting_nodes(node, run_input)}
+
+    turned_on = [{"summary": "Review"}, {"summary": "Budget", "mcp_elicitation_enabled": True}]
+    assert waiting(mcp_tool("quiet", elicitation_enabled=False), turned_on) == {"quiet"}
+    turned_off = [{"summary": "Review", "mcp_elicitation_enabled": False}]
+    assert waiting(mcp_tool("quiet", elicitation_enabled=False), turned_off) == set()
+    over_sse = mcp_tool("over-sse", elicitation_enabled=False, connection=MCPSse(url=MCP_URL))
+    assert waiting(over_sse, turned_on) == set()
+    # An agent's tool_params carry it to the agent's tools, the ones its servers list at each run too.
+    by_id = [{"input": "Book it.", "tool_params": {"by_id": {"quiet": {"mcp_elicitation_enabled": True}}}}]
+    agent = build_agent(tools=[mcp_tool("quiet", elicitation_enabled=False)], id="agent")
+    assert waiting(agent, by_id) == {"agent", "quiet"}
+    for_all = [{"input": "Book it.", "tool_params": {"global": {"mcp_elicitation_enabled": True}}}]
+    per_run = mcp_server("server", elicitation_enabled=False, discover_per_run=True)
+    assert waiting(build_agent(tools=[per_run], id="agent"), for_all) == {"agent"}
+
+
+def test_a_maps_items_are_read_only_where_they_could_turn_an_mcp_tool_to_ask():
+    class Unreadable(dict):
+        """An item that fails the test once anything reads it."""
+
+        def get(self, *args):
+            raise AssertionError("the item was read")
+
+        def values(self):
+            raise AssertionError("the item was read")
+
+    items = [Unreadable(summary="Review")]
+    feedback = SubWorkflow(
+        id="sub", name="sub", flow=Flow(id="flow", nodes=[HumanFeedbackTool(id="ask"), Pass(id="plain", name="plain")])
+    )
+    over_sse = mcp_tool("over-sse", elicitation_enabled=False, connection=MCPSse(url=MCP_URL))
+
+    # Reading the items costs as much as they hold, before any of them runs: nothing here could be turned to ask.
+    assert {node.id for node in reply_waiting_nodes(feedback, items)} == {"ask"}
+    assert {node.id for node in reply_waiting_nodes(mcp_tool("asks"), items)} == {"asks"}
+    assert {node.id for node in reply_waiting_nodes(over_sse, items)} == set()
 
 
 def test_a_clone_keeps_its_connection_id_and_so_the_cached_client():

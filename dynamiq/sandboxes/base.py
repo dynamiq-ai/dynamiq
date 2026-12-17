@@ -15,6 +15,9 @@ from dynamiq.nodes.node import Node
 from dynamiq.sandboxes.exceptions import SandboxFileCollectionError
 from dynamiq.storages.file.base import FileInfo
 
+# Where an agent keeps the whole of a tool output it shows the model only part of, relative to its workspace.
+TOOL_OUTPUT_FOLDER = ".tools"
+
 
 class SandboxTool(str, Enum):
     """Enum for sandbox tool types."""
@@ -198,7 +201,8 @@ class Sandbox(abc.ABC, BaseModel):
 
         Args:
             target_dir: Directory to collect files from. Defaults to the base path.
-            file_paths: List of file paths to collect. If None, all files in the target directory are collected.
+            file_paths: List of file paths to collect. If None, all files in the target directory are collected,
+                but for the tool outputs an agent kept in ``TOOL_OUTPUT_FOLDER``.
 
         Returns:
             List of BytesIO objects with name, description, and content_type attributes.
@@ -218,7 +222,8 @@ class Sandbox(abc.ABC, BaseModel):
             file_paths = resolved
 
         if not file_paths:
-            file_paths = self.list_files(target_dir=target_dir)
+            tool_outputs = f"{self.base_path.rstrip('/')}/{TOOL_OUTPUT_FOLDER}/"
+            file_paths = [path for path in self.list_files(target_dir=target_dir) if not path.startswith(tool_outputs)]
 
         if not file_paths:
             return []

@@ -26,3 +26,11 @@ def test_one_failed_download_keeps_the_other_files(mocker):
     assert [f.name for f in error.value.files] == ["notes.md"]
     assert error.value.failed_paths == ["/out/deck.pptx"]
     assert error.value.__cause__ is broken
+
+
+def test_the_tool_outputs_an_agent_kept_are_not_collected_with_its_files(mocker):
+    contents = {"/home/user/report.csv": b"a,b", "/home/user/.tools/sql/call-7.txt": b"rows"}
+    sandbox = _sandbox(mocker, contents)
+    mocker.patch.object(E2BSandbox, "list_files", lambda self, target_dir=None: list(contents))
+
+    assert [f.name for f in sandbox.collect_files()] == ["report.csv"]

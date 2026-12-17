@@ -3,6 +3,7 @@
 from io import BytesIO
 from typing import Any
 
+import pytest
 from pydantic import BaseModel
 
 from dynamiq.types.streaming import AgentToolData, AgentToolResultEventMessageData
@@ -40,6 +41,32 @@ class TestSerializeFile:
         assert serialize_file("just a string") == "just a string"
         assert serialize_file(42) == 42
         assert serialize_file(None) is None
+
+
+MiB = 1024 * 1024
+# The base64 of 1.5 MiB of zero bytes: 524,288 groups of three bytes, each "AAAA".
+ZEROS_1_5_MIB = "A" * 2_097_152
+
+
+def image_in_memory() -> BytesIO:
+    image = BytesIO(b"\x00" * (3 * MiB // 2))
+    image.name, image.content_type = "chart.png", "image/png"
+    return image
+
+
+@pytest.mark.parametrize(
+    ("file", "serialized"),
+    [
+        pytest.param(
+            image_in_memory(),
+            {"content": ZEROS_1_5_MIB, "size": 1_572_864, "name": "chart.png", "mime_type": "image/png"},
+            id="bytesio",
+        ),
+        pytest.param(b"\x00" * (3 * MiB // 2), {"content": ZEROS_1_5_MIB, "size": 1_572_864}, id="bytes"),
+    ],
+)
+def test_a_file_in_memory_carries_its_bytes_whole_whatever_its_size(file, serialized):
+    assert serialize_file(file) == serialized
 
 
 class TestSerializeFilesInValue:
@@ -147,6 +174,13 @@ class TestAgentToolResultToDict:
         assert f["size"] == 3
         assert f["name"] == "image.png"
         assert f["mime_type"] == "image/png"
+
+    def test_a_file_in_memory_is_carried_whole_whatever_its_size(self):
+        data = self._make_model(files=[image_in_memory()]).to_dict()
+
+        assert data["files"] == [
+            {"content": ZEROS_1_5_MIB, "size": 1_572_864, "name": "chart.png", "mime_type": "image/png"}
+        ]
 
     def test_output_with_nested_file(self):
         bio = BytesIO(b"nested")

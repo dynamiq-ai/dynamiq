@@ -1,15 +1,19 @@
 import base64
+import threading
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from io import BytesIO
+from typing import ClassVar
 from unittest.mock import patch
 
 import pytest
-from dynamiq import Workflow
-from dynamiq.flows import Flow
-from dynamiq.runnables import RunnableResult, RunnableStatus
 
+from dynamiq import Workflow
 from dynamiq.connections import MistralOCR as MistralOCRConnection
+from dynamiq.flows import Flow
 from dynamiq.nodes.parsers import MistralOCR
 from dynamiq.nodes.parsers.mistral_ocr import SUPPORTED_MIME_TYPES, MistralOCRInputSchema
+from dynamiq.runnables import RunnableConfig, RunnableResult, RunnableStatus
+from dynamiq.types.egress import EgressPolicy, set_default_egress_policy
 
 
 def create_sample_image():
@@ -270,3 +274,61 @@ def test_extract_text_from_result():
         ]
     }
     assert ocr._extract_text_from_result(pdf_result) == "Page 1 content\n\nPage 2 content\n\nPage 3 content"
+
+
+class _RecordingHandler(BaseHTTPRequestHandler):
+    requests_seen: ClassVar[list[str]] = []
+
+    def do_HEAD(self):
+        self.requests_seen.append(self.path)
+        self.send_response(200)
+        self.send_header("Content-Type", "image/png")
+        self.end_headers()
+
+    def log_message(self, *args):
+        pass
+
+
+@pytest.fixture
+def internal_server():
+    _RecordingHandler.requests_seen = []
+    server = HTTPServer(("127.0.0.1", 0), _RecordingHandler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    yield f"http://127.0.0.1:{server.server_port}", _RecordingHandler.requests_seen
+    server.shutdown()
+    server.server_close()
+
+
+@pytest.mark.parametrize("use_default_policy", [False, True])
+def test_mistral_ocr_url_mime_probe_respects_egress_policy(internal_server, use_default_policy):
+    base_url, requests_seen = internal_server
+    node = MistralOCR(connection=MistralOCRConnection(api_key="test-key"))
+    config = RunnableConfig(egress=None if use_default_policy else EgressPolicy())
+    if use_default_policy:
+        set_default_egress_policy(EgressPolicy())
+
+    try:
+        with patch.object(node.client, "request") as ocr_request:
+            result = node.run(input_data={"file": f"{base_url}/secret"}, config=config)
+    finally:
+        set_default_egress_policy(None)
+
+    assert result.status == RunnableStatus.FAILURE
+    assert "Request refused" in result.error.message
+    assert requests_seen == []
+    ocr_request.assert_not_called()
+
+
+def test_mistral_ocr_url_mime_probe_without_policy(internal_server):
+    base_url, requests_seen = internal_server
+    node = MistralOCR(connection=MistralOCRConnection(api_key="test-key"))
+
+    with patch.object(node.client, "request") as ocr_request:
+        ocr_request.return_value.status_code = 200
+        ocr_request.return_value.json.return_value = {"pages": [{"markdown": "text"}]}
+        result = node.run(input_data={"file": f"{base_url}/scan"})
+
+    assert result.status == RunnableStatus.SUCCESS
+    assert requests_seen == ["/scan"]
+    assert ocr_request.call_args.kwargs["json"]["document"] == {"type": "image_url", "image_url": f"{base_url}/scan"}

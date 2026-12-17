@@ -21,7 +21,8 @@ class ToolCallItem(BaseModel):
         default_factory=dict,
         description="Input parameters for the tool as key-value pairs",
     )
-    thought: str = Field(default="", description="Reasoning for this tool call.")
+    # A label, like the function-calling thought: see THOUGHT_DESCRIPTION_TOOL_CALL in the agent's schema generator.
+    thought: str = Field(default="", description="A few words for the activity log on what this call does.")
     # Agent-owned: set in FUNCTION_CALLING mode to pair results back to calls.
     tool_call_id: str | None = Field(default=None, json_schema_extra={"is_accessible_to_agent": False})
 
