@@ -41,6 +41,11 @@ def get_litellm() -> ModuleType:
         with _lock:
             import litellm  # deferred: importing litellm takes seconds
 
+            if _litellm is None:
+                # litellm prints hints such as the "Provider List" banner to stdout, including from the thread that
+                # reloads its model cost map and replays dynamiq's registrations after setup. Set it back to False
+                # after this call to see them.
+                litellm.suppress_debug_info = True
             while _setup_steps:
                 _running_steps += 1  # before the pop, so the check above always sees the step
                 step = _setup_steps.pop(0)
