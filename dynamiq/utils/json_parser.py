@@ -91,7 +91,8 @@ def parse_llm_json_output(response: str) -> dict[str, Any] | list[Any]:
         except json.JSONDecodeError as e:
             first_error = first_error or e
 
-        span = _find_json_span(response, span[0] + 1)
+        # Resume after the failed group, not inside it, so a broken object never yields one of its parts.
+        span = _find_json_span(response, span[1])
 
     raise ValueError(f"Failed to parse JSON after corrections: {first_error}")
 
