@@ -28,10 +28,10 @@ Alternatively, to execute only the inference workflow:
     python examples/components/rag/vector_stores/pinecone_flow.py retrieval-flow --question="How to update an order?"
 ```
 
-Before running the example, please make sure to start Docker with the required services:
+Before running the example, start the Unstructured API that converts the documents:
 
 ```
-    make run_unstructured
+    make -C examples run-unstructured-local
 ```
 
 

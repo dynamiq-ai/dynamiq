@@ -1,8 +1,11 @@
 from unittest.mock import patch
 
+import pytest
+
 from dynamiq.connections import Cohere as CohereConnection
 from dynamiq.nodes.llms import Cohere
 from dynamiq.nodes.llms.base import BaseLLM
+from dynamiq.prompts import Message, Prompt
 
 
 def test_messages_drop_the_fields_cohere_rejects():
@@ -59,3 +62,15 @@ def test_streamed_tool_calls_are_read_from_cohere_v2_events():
         parser.chunk_parser({"type": "content-delta", "delta": {"message": {"content": {"text": "hi"}}}})["text"]
         == "hi"
     )
+
+
+@pytest.mark.parametrize("tools", [None, [{"type": "function", "function": {"name": "search", "parameters": {}}}]])
+def test_requests_with_tools_ask_cohere_not_to_cite(mock_llm_executor, tools):
+    llm = Cohere(connection=CohereConnection(api_key="test"), model="cohere/command-a-03-2025")
+
+    # After tool results, Command models put "<co>...</co: 0:[0]>" citation markup into tool-call arguments,
+    # such as an agent's final answer; Cohere removes it only from text replies.
+    llm.execute(input_data={}, prompt=Prompt(messages=[Message(role="user", content="Find it.")]), tools=tools)
+
+    extra_body = mock_llm_executor.call_args.kwargs.get("extra_body") or {}
+    assert extra_body.get("citation_options") == ({"mode": "OFF"} if tools else None)

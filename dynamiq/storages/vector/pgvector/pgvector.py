@@ -11,8 +11,9 @@ from pgvector.psycopg import register_vector
 from psycopg import Cursor
 from psycopg import errors as psycopg_errors
 from psycopg.rows import dict_row
-from psycopg.sql import SQL, Identifier
+from psycopg.sql import SQL, Composable, Composed, Identifier
 from psycopg.sql import Literal as SQLLiteral
+from psycopg.sql import Placeholder
 from psycopg.types.json import Jsonb
 
 from dynamiq.connections import PostgreSQL
@@ -24,6 +25,8 @@ from dynamiq.storages.vector.utils import (
     DEFAULT_SEARCHABLE_TEXT_METADATA_FIELDS,
     create_pgvector_file_id_filter,
     create_pgvector_file_ids_filter,
+    normalize_deletion_filters,
+    normalize_filters,
 )
 from dynamiq.types import Document
 from dynamiq.types.constants import SANITIZED_VALUE_PLACEHOLDER
@@ -96,9 +99,11 @@ class PGVectorStoreParams(BaseVectorStoreParams):
     schema_name: str = DEFAULT_SCHEMA_NAME
     dimension: int = 1536
     vector_function: PGVectorVectorFunction = PGVectorVectorFunction.COSINE_SIMILARITY
+    index_method: PGVectorIndexMethod = PGVectorIndexMethod.EXACT
     embedding_key: str = "embedding"
     index_name: str | None = None
     keyword_index_name: str | None = None
+    language: str = DEFAULT_LANGUAGE
 
 
 class PGVectorStoreRetrieverParams(PGVectorStoreParams):
@@ -210,6 +215,7 @@ class PGVectorStore(BaseVectorStore, DryRunMixin):
         self.embedding_key = embedding_key
 
         self.create_if_not_exist = create_if_not_exist
+        self._created_schema = False
 
         if (
             self.index_method == PGVectorIndexMethod.IVFFLAT
@@ -222,14 +228,17 @@ class PGVectorStore(BaseVectorStore, DryRunMixin):
             with self._get_connection() as conn:
                 # Checked before the tables are created, so a dry run's cleanup deletes only a table this store created.
                 table_exists = self._check_if_table_exists(conn)
+                # Other tables may live in a schema that already existed, so deleting the collection keeps it.
+                schema_exists = self._check_if_schema_exists(conn)
 
                 self._create_schema(conn)
+                self._created_schema = not schema_exists
                 self._create_tables(conn)
                 if self.index_method in [
                     PGVectorIndexMethod.IVFFLAT,
                     PGVectorIndexMethod.HNSW,
                 ]:
-                    self._create_index(conn)
+                    self._create_index_unless_present(conn)
                 self._create_keyword_index(conn)
 
                 if not table_exists:
@@ -288,6 +297,7 @@ class PGVectorStore(BaseVectorStore, DryRunMixin):
         Returns:
             Tuple of (SQL where clause, parameter tuple).
         """
+        filters = normalize_filters(filters)
         if not filters:
             return SQL(""), ()
         top_level_fields = {"id", "metadata", self.content_key, self.embedding_key}
@@ -528,6 +538,58 @@ class PGVectorStore(BaseVectorStore, DryRunMixin):
             self._execute_sql_query(query, cursor=cur)
             conn.commit()
 
+    def _create_index_unless_present(self, conn: psycopg.Connection) -> None:
+        """Create the vector index unless the embedding column has one already, or IVFFlat has no rows to learn from."""
+        if self._has_vector_index(conn):
+            # Its name can differ from the one derived here, as from a store given the index method as a string.
+            logger.debug(f"Table '{self.schema_name}.{self.table_name}' already has a {self.index_method} index.")
+            return
+        if self.index_method == PGVectorIndexMethod.IVFFLAT and not self._has_rows(conn):
+            # IVFFlat computes its lists from the rows present when it is built; built on no rows, it misses neighbours.
+            logger.warning(
+                f"The IVFFlat index of table '{self.schema_name}.{self.table_name}' is not built while the table is "
+                "empty; it is built the next time a store with create_if_not_exist starts on the filled table."
+            )
+            return
+        self._create_index(conn)
+
+    def _has_vector_index(self, conn: psycopg.Connection) -> bool:
+        """Check if the embedding column has an index of the store's method and vector operators, whatever its name."""
+        query = SQL(
+            """
+            SELECT EXISTS (
+                SELECT 1
+                FROM pg_index i
+                JOIN pg_class t ON t.oid = i.indrelid
+                JOIN pg_namespace n ON n.oid = t.relnamespace
+                JOIN pg_class ix ON ix.oid = i.indexrelid
+                JOIN pg_am am ON am.oid = ix.relam
+                JOIN pg_attribute a ON a.attrelid = t.oid AND a.attnum = i.indkey[0]
+                JOIN pg_opclass oc ON oc.oid = i.indclass[0]
+                WHERE n.nspname = %s AND t.relname = %s AND a.attname = %s AND am.amname = %s AND oc.opcname = %s
+            );
+            """
+        )
+        params = (
+            self.schema_name,
+            self.table_name,
+            self.embedding_key,
+            PGVectorIndexMethod(self.index_method).value,
+            VECTOR_FUNCTION_TO_POSTGRESQL_OPS[self.vector_function],
+        )
+        with conn.cursor(row_factory=dict_row) as cur:
+            result = self._execute_sql_query(query, params, cursor=cur).fetchone()
+            return bool(result["exists"]) if result else False
+
+    def _has_rows(self, conn: psycopg.Connection) -> bool:
+        """Check if the table holds any row."""
+        query = SQL("SELECT EXISTS (SELECT 1 FROM {schema_name}.{table_name} LIMIT 1);").format(
+            schema_name=Identifier(self.schema_name), table_name=Identifier(self.table_name)
+        )
+        with conn.cursor(row_factory=dict_row) as cur:
+            result = self._execute_sql_query(query, cursor=cur).fetchone()
+            return bool(result["exists"]) if result else False
+
     def _create_index(
         self,
         conn: psycopg.Connection,
@@ -617,6 +679,12 @@ class PGVectorStore(BaseVectorStore, DryRunMixin):
         content_key = content_key or self.content_key
         search_vector = self._keyword_search_vector(content_key)
 
+        existing_definition = self._index_definition(conn, self.keyword_index_name)
+        language = self.language.lower().rsplit(".", 1)[-1]
+        if existing_definition is not None and f"to_tsvector('{language}'::regconfig" not in existing_definition:
+            # Built for another language, which no query in this language can use.
+            self.keyword_index_name = f"{self.keyword_index_name}_{language}"
+
         create_keyword_index_query = SQL(
             """
             CREATE INDEX IF NOT EXISTS {index_name}
@@ -634,6 +702,14 @@ class PGVectorStore(BaseVectorStore, DryRunMixin):
             self._execute_sql_query(create_keyword_index_query, cursor=cur)
             conn.commit()
 
+    def _index_definition(self, conn: psycopg.Connection, index_name: str) -> str | None:
+        """Return the definition of the table's index of that name, or None if it has none."""
+        query = SQL("SELECT indexdef FROM pg_indexes WHERE schemaname = %s AND tablename = %s AND indexname = %s;")
+        with conn.cursor(row_factory=dict_row) as cur:
+            result = self._execute_sql_query(query, (self.schema_name, self.table_name, index_name), cursor=cur)
+            row = result.fetchone()
+            return row.get("indexdef") if row else None
+
     def _keyword_search_vector(self, content_key: str | None = None) -> SQL:
         """Build the full-text vector over content and selected searchable metadata."""
         content_key = content_key or self.content_key
@@ -648,6 +724,12 @@ class PGVectorStore(BaseVectorStore, DryRunMixin):
             language=SQLLiteral(self.language),
             searchable_text=searchable_text,
         )
+
+    def _keyword_tsquery(self, query: Composable) -> Composed:
+        """Build the tsquery of a keyword search in the store's language, matching text that holds every lexeme."""
+        # Not any lexeme: a long question then matches nearly every row, and ts_rank_cd, which has no inverse document
+        # frequency, ranks common words first. On SEC filings that made hybrid search worse and about 40 times slower.
+        return SQL("plainto_tsquery({language}, {query})").format(language=SQLLiteral(self.language), query=query)
 
     def _drop_index(self, conn: psycopg.Connection) -> None:
         """
@@ -698,7 +780,7 @@ class PGVectorStore(BaseVectorStore, DryRunMixin):
 
     def _drop_schema(self, conn: psycopg.Connection) -> None:
         """
-        Internal method to drop the schema in the database (if it exists).
+        Internal method to drop the schema in the database if it exists and holds no other objects.
 
         Args:
             conn (psycopg.Connection): The connection to the database.
@@ -706,19 +788,25 @@ class PGVectorStore(BaseVectorStore, DryRunMixin):
 
         query = SQL(
             """
-            DROP SCHEMA IF EXISTS {schema_name} CASCADE;
+            DROP SCHEMA IF EXISTS {schema_name} RESTRICT;
             """
         ).format(
             schema_name=Identifier(self.schema_name),
         )
 
         with conn.cursor(row_factory=dict_row) as cur:
-            self._execute_sql_query(query, cursor=cur)
+            try:
+                cur.execute(query)
+            except psycopg_errors.DependentObjectsStillExist:
+                self._safe_rollback()
+                logger.info(f"Kept schema '{self.schema_name}': it holds objects other than this store's table.")
+                return
             conn.commit()
 
     def delete_collection(self, collection_name: str | None = None) -> None:
         """
-        Delete the collection in the database.
+        Delete the collection in the database: this store's table with its indexes, and the schema if this store
+        created it and nothing else is left in it.
 
         Args:
             collection_name (str | None): Name of the collection to delete.
@@ -726,7 +814,7 @@ class PGVectorStore(BaseVectorStore, DryRunMixin):
         try:
             with self._get_connection() as conn:
                 self._drop_tables(conn)
-                if self.schema_name and self.schema_name != DEFAULT_SCHEMA_NAME:
+                if self._created_schema and self.schema_name != DEFAULT_SCHEMA_NAME:
                     self._drop_schema(conn)
         except Exception as e:
             logger.error(f"Failed to delete collection '{self.schema_name}.{self.table_name}': {e}")
@@ -770,7 +858,7 @@ class PGVectorStore(BaseVectorStore, DryRunMixin):
             int: Number of documents successfully written.
 
         Raises:
-            ValueError: If documents are not of type Document or have invalid embeddings.
+            ValueError: If documents are not of type Document, or have no embedding or one of the wrong dimension.
         """
         if not documents:
             return 0
@@ -782,9 +870,16 @@ class PGVectorStore(BaseVectorStore, DryRunMixin):
         content_key = content_key or self.content_key
         embedding_key = embedding_key or self.embedding_key
 
+        # A row without an embedding has no similarity score and would rank first in a semantic search.
+        missing_embedding_ids = [doc.id for doc in documents if doc.embedding is None]
+        if missing_embedding_ids:
+            raise ValueError(
+                f"Documents {missing_embedding_ids} have no embedding. Embed documents before writing them to PGVector."
+            )
+
         document_ids = []
         for doc in documents:
-            if doc.embedding is not None and len(doc.embedding) != self.dimension:
+            if len(doc.embedding) != self.dimension:
                 raise ValueError(
                     f"Document {doc.id} embedding dimension {len(doc.embedding)} "
                     f"does not match configured dimension {self.dimension}"
@@ -875,6 +970,7 @@ class PGVectorStore(BaseVectorStore, DryRunMixin):
             filters (dict[str, Any]): Filters to select documents to delete.
         """
         if filters:
+            filters = normalize_deletion_filters(filters)
             with self._get_connection() as conn:
                 with conn.cursor(row_factory=dict_row) as cur:
                     sql_where_clause, params = self._prepare_filters(filters)
@@ -1131,6 +1227,11 @@ class PGVectorStore(BaseVectorStore, DryRunMixin):
         )
 
     @staticmethod
+    def _has_embedding_condition(embedding_key: str) -> Composed:
+        """Builds the WHERE clause leaving out rows without an embedding, whose NULL score ORDER BY DESC puts first."""
+        return SQL(" WHERE {embedding_key} IS NOT NULL").format(embedding_key=Identifier(embedding_key))
+
+    @staticmethod
     def _select_fields(content_key: str, exclude_document_embeddings: bool) -> SQL:
         """Builds the selected columns with the content column quoted as an identifier."""
         if not exclude_document_embeddings:
@@ -1185,7 +1286,7 @@ class PGVectorStore(BaseVectorStore, DryRunMixin):
             table_name=Identifier(self.table_name),
         )
 
-        where_clause, params = self._prepare_filters(filters)
+        where_clause, params = self._prepare_filters(filters, operator="AND")
 
         is_distance_metric = vector_function in ["l2_distance", "l1_distance"]
 
@@ -1196,7 +1297,7 @@ class PGVectorStore(BaseVectorStore, DryRunMixin):
             sort_order=SQL(sort_order), limit=SQLLiteral(top_k)
         )
 
-        sql_query = base_select + where_clause + order_by
+        sql_query = base_select + self._has_embedding_condition(embedding_key) + where_clause + order_by
 
         with self._get_connection() as conn, _connection_lock(conn):
             self._set_pgvector_runtime_params(conn, top_k)
@@ -1245,14 +1346,14 @@ class PGVectorStore(BaseVectorStore, DryRunMixin):
         base_select = SQL(
             """
             SELECT {fields}, ts_rank_cd({search_vector}, query) AS score
-            FROM {schema_name}.{table_name}, plainto_tsquery({language}, %s) query
+            FROM {schema_name}.{table_name}, (SELECT {tsquery} AS query) AS keyword_query
             WHERE {search_vector} @@ query
             """
         ).format(
             fields=self._select_fields(content_key, exclude_document_embeddings),
             schema_name=Identifier(self.schema_name),
             table_name=Identifier(self.table_name),
-            language=SQLLiteral(self.language),
+            tsquery=self._keyword_tsquery(Placeholder()),
             search_vector=search_vector,
         )
 
@@ -1350,10 +1451,9 @@ class PGVectorStore(BaseVectorStore, DryRunMixin):
         else:
             subquery_limit = max(top_k * top_k_subquery_multiplier, 50)
 
-        # Apply filters to avoid duplication
-        base_where_clause, params = self._prepare_filters(filters)
-        semantic_where_clause = base_where_clause
-        keyword_where_clause = self._prepare_filters(filters, operator="AND")[0] if filters else SQL("")
+        filters_clause, params = self._prepare_filters(filters, operator="AND")
+        semantic_where_clause = self._has_embedding_condition(embedding_key) + filters_clause
+        keyword_where_clause = filters_clause
 
         embedding_select = SQL("") if exclude_document_embeddings else SQL(", ") + Identifier(embedding_key)
         semantic_search_query = SQL(
@@ -1363,6 +1463,7 @@ class PGVectorStore(BaseVectorStore, DryRunMixin):
                        RANK() OVER (ORDER BY {score_definition} {sort_order}) AS rank
                 FROM {schema_name}.{table_name}
                 {where_clause}
+                ORDER BY rank, id
                 LIMIT {subquery_limit}
             ),
             """
@@ -1382,9 +1483,10 @@ class PGVectorStore(BaseVectorStore, DryRunMixin):
             keyword_search AS (
                 SELECT id, {content_key}, metadata{embedding_select},
                        RANK() OVER (ORDER BY ts_rank_cd({search_vector}, query) DESC) AS rank
-                FROM {schema_name}.{table_name}, plainto_tsquery({language}, {query}) query
+                FROM {schema_name}.{table_name}, (SELECT {tsquery} AS query) AS keyword_query
                 WHERE {search_vector} @@ query
                 {where_clause}
+                ORDER BY rank, id
                 LIMIT {subquery_limit}
             )
             """
@@ -1393,8 +1495,8 @@ class PGVectorStore(BaseVectorStore, DryRunMixin):
             embedding_select=embedding_select,
             schema_name=Identifier(self.schema_name),
             table_name=Identifier(self.table_name),
-            language=SQLLiteral(self.language),
-            query=SQLLiteral(query),
+            # A parameter, not a literal: psycopg would read a % in the query text as a placeholder.
+            tsquery=self._keyword_tsquery(Placeholder()),
             search_vector=search_vector,
             where_clause=keyword_where_clause,
             subquery_limit=SQLLiteral(subquery_limit),
@@ -1436,7 +1538,7 @@ class PGVectorStore(BaseVectorStore, DryRunMixin):
 
         sql_query = semantic_search_query + keyword_search_query + merge_query
 
-        params = params + params
+        params = params + (query,) + params
 
         with self._get_connection() as conn, _connection_lock(conn):
             self._set_pgvector_runtime_params(conn, top_k)
