@@ -269,6 +269,37 @@ def test_parallel_tool_calls_in_one_chunk_all_get_ids():
     assert cb._current_action_name == "tavily_search"
 
 
+def test_parallel_tool_calls_sharing_one_index_are_parsed_apart():
+    """Some OpenAI-compatible servers repeat one index for every parallel call; the call id tells them apart."""
+    cb = _make_fc_callback()
+    cb.agent.streaming.mode = StreamingMode.ALL
+    cb.agent.streaming.fc_wait_for_first_key = False
+    cb.agent.streaming.stream_tool_input = None
+    cb.agent._streaming_tool_run_ids = []
+    cb.agent.tool_by_names = {}
+    cb.agent.sanitize_tool_name = lambda name: name
+    serialized = {"group": "llms", "id": cb.agent.llm.id}
+
+    for call_id, name, arguments in (
+        ("call_1", "exa_search", '{"query":"hello"}'),
+        ("call_2", "tavily_search", '{"query":"world"}'),
+    ):
+        chunk = _make_fc_chunk(index=0, function_name=name, arguments=arguments)
+        chunk["choices"][0]["delta"]["tool_calls"][0]["id"] = call_id
+        cb.on_node_execute_stream(serialized, chunk)
+
+    events = [(c.kwargs["step"], c.kwargs["content"]) for c in cb.agent.stream_content.call_args_list]
+    starts = [content for step, content in events if step == StreamingState.TOOL_INPUT_START]
+    assert [start["action"] for start in starts] == ["exa_search", "tavily_search"]
+    for start, expected in zip(starts, ('{"query":"hello"}', '{"query":"world"}')):
+        streamed = "".join(
+            content["action_input"]
+            for step, content in events
+            if step == StreamingState.TOOL_INPUT and content["tool_run_id"] == start["tool_run_id"]
+        )
+        assert streamed == expected
+
+
 @pytest.mark.parametrize(
     "stream_tool_input, action_name, should_stream",
     [
