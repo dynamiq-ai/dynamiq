@@ -251,7 +251,10 @@ class FactualCorrectnessEvaluator(BaseEvaluator):
         claims_list = []
         for result in results["results"]:
             claims = result.get("claims")
-            if isinstance(claims, list):
+            if claims is None:
+                # A judge that finds no claims may answer null instead of an empty list.
+                claims_list.append([])
+            elif isinstance(claims, list):
                 claims_list.append(claims)
             else:
                 claims_list.append([claims])
@@ -276,7 +279,8 @@ class FactualCorrectnessEvaluator(BaseEvaluator):
         )
         verdicts_list = []
         for result in results["results"]:
-            verdicts_raw = result["results"]
+            # A null verdict list reads as an empty one, so every claim in it counts as unsupported.
+            verdicts_raw = result["results"] or []
             verdicts = []
             for item in verdicts_raw:
                 # A malformed item counts as unsupported instead of failing every sample of the run.
