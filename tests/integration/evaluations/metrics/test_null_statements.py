@@ -94,3 +94,54 @@ def test_answer_correctness_reads_null_statements_as_no_statements(openai_node, 
     assert [item.score for item in result.results] == [0.0, 1.0]
     assert "FN (missing) = 1 " in result.results[0].reasoning
     assert completion.call_count == 7
+
+
+def test_factual_correctness_reads_null_verdicts_for_answer_claims_as_unsupported(openai_node, llm_replies):
+    completion = llm_replies({"claims": ["A.", "X."]}, {"claims": ["A.", "B."]}, {"results": None}, _verdicts(1, 0))
+
+    result = FactualCorrectnessEvaluator(llm=openai_node, mode="recall").run_single(answer="A. X.", context="A. B.")
+
+    # The answer covers one of the two context claims; the answer claims without a verdict count as unsupported.
+    assert result.score == 0.5
+    assert "FP (unsupported): 2" in result.reasoning
+    assert completion.call_count == 4
+
+
+@pytest.mark.parametrize("context_verdicts", [None, []])
+def test_factual_correctness_reads_null_verdicts_for_context_claims_as_not_covered(
+    openai_node, llm_replies, context_verdicts
+):
+    llm_replies({"claims": ["A."]}, {"claims": ["A.", "B."]}, _verdicts(1), {"results": context_verdicts})
+
+    result = FactualCorrectnessEvaluator(llm=openai_node).run_single(answer="A.", context="A. B.")
+
+    # Precision is 1/1 and recall 0/2, so F1 is 0.
+    assert result.score == 0.0
+    assert "TP (supported): 1" in result.reasoning
+    assert "FN (not supported): 2" in result.reasoning
+
+
+@pytest.mark.parametrize("first_verdicts", [None, []])
+def test_faithfulness_reads_null_verdicts_as_unfaithful(openai_node, llm_replies, first_verdicts):
+    statements = ["The Eiffel Tower is in Paris.", "The Eiffel Tower is made of gold."]
+    completion = llm_replies(
+        {"statements": statements},
+        {"results": first_verdicts},
+        {"statements": statements},
+        {
+            "results": [
+                {"statement": statements[0], "verdict": 1, "reason": "The context says so."},
+                {"statement": statements[1], "verdict": 0, "reason": "The context says wrought iron."},
+            ]
+        },
+    )
+
+    result = FaithfulnessEvaluator(llm=openai_node).run(
+        questions=["Tell me about the Eiffel Tower."] * 2,
+        answers=["The Eiffel Tower is in Paris and is made of gold."] * 2,
+        contexts=["The Eiffel Tower is a wrought-iron tower in Paris."] * 2,
+    )
+
+    assert [item.score for item in result.results] == [0.0, 0.5]
+    assert "Faithful Statements = 0 out of 2" in result.results[0].reasoning
+    assert completion.call_count == 4

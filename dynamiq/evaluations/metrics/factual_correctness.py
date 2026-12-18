@@ -279,7 +279,8 @@ class FactualCorrectnessEvaluator(BaseEvaluator):
         )
         verdicts_list = []
         for result in results["results"]:
-            verdicts_raw = result["results"]
+            # A null verdict list reads as an empty one, so every claim in it counts as unsupported.
+            verdicts_raw = result["results"] or []
             verdicts = []
             for item in verdicts_raw:
                 # A malformed item counts as unsupported instead of failing every sample of the run.

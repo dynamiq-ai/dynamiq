@@ -335,7 +335,8 @@ class FaithfulnessEvaluator(BaseEvaluator):
         results_list = []
         for result in results["results"]:
             items = []
-            for item in result["results"]:
+            # A null verdict list reads as an empty one, so every statement in it counts as unfaithful.
+            for item in result["results"] or []:
                 # A malformed item counts as unfaithful instead of failing every sample of the run.
                 item = item if isinstance(item, dict) else {}
                 nli_item = NLIResultItem(
