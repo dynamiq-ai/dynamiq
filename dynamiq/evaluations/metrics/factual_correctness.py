@@ -1,11 +1,38 @@
+from enum import Enum
 from typing import Any
 
 from pydantic import BaseModel, PrivateAttr, field_validator, model_validator
+
 from dynamiq.evaluations import BaseEvaluator
 from dynamiq.evaluations.llm_evaluator import LLMEvaluator
 from dynamiq.evaluations.metrics.utils import parse_binary_verdict
 from dynamiq.nodes.llms import BaseLLM
 from dynamiq.utils.logger import logger
+
+
+class FactualCorrectnessMode(str, Enum):
+    """
+    Score that FactualCorrectnessEvaluator reports.
+    """
+
+    PRECISION = "precision"
+    RECALL = "recall"
+    F1 = "f1"
+
+
+def parse_factual_correctness_mode(value: Any) -> FactualCorrectnessMode:
+    """
+    Read an evaluation mode in any letter case, such as "precision", "PRECISION" or "F1".
+
+    Raises:
+        ValueError: If the value names no mode, so a misspelled mode cannot silently score as F1.
+    """
+    normalized = value.strip().lower() if isinstance(value, str) else value
+    try:
+        return FactualCorrectnessMode(normalized)
+    except ValueError:
+        allowed = ", ".join(repr(mode.value) for mode in FactualCorrectnessMode)
+        raise ValueError(f"Unknown factual correctness mode {value!r}; expected one of {allowed}.") from None
 
 
 class DecomposeClaimsInput(BaseModel):
@@ -130,20 +157,25 @@ class FactualCorrectnessEvaluator(BaseEvaluator):
 
     Attributes:
         llm (BaseLLM): The language model to use for evaluation.
-        mode (str): Evaluation mode ('precision', 'recall', or 'f1').
+        mode (FactualCorrectnessMode): Evaluation mode ('precision', 'recall', or 'f1'), in any letter case.
         beta (float): Beta value for F-beta score.
         atomicity (str): Level of atomicity ('low' or 'high').
         coverage (str): Level of coverage ('low' or 'high').
     """
     name: str = "FactualCorrectness"
     llm: BaseLLM
-    mode: str = "f1"
+    mode: FactualCorrectnessMode = FactualCorrectnessMode.F1
     beta: float = 1.0
     atomicity: str = "low"
     coverage: str = "low"
 
     _claim_decomposer: LLMEvaluator = PrivateAttr()
     _nli_evaluator: LLMEvaluator = PrivateAttr()
+
+    @field_validator("mode", mode="before")
+    @classmethod
+    def parse_mode(cls, value):
+        return parse_factual_correctness_mode(value)
 
     def __init__(self, **data):
         super().__init__(**data)
@@ -410,7 +442,7 @@ class FactualCorrectnessEvaluator(BaseEvaluator):
         Returns:
             FactualCorrectnessRunResult: The computed factual correctness score and detailed reasoning.
         """
-        evaluation_mode = mode or self.mode
+        evaluation_mode = parse_factual_correctness_mode(self.mode if mode is None else mode)
         beta_value = beta or self.beta
 
         answer_claims_list = self.decompose_claims([answer])
@@ -443,7 +475,7 @@ class FactualCorrectnessEvaluator(BaseEvaluator):
         fp = len(answer_claims) - tp
 
         # For recall or F1, verify context claims against answer.
-        if evaluation_mode not in ("precision", "PRECISION"):
+        if evaluation_mode != FactualCorrectnessMode.PRECISION:
             answer_verdicts_list = self.verify_claims(premises=[answer], claims_list=[context_claims])
             if not answer_verdicts_list or answer_verdicts_list[0] is None:
                 if verbose:
@@ -463,9 +495,9 @@ class FactualCorrectnessEvaluator(BaseEvaluator):
         # Recall is over the context claims: an answer that repeats one fact in several claims must not
         # inflate how much of the context it covers.
         recall = sum(answer_verdicts) / len(context_claims) if context_claims else 0.0
-        if evaluation_mode == "precision":
+        if evaluation_mode == FactualCorrectnessMode.PRECISION:
             computed_score = precision
-        elif evaluation_mode == "recall":
+        elif evaluation_mode == FactualCorrectnessMode.RECALL:
             computed_score = recall
         else:
             computed_score = self._fbeta_from_rates(precision, recall, beta_value)
@@ -528,7 +560,7 @@ class FactualCorrectnessEvaluator(BaseEvaluator):
             RunOutput: Contains a list of FactualCorrectnessRunResult.
         """
         run_input = RunInput(answers=answers, contexts=contexts, mode=mode, beta=beta, verbose=verbose)
-        evaluation_mode = run_input.mode or self.mode
+        evaluation_mode = self.mode if run_input.mode is None else run_input.mode
         beta_value = run_input.beta or self.beta
 
         results_output = []
