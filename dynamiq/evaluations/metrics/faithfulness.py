@@ -309,7 +309,10 @@ class FaithfulnessEvaluator(BaseEvaluator):
         statements_list = []
         for result in results["results"]:
             statements = result.get("statements")
-            if isinstance(statements, list):
+            if statements is None:
+                # A judge that finds no statements may answer null instead of an empty list.
+                statements_list.append([])
+            elif isinstance(statements, list):
                 statements_list.append(statements)
             else:
                 statements_list.append([statements])
