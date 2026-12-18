@@ -3045,6 +3045,61 @@ class BrowserUse(BaseConnection):
         pass
 
 
+class ExistingChromium(BaseConnection):
+    """Connect Stagehand to a Chromium instance managed by a trusted worker's operator.
+
+    Set `DYNAMIQ_STAGEHAND_CDP_URL` to the private browser-level WebSocket endpoint and
+    `DYNAMIQ_STAGEHAND_MODEL_API_KEY` to the key for the selected model on that worker.
+    Use a browser with a single working tab dedicated to the workflow. The operator retains
+    control of the browser lifecycle. Dynamiq ends its Stagehand session and disconnects
+    when the tool closes.
+
+    ```yaml
+    type: dynamiq.connections.ExistingChromium
+    cdp_url_env: DYNAMIQ_STAGEHAND_CDP_URL
+    ```
+
+    Local Chromium can provide a loopback WebSocket endpoint. For a hosted browser, use
+    its secure browser-level endpoint, such as the CDP URL from the
+    [Cloudbrowser virtual browser setup guide](https://cloudbrowser.tv/virtual-browser#virtual-browser-automation).
+    Keep the endpoint in the worker's secret configuration. The same endpoint is available to
+    workflows using this connection on that worker. Use a dedicated worker for trusted
+    workflows and run them one at a time so they do not navigate the same browser concurrently.
+    """
+
+    cdp_url_env: Literal["DYNAMIQ_STAGEHAND_CDP_URL"] = Field(
+        description="Name of the worker environment variable containing the browser-level WebSocket URL."
+    )
+
+    @property
+    def model_api_key(self) -> str | None:
+        return os.environ.get("DYNAMIQ_STAGEHAND_MODEL_API_KEY")
+
+    def get_cdp_url(self) -> str:
+        """Return the configured WebSocket endpoint without echoing invalid input."""
+        value = os.environ.get(self.cdp_url_env, "")
+        try:
+            endpoint = urlsplit(value)
+            secure = endpoint.scheme == "wss"
+            loopback = endpoint.scheme == "ws" and endpoint.hostname in {"127.0.0.1", "::1", "localhost"}
+            if (
+                (secure or loopback)
+                and endpoint.hostname
+                and endpoint.username is None
+                and endpoint.password is None
+                and (endpoint.port is None or endpoint.port > 0)
+                and "#" not in value
+                and not any(character.isspace() for character in value)
+            ):
+                return value
+        except ValueError:
+            pass
+        raise ValueError(f"{self.cdp_url_env} requires a browser-level WSS URL or a loopback WS URL.")
+
+    def connect(self):
+        pass
+
+
 class CuaOperatingSystemType(enum.Enum):
     """Operating system types supported by CUA."""
 

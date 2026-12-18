@@ -7,14 +7,18 @@ covered separately in tests/unit/nodes/agents/test_browser_sharing_wiring.py.
 import asyncio
 import io
 import logging
+import traceback
 from unittest.mock import AsyncMock, MagicMock
 
 import httpx
 import pytest
 from stagehand import APIStatusError, AuthenticationError, InternalServerError, NotFoundError
 
+from dynamiq import Workflow
 from dynamiq.connections import Browserbase as BrowserbaseConnection
 from dynamiq.connections import BrowserUse as BrowserUseConnection
+from dynamiq.connections import ExistingChromium
+from dynamiq.flows import Flow
 from dynamiq.nodes.agents.exceptions import ToolExecutionException
 from dynamiq.nodes.agents.shared_session import SharedSession
 from dynamiq.nodes.tools import stagehand as stagehand_module
@@ -104,6 +108,103 @@ class _FakeChooserWait:
 
     async def __aexit__(self, *exc_info):
         return False
+
+
+class TestExistingChromium:
+    def test_round_trip_keeps_credentials_on_the_worker(self, monkeypatch, tmp_path):
+        monkeypatch.setenv("DYNAMIQ_STAGEHAND_CDP_URL", "wss://chrome.example.test/devtools/browser/private-fixture")
+        monkeypatch.setenv("DYNAMIQ_STAGEHAND_MODEL_API_KEY", "private-model-fixture")
+        connection = ExistingChromium(cdp_url_env="DYNAMIQ_STAGEHAND_CDP_URL")
+        tool = Stagehand(connection=connection, model_name="openai/gpt-5")
+        path = str(tmp_path / "workflow.yaml")
+        Workflow(flow=Flow(nodes=[tool])).to_yaml_file(path)
+
+        with open(path) as yaml_file:
+            yaml_text = yaml_file.read()
+        assert "DYNAMIQ_STAGEHAND_CDP_URL" in yaml_text
+        assert "private-fixture" not in yaml_text
+        assert "private-model-fixture" not in yaml_text
+        loaded = Workflow.from_yaml_file(path, init_components=True).flow.nodes[0]
+        try:
+            assert isinstance(loaded.connection, ExistingChromium)
+            assert loaded.connection.get_cdp_url() == connection.get_cdp_url()
+            assert loaded._browserbase_client is None
+        finally:
+            loaded.close()
+            tool.close()
+
+    @pytest.mark.parametrize(
+        "endpoint",
+        [
+            "http://127.0.0.1:9222",
+            "ws://chrome.example.test/devtools/browser/private",
+            "wss://user:private@chrome.example.test/devtools/browser/id",
+            "wss://chrome.example.test/devtools/browser/id#private",
+            "wss://chrome.example.test:99999/devtools/browser/private",
+        ],
+    )
+    def test_endpoint_validation_hides_invalid_input(self, monkeypatch, endpoint):
+        monkeypatch.setenv("DYNAMIQ_STAGEHAND_CDP_URL", endpoint)
+        connection = ExistingChromium(cdp_url_env="DYNAMIQ_STAGEHAND_CDP_URL")
+        with pytest.raises(ValueError, match="browser-level WSS URL or a loopback WS URL") as exc:
+            connection.get_cdp_url()
+        assert "private" not in str(exc.value)
+
+    @pytest.mark.asyncio
+    async def test_local_server_and_playwright_use_same_operator_endpoint(self, monkeypatch):
+        endpoint = "wss://chrome.example.test/devtools/browser/id?token=test-fixture"
+        monkeypatch.setenv("DYNAMIQ_STAGEHAND_CDP_URL", endpoint)
+        monkeypatch.setenv("DYNAMIQ_STAGEHAND_MODEL_API_KEY", "fixture")
+        session = MagicMock()
+        session.data.session_id = "stagehand-session"
+        start = AsyncMock(return_value=session)
+        client = MagicMock()
+        client.sessions.start = start
+        local_stagehand = MagicMock(return_value=client)
+        monkeypatch.setattr(stagehand_module, "AsyncStagehand", local_stagehand)
+        tool = bare_stagehand(
+            connection=ExistingChromium(cdp_url_env="DYNAMIQ_STAGEHAND_CDP_URL"),
+            is_return_live_view_url_enabled=False,
+        )
+
+        await tool._init_client()
+
+        assert local_stagehand.call_args.kwargs["server"] == "local"
+        assert start.call_args.kwargs["browser"] == {"type": "local", "cdp_url": endpoint}
+        assert tool._session_id == "stagehand-session"
+        assert not tool.is_clone_safe_for_parallel()
+        assert await tool._get_connect_cdp_url() == endpoint
+        assert await tool.get_downloads_via_sdk(tool._session_id) == b""
+
+    @pytest.mark.asyncio
+    async def test_attach_error_does_not_surface_the_endpoint(self, monkeypatch):
+        endpoint = "wss://chrome.example.test/devtools/browser/id?token=private-fixture"
+        monkeypatch.setenv("DYNAMIQ_STAGEHAND_CDP_URL", endpoint)
+        monkeypatch.setenv("DYNAMIQ_STAGEHAND_MODEL_API_KEY", "fixture")
+        client = MagicMock()
+        client.sessions.start = AsyncMock(side_effect=RuntimeError(f"Browser rejected {endpoint}"))
+        monkeypatch.setattr(stagehand_module, "AsyncStagehand", MagicMock(return_value=client))
+        tool = bare_stagehand(connection=ExistingChromium(cdp_url_env="DYNAMIQ_STAGEHAND_CDP_URL"))
+
+        with pytest.raises(ToolExecutionException, match="Could not attach Stagehand to existing Chromium") as exc:
+            await tool._init_client()
+
+        assert "private-fixture" not in "".join(traceback.format_exception(exc.value))
+        assert "Browser rejected <cdp-url>" in str(exc.value)
+        assert tool._cdp_url is None
+
+    def test_error_detail_keeps_the_message_and_hides_the_endpoint(self, monkeypatch):
+        endpoint = "wss://chrome.example.test/devtools/browser/id?token=private/fixture"
+        monkeypatch.setenv("DYNAMIQ_STAGEHAND_CDP_URL", endpoint)
+        tool = bare_stagehand(connection=ExistingChromium(cdp_url_env="DYNAMIQ_STAGEHAND_CDP_URL"))
+        error = RuntimeError(
+            "No element matches 'Submit' on wss://chrome.example.test/devtools/browser/id "
+            "(token=private%2Ffixture, raw private/fixture)"
+        )
+
+        detail = tool._browser_error_detail(error)
+
+        assert detail == "No element matches 'Submit' on <cdp-url> (token=<redacted>, raw <redacted>)"
 
 
 class TestCallKwargsMapping:
