@@ -70,6 +70,10 @@ Good documentation is key to a successful project. If you find areas in our docu
 
 10. **Open a Pull Request:** Open a pull request from your fork to the main repository, and fill in the template: what changes and why, whether saved workflows still load, what you ran, and any related issues.
 
+### Changing a Workflow
+
+GitHub runs the commit that `.github/workflows/actions.lock` records for each action the workflows use. After adding a workflow or changing a `uses:` line, run [`gh actions-lock`](https://docs.github.com/en/actions/how-tos/secure-your-work/lock-workflow-dependencies) at the repository root and commit the lockfile with the change. It is a GitHub CLI extension: `gh extension install github/gh-actions-lock`.
+
 ## Code Style
 
 Please follow the code style used in the project. We use [PEP 8](https://www.python.org/dev/peps/pep-0008/) for Python code. Ensure your code passes all linting checks before submitting a pull request. [AGENTS.md](AGENTS.md) lists the project's conventions, the checks CI runs and what to look for when reviewing.
