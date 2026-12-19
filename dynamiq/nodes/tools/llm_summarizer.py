@@ -185,7 +185,7 @@ Parameter Guide:
         check_cancellation(config)
         result = self.llm.run(
             input_data={},
-            prompt=Prompt(messages=[Message(role="user", content=prompt)]),
+            prompt=Prompt(messages=[Message(role="user", content=prompt, static=True)]),
             config=config,
             **(kwargs | {"parent_run_id": kwargs.get("run_id")}),
         )
