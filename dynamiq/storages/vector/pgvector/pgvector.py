@@ -1099,8 +1099,9 @@ class PGVectorStore(BaseVectorStore, DryRunMixin):
                 result = self._execute_sql_query(query, cursor=cur)
                 records = result.fetchall()
 
-                documents = self._convert_query_result_to_documents(records)
-                return documents
+                return self._convert_query_result_to_documents(
+                    records, content_key=content_key, embedding_key=embedding_key
+                )
 
     def get_documents_by_id(
         self,
@@ -1306,8 +1307,9 @@ class PGVectorStore(BaseVectorStore, DryRunMixin):
                 result = self._execute_sql_query(sql_query, params, cursor=cur)
                 records = result.fetchall()
 
-                documents = self._convert_query_result_to_documents(records)
-                return documents
+                return self._convert_query_result_to_documents(
+                    records, content_key=content_key, embedding_key=embedding_key
+                )
 
     def _keyword_retrieval(
         self,
@@ -1368,8 +1370,9 @@ class PGVectorStore(BaseVectorStore, DryRunMixin):
                 result = self._execute_sql_query(sql_query, (query, *params), cursor=cur)
                 records = result.fetchall()
 
-                documents = self._convert_query_result_to_documents(records)
-                return documents
+                return self._convert_query_result_to_documents(
+                    records, content_key=content_key, embedding_key=embedding_key
+                )
 
     def _hybrid_retrieval(
         self,
@@ -1547,8 +1550,9 @@ class PGVectorStore(BaseVectorStore, DryRunMixin):
                 result = self._execute_sql_query(sql_query, params, cursor=cur)
                 records = result.fetchall()
 
-                documents = self._convert_query_result_to_documents(records)
-                return documents
+                return self._convert_query_result_to_documents(
+                    records, content_key=content_key, embedding_key=embedding_key
+                )
 
     def close(self):
         """Close the connection to the PostgreSQL database."""
