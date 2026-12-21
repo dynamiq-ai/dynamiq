@@ -32,6 +32,16 @@ CHROMA_OPERATOR_MAPPING = {
     "not in": "$nin",
     "contains_any": "$in",
 }
+NEGATED_CHROMA_OPERATOR_MAPPING = {
+    "$eq": "$ne",
+    "$ne": "$eq",
+    "$gt": "$lte",
+    "$gte": "$lt",
+    "$lt": "$gte",
+    "$lte": "$gt",
+    "$in": "$nin",
+    "$nin": "$in",
+}
 WRITE_BATCH_SIZE = 100
 METADATA_FIELD_PREFIX = "metadata."
 # The filter field _normalize_filters reads as the document ids rather than a metadata key.
@@ -607,12 +617,13 @@ class ChromaVectorStore(BaseVectorStore, DryRunMixin):
         return ids, where, where_document
 
     @staticmethod
-    def _process_filter_node(node: dict[str, Any]) -> dict[str, Any]:
+    def _process_filter_node(node: dict[str, Any], negated: bool = False) -> dict[str, Any]:
         """
         Process a single node in the filter structure.
 
         Args:
             node (Dict[str, Any]): A dictionary representing a filter node.
+            negated (bool): Whether the node is being negated by an enclosing NOT operator.
 
         Returns:
             Dict[str, Any]: The processed filter node.
@@ -621,40 +632,51 @@ class ChromaVectorStore(BaseVectorStore, DryRunMixin):
             ValueError: If the node structure is invalid.
         """
         if "operator" in node and "conditions" in node:
-            return ChromaVectorStore._process_logic_node(node)
+            return ChromaVectorStore._process_logic_node(node, negated=negated)
         elif "field" in node and "operator" in node and "value" in node:
-            return ChromaVectorStore._process_comparison_node(node)
+            return ChromaVectorStore._process_comparison_node(node, negated=negated)
         else:
             raise ValueError("Invalid filter node structure")
 
     @staticmethod
-    def _process_logic_node(node: dict[str, Any]) -> dict[str, Any]:
+    def _process_logic_node(node: dict[str, Any], negated: bool = False) -> dict[str, Any]:
         """
         Process a logic node in the filter structure.
 
         Args:
             node (Dict[str, Any]): A dictionary representing a logic node.
+            negated (bool): Whether the node is being negated by an enclosing NOT operator.
 
         Returns:
             Dict[str, Any]: The processed logic node.
         """
         operator = node["operator"].lower()
+        if operator == "not":
+            # NOT negates the AND of its conditions: NOT(A AND B) == (NOT A) OR (NOT B),
+            # and double negation restores the AND.
+            negated = not negated
+            operator = "and"
+        if operator not in ("and", "or"):
+            raise ValueError(f"Unsupported logical operator: {node['operator']}")
+
+        # De Morgan's law pushes negation down to the leaves because Chroma has no $not operator.
+        effective_operator = ("or" if operator == "and" else "and") if negated else operator
         conditions = [
-            ChromaVectorStore._process_filter_node(condition)
-            for condition in node["conditions"]
+            ChromaVectorStore._process_filter_node(condition, negated=negated) for condition in node["conditions"]
         ]
         # Chroma rejects an $and or $or with fewer than two clauses, and one clause means the same on its own.
-        if operator in ("and", "or") and len(conditions) == 1:
+        if len(conditions) == 1:
             return conditions[0]
-        return {f"${operator}": conditions}
+        return {f"${effective_operator}": conditions}
 
     @staticmethod
-    def _process_comparison_node(node: dict[str, Any]) -> dict[str, Any]:
+    def _process_comparison_node(node: dict[str, Any], negated: bool = False) -> dict[str, Any]:
         """
         Process a comparison node in the filter structure.
 
         Args:
             node (Dict[str, Any]): A dictionary representing a comparison node.
+            negated (bool): Whether the comparison is being negated by an enclosing NOT operator.
 
         Returns:
             Dict[str, Any]: The processed comparison node.
@@ -677,6 +699,13 @@ class ChromaVectorStore(BaseVectorStore, DryRunMixin):
 
         if chroma_operator is None:
             raise ValueError(f"Unsupported operator: {operator}")
+        if negated:
+            if field in (DOCUMENT_IDS_FIELD, "content"):
+                raise ValueError(
+                    "Chroma filters document IDs and content only in conditions that every document must match, "
+                    f"not inside OR or NOT groups: {node}."
+                )
+            chroma_operator = NEGATED_CHROMA_OPERATOR_MAPPING[chroma_operator]
         if chroma_operator in ("$in", "$nin") and field not in (DOCUMENT_IDS_FIELD, "content"):
             return ChromaVectorStore._membership_clause(field, value, negated=chroma_operator == "$nin")
 
