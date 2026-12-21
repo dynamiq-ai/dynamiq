@@ -740,7 +740,8 @@ class BaseLLM(ConnectionNode):
         """
         message = response.choices[0].message
         content = message.content
-        if not content:
+        # A blocked reply keeps raising below, so agents stop and the fallback LLM runs.
+        if not content and response.choices[0].finish_reason != "content_filter":
             refusal = getattr(message, "refusal", None)
             if isinstance(refusal, str) and refusal:
                 content = refusal

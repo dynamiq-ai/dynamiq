@@ -4,6 +4,7 @@ import pytest
 
 from dynamiq.connections import OpenAI as OpenAIConnection
 from dynamiq.nodes.llms._openai_sdk import _Assembly
+from dynamiq.nodes.llms.base import LLMContentFilteredError
 from dynamiq.nodes.llms.openai import OpenAI
 from dynamiq.runnables import RunnableConfig
 
@@ -71,6 +72,15 @@ def test_none_content_without_refusal_stays_none(llm):
     )
 
     assert result == {"content": None}
+
+
+@pytest.mark.parametrize("content", [None, ""])
+def test_blocked_reply_with_refusal_still_raises(llm, content):
+    with pytest.raises(LLMContentFilteredError):
+        llm._handle_completion_response(
+            _mock_response(content, refusal="Blocked by the provider.", finish_reason="content_filter"),
+            config=RunnableConfig(callbacks=[]),
+        )
 
 
 def test_streamed_refusal_from_openai_sdk_accumulator_is_preserved(llm):
