@@ -341,8 +341,11 @@ class PostgreSQL(MemoryBackend):
                     where_clauses.append(SQL("({})").format(SQL(" OR ").join(conditions)))
 
         if query:
-            where_clauses.append(SQL("{content_col} ILIKE %s").format(content_col=Identifier(self.content_col)))
-            params.append(f"%{query}%")
+            escaped_query = query.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+            where_clauses.append(
+                SQL(r"{content_col} ILIKE %s ESCAPE '\'").format(content_col=Identifier(self.content_col))
+            )
+            params.append(f"%{escaped_query}%")
 
         if not where_clauses:
             return SQL(""), []
