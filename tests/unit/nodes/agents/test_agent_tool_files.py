@@ -22,6 +22,7 @@ from dynamiq.connections import E2B
 from dynamiq.connections import CuaDesktop as CuaDesktopConnection
 from dynamiq.nodes import Node, NodeGroup
 from dynamiq.nodes.agents import Agent
+from dynamiq.nodes.agents.exceptions import ToolExecutionException
 from dynamiq.nodes.agents.hooks import Hook, Modify, RegexHook, ToolResult
 from dynamiq.nodes.agents.utils import ToolOutputSandboxPersistenceConfig
 from dynamiq.nodes.tools.agent_tool import SubAgentTool
@@ -1167,6 +1168,31 @@ def test_an_output_is_kept_whole_only_when_the_agent_cuts_it_and_may_keep_it(tru
     kept = [(path.rsplit("/", 1)[0], content) for path, content in stored().items()]
     assert kept == ([("/home/user/.tools/long", NUMBERS.encode())] if truncate_enabled and keeping_enabled else [])
     assert shown in recorder.sent_text(1)
+
+
+class LongError(Long):
+    """Fails with more than the agent shows the model."""
+
+    name: str = "long-error"
+
+    def execute(self, input_data: RowsInput, config: RunnableConfig | None = None, **kwargs) -> dict[str, Any]:
+        raise ToolExecutionException(f"HTTP 502: {NUMBERS}", recoverable=True)
+
+
+@pytest.mark.parametrize("mode", [InferenceMode.XML, InferenceMode.FUNCTION_CALLING])
+@pytest.mark.parametrize("truncate_enabled", [True, False])
+def test_a_tool_error_is_cut_as_an_output_is(truncate_enabled, mode):
+    agent = build_agent(
+        tools=[LongError()], mode=mode, tool_output_max_length=50, tool_output_truncate_enabled=truncate_enabled
+    )
+
+    result, recorder = run_scripted(agent, mode, [tool_step("long-error"), final_step("done")])
+
+    assert result.status == RunnableStatus.SUCCESS
+    sent = recorder.sent_text(1)
+    assert "Tool 'long-error' failed" in sent
+    assert ("...[Content truncated]..." in sent) is truncate_enabled
+    assert (NUMBERS in sent) is not truncate_enabled
 
 
 class InboxInput(BaseModel):
