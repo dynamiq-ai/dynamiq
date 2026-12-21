@@ -182,27 +182,37 @@ class ScaleSerpTool(ConnectionNode):
     def _handle_response(
         self, response: Any, request_kwargs: dict, search_type: Any, query: str | None, url: str | None
     ) -> dict[str, Any]:
-        if response.status_code < 400 and request_kwargs["params"].get("output") in ("html", "csv"):
+        if response.status_code >= 400:
+            try:
+                body = response.json()
+                request_info = body.get("request_info") if isinstance(body, dict) else None
+                if isinstance(request_info, dict) and request_info.get("message"):
+                    error_message = request_info["message"]
+                else:
+                    error_message = body
+            except ValueError:
+                error_message = response.text
+            error = f"HTTP {response.status_code}: {error_message}"
+            if self.connection.api_key:
+                error = error.replace(self.connection.api_key, "***")
+            logger.error(f"Tool {self.name} - {self.id}: failed to get results. Error: {error}")
+            raise ToolExecutionException(
+                f"Tool '{self.name}' failed to retrieve search results. "
+                f"Error: {error}. Please analyze the error and take appropriate action.",
+                recoverable=True,
+            )
+        if request_kwargs["params"].get("output") in ("html", "csv"):
             # These outputs are the page or a table rather than JSON, so there are no results to pick out.
             if self.is_optimized_for_agents:
                 return {"content": response.text}
             return {
                 "content": {"result": response.text, "sources_with_url": [], "urls": [], "raw_response": response.text}
             }
-        return self._handle_search_response(response.json(), response.status_code, search_type, query, url)
+        return self._handle_search_response(response.json(), search_type, query, url)
 
     def _handle_search_response(
-        self, search_result: dict, status_code: int, search_type: Any, query: str | None, url: str | None
+        self, search_result: dict, search_type: Any, query: str | None, url: str | None
     ) -> dict[str, Any]:
-        if status_code >= 400:
-            error_message = search_result.get("request_info", {}).get("message")
-            logger.error(f"Tool {self.name} - {self.id}: failed to get results. Error: {str(error_message)}")
-            raise ToolExecutionException(
-                f"Tool '{self.name}' failed to retrieve search results. "
-                f"Error: {str(error_message)}. Please analyze the error and take appropriate action.",
-                recoverable=True,
-            )
-
         formatted_results = self._format_search_results(search_result, search_type)
         content_results = search_result.get(search_type.result_key, [])
         sources_with_url = [f"[{result.get('title')}]({result.get('link')})" for result in content_results]
