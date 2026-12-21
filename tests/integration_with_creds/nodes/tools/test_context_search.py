@@ -21,7 +21,7 @@ def assert_cited_highlights(result):
     assert result.output["urls"]
     assert len(result.output["urls"]) <= 2
     assert all(url.startswith("https://") for url in result.output["urls"])
-    assert any(source["highlights_status"] == "SUCCESS" and source["content"] for source in result.output["sources"])
+    assert any(source["content"] for source in result.output["sources"])
     assert result.output["content"]
 
 

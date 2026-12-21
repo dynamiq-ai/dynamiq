@@ -11,9 +11,6 @@ from dynamiq.nodes.types import ActionType
 from dynamiq.runnables import RunnableConfig
 from dynamiq.types.cancellation import check_cancellation
 
-HIGHLIGHTS_SUCCESS = "SUCCESS"
-HIGHLIGHTS_NOT_RETURNED = "NOT_RETURNED"
-
 
 class ContextSearchInputSchema(BaseModel):
     """Inputs for a Context.dev web search."""
@@ -29,21 +26,15 @@ class ContextSearchInputSchema(BaseModel):
         return value
 
 
-class _Highlights(BaseModel):
-    code: str | None = None
-    highlights: list[str] | None = None
-
-
 class _SearchResult(BaseModel):
     url: str = Field(min_length=1)
     title: str | None = None
     description: str | None = None
-    highlights: _Highlights | None = None
+    highlights: list[str] | None = None
 
 
 class _SearchResponse(BaseModel):
     results: list[_SearchResult]
-    partial: bool = False
 
 
 class ContextSearchTool(ConnectionNode):
@@ -70,8 +61,8 @@ class ContextSearchTool(ConnectionNode):
             "headers": self.connection.headers,
             "json": {
                 "query": input_data.query,
-                "numResults": input_data.max_results if input_data.max_results is not None else self.max_results,
-                "highlightsOptions": {"enabled": True},
+                "limit": input_data.max_results if input_data.max_results is not None else self.max_results,
+                "index": {"id": "web", "highlights": {}},
             },
             "timeout": self.timeout,
         }
@@ -81,6 +72,7 @@ class ContextSearchTool(ConnectionNode):
             message = f"Context.dev returned HTTP {response.status_code}."
             guidance = {
                 HTTPStatus.UNAUTHORIZED: "Check your Context.dev API key.",
+                HTTPStatus.PAYMENT_REQUIRED: "Your account is out of credits. Add credits or wait for the next refill.",
                 HTTPStatus.FORBIDDEN: "Check your key permissions and account access.",
                 HTTPStatus.TOO_MANY_REQUESTS: "Retry later and check your account limits.",
             }.get(response.status_code)
@@ -95,36 +87,25 @@ class ContextSearchTool(ConnectionNode):
             data = _SearchResponse.model_validate(raw_response)
         except ValidationError:
             raise ToolExecutionException("Context.dev returned an invalid search response.", recoverable=True) from None
-        sources = []
-        for result in data.results:
-            passages = (
-                result.highlights.highlights
-                if result.highlights and result.highlights.code == HIGHLIGHTS_SUCCESS
-                else None
-            )
-            sources.append(
-                {
-                    "url": result.url,
-                    "title": result.title or result.url,
-                    "content": "\n".join(passages or []) or result.description or "",
-                    "highlights_status": (result.highlights.code if result.highlights else None)
-                    or HIGHLIGHTS_NOT_RETURNED,
-                }
-            )
+        sources = [
+            {
+                "url": result.url,
+                "title": result.title or result.url,
+                "content": "\n".join(result.highlights or []) or result.description or "",
+            }
+            for result in data.results
+        ]
         text = "\n\n".join(f"[{s['title']}]({s['url']})\n{s['content']}" for s in sources)
         text = text or "No results returned by web search."
-        if data.partial:
-            text = "Search returned partial results.\n\n" + text
         urls = [source["url"] for source in sources]
         if self.is_optimized_for_agents:
-            return {"content": text, "urls": urls, "sources": sources, "partial": data.partial}
+            return {"content": text, "urls": urls, "sources": sources}
         return {
             "content": {
                 "result": text,
                 "sources_with_url": [f"- [{s['title']}]({s['url']})" for s in sources],
                 "urls": urls,
                 "raw_response": raw_response,
-                "partial": data.partial,
             }
         }
 

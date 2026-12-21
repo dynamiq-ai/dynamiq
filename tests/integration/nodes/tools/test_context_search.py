@@ -23,10 +23,10 @@ def context_response():
                 "title": "Python docs",
                 "url": "https://docs.python.org/3/",
                 "description": "Python documentation",
-                "highlights": {"code": "SUCCESS", "highlights": ["The Python standard library"]},
+                "highlights": ["The Python standard library"],
             }
         ],
-        "partial": True,
+        "next_cursor": None,
         "key_metadata": {"credits_remaining": 100},
     }
 
@@ -44,13 +44,12 @@ def test_context_workflow_roundtrip_and_tracing(tmp_path, mocker, context_respon
     assert result.status == RunnableStatus.SUCCESS
     output = result.output[tool.id]["output"]["content"]
     assert output["urls"] == ["https://docs.python.org/3/"]
-    assert output["partial"] is True
     assert "Python standard library" in output["result"]
     assert output["raw_response"] == context_response
     assert request.call_args.kwargs["json"] == {
         "query": "Python standard library",
-        "numResults": 2,
-        "highlightsOptions": {"enabled": True},
+        "limit": 2,
+        "index": {"id": "web", "highlights": {}},
     }
     assert request.call_args.kwargs["timeout"] == 60
     assert request.call_args.kwargs["allow_redirects"] is False
@@ -66,14 +65,13 @@ async def test_context_native_async_agent_output(mocker, context_response):
     client = Mock()
     client.request = AsyncMock(
         return_value=httpx.Response(
-            200, json=context_response, request=httpx.Request("POST", "https://api.context.dev/v1/web/search")
+            200, json=context_response, request=httpx.Request("POST", "https://api.context.dev/v1/search")
         )
     )
     mocker.patch.object(ContextSearchTool, "get_async_client", new=AsyncMock(return_value=client))
     result = await tool.run_async({"query": "Python documentation"})
     assert result.status == RunnableStatus.SUCCESS
     assert result.output["urls"] == ["https://docs.python.org/3/"]
-    assert result.output["partial"] is True
     assert "The Python standard library" in result.output["content"]
     assert "credits_remaining" not in result.output["content"]
     assert client.request.call_args.kwargs["follow_redirects"] is False
@@ -108,28 +106,43 @@ def test_context_invalid_response_is_failure(mocker, payload):
 
 
 @pytest.mark.parametrize(
-    "response",
+    ("response", "expected_text"),
     [
-        {"results": []},
-        {
-            "results": [
-                {
-                    "url": "https://example.com",
-                    "title": None,
-                    "description": "Snippet",
-                    "highlights": {"code": "TIMEOUT", "highlights": None},
-                }
-            ]
-        },
+        ({"results": []}, "No results returned by web search."),
+        (
+            {"results": [{"url": "https://example.com", "title": None, "description": "Snippet"}]},
+            "[https://example.com](https://example.com)\nSnippet",
+        ),
+        (
+            {"results": [{"url": "https://example.com", "title": "T", "description": "Snippet", "highlights": []}]},
+            "[T](https://example.com)\nSnippet",
+        ),
     ],
 )
-def test_context_empty_and_unavailable_highlights_are_success(mocker, response):
+def test_context_empty_and_unavailable_highlights_are_success(mocker, response, expected_text):
     request = mocker.patch("requests.request", return_value=Mock(status_code=200))
     request.return_value.json.return_value = response
     result = ContextSearchTool(connection=Context(api_key="test-key")).run({"query": "q"})
     assert result.status == RunnableStatus.SUCCESS
     assert result.output["content"]["raw_response"] == response
-    assert result.output["content"]["result"]
+    assert result.output["content"]["result"] == expected_text
+
+
+@pytest.mark.parametrize(
+    ("status_code", "guidance"),
+    [
+        (401, "Check your Context.dev API key."),
+        (402, "Your account is out of credits."),
+        (429, "Retry later"),
+        (503, "Retry the search later."),
+    ],
+)
+def test_context_error_status_explains_what_to_do(mocker, status_code, guidance):
+    mocker.patch("requests.request", return_value=Mock(status_code=status_code))
+    result = ContextSearchTool(connection=Context(api_key="test-key")).run({"query": "q"})
+    assert result.status == RunnableStatus.FAILURE
+    assert f"HTTP {status_code}" in result.error.message
+    assert guidance in result.error.message
 
 
 @pytest.mark.parametrize("error", [requests.Timeout("timeout"), requests.HTTPError("429 Too Many Requests")])

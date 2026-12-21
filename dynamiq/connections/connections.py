@@ -1983,7 +1983,7 @@ class Exa(Http):
 class Context(Http):
     """Connection to Context.dev, authenticated with CONTEXT_DEV_API_KEY."""
 
-    url: Literal["https://api.context.dev/v1/web/search"] = "https://api.context.dev/v1/web/search"
+    url: Literal["https://api.context.dev/v1/search"] = "https://api.context.dev/v1/search"
     method: Literal[HTTPMethod.POST] = HTTPMethod.POST
     api_key: str = Field(
         default_factory=partial(get_env_var, "CONTEXT_DEV_API_KEY"), min_length=1, validate_default=True
