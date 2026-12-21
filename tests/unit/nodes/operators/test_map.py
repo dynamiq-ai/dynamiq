@@ -144,7 +144,9 @@ def test_the_items_of_a_parallel_map_ask_one_at_a_time_and_each_reads_its_own_re
 
 def test_an_item_whose_timeout_passes_while_it_waits_for_its_turn_never_asks():
     queue = Queue()
-    client = ReplyByAskingId({"ask": queue}, hold=1.5)
+    # Each item's timeout starts when the item does. Holding the turn for 3 s, not just past 1 s, keeps an item that
+    # starts late on a loaded machine from reaching its turn before its own timeout has passed.
+    client = ReplyByAskingId({"ask": queue}, hold=3)
     config = RunnableConfig(callbacks=[client], nodes_override={"ask": input_override(queue, timeout=0.9)})
     ask = HumanFeedbackTool(
         id="ask", input_method=FeedbackMethod.STREAM, error_handling=ErrorHandling(timeout_seconds=1)
@@ -153,7 +155,8 @@ def test_an_item_whose_timeout_passes_while_it_waits_for_its_turn_never_asks():
     Workflow(flow=Flow(nodes=[Map(id="map", node=ask, max_workers=3)])).run(
         input_data={"input": [{"input": f"item {i}?"} for i in range(3)]}, config=config
     )
-    time.sleep(1)
+    # Give the waiting threads time to take the turn once the hold ends, so the check covers what they do then.
+    time.sleep(3)
 
     # The first request holds the turn past every item's 1 s timeout. The other items time out waiting for it,
     # and their threads, which outlive the timeout, give up instead of asking for items already failed.

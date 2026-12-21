@@ -234,8 +234,8 @@ class TestBuildRequest:
             ("gpt-5.1-codex", {}, BASE_URL, True),
             ("responses/gpt-5.5", {}, BASE_URL, True),
             ("gpt-5.5", {"tools": TOOLS, "reasoning_effort": "low"}, BASE_URL, True),
-            # OpenAI's API reasons by default; LiteLLM assumes a compatible server does not.
-            ("gpt-5.5", {"tools": TOOLS}, OPENAI_URL, True),
+            # LiteLLM keeps tools on Chat Completions when no reasoning effort is set, even on OpenAI's API.
+            ("gpt-5.5", {"tools": TOOLS}, OPENAI_URL, False),
             ("gpt-5.5", {"tools": TOOLS}, BASE_URL, False),
             ("gpt-5.5", {"tools": TOOLS, "reasoning_effort": "none"}, OPENAI_URL, False),
             ("gpt-5-mini", {"tools": TOOLS, "reasoning_effort": "low"}, OPENAI_URL, False),
