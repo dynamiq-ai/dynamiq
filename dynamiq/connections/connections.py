@@ -1196,6 +1196,42 @@ class Neo4j(BaseConnection):
         return driver
 
 
+class HydraDB(BaseConnection):
+    """Connection to a HydraDB graph over Bolt.
+
+    HydraDB speaks Bolt, so this uses the ``neo4j`` driver. The token is the password. HydraDB
+    ignores the username, but Bolt requires a non-empty one. ``database`` is the HydraDB graph id;
+    the server rejects Neo4j's default name ``neo4j``.
+    """
+
+    uri: str = Field(default_factory=partial(get_env_var, "HYDRADB_URI", "bolt://localhost:7687"))
+    token: str = Field(default_factory=partial(get_env_var, "HYDRADB_TOKEN"))
+    username: str = Field(default_factory=partial(get_env_var, "HYDRADB_USERNAME", "dynamiq"))
+    database: str = Field(default_factory=partial(get_env_var, "HYDRADB_DATABASE", "default"))
+    connectivity_verification_enabled: bool = Field(
+        default=True,
+        validation_alias="verify_connectivity",
+    )
+
+    @model_validator(mode="after")
+    def _credentials_present(self) -> "HydraDB":
+        # Defaults are not validated against the field type, so a missing token arrives as None
+        # rather than failing the ``str`` annotation. Never treat that as a configured credential.
+        if not isinstance(self.token, str) or not self.token.strip():
+            raise ValueError("HydraDB token is required.")
+        if not isinstance(self.username, str) or not self.username.strip():
+            raise ValueError("HydraDB username must be a non-empty string.")
+        return self
+
+    def connect(self) -> "Neo4jDriver":
+        from neo4j import GraphDatabase
+
+        driver = GraphDatabase.driver(self.uri, auth=(self.username, self.token))
+        if self.connectivity_verification_enabled:
+            driver.verify_connectivity()
+        return driver
+
+
 class WeaviateDeploymentType(str, enum.Enum):
     """
     Defines various deployment types for different Weaviate deployments.
@@ -1456,61 +1492,6 @@ class ScaleSerp(Http):
         return self
 
 
-class Serply(Http):
-    """
-    Connection class for Serply Search API.
-    """
-
-    url: str = "https://api.serply.io"
-    api_key: str = Field(default_factory=partial(get_env_var, "SERPLY_API_KEY"))
-    method: str = HTTPMethod.GET
-
-    model_config = ConfigDict(arbitrary_types_allowed=True)
-
-    @model_validator(mode="after")
-    def setup_headers(self):
-        """Setup headers after model validation."""
-        if self.api_key:
-            self.headers.update({"X-Api-Key": self.api_key, "User-Agent": "dynamiq"})
-        return self
-
-
-class FXMacroData(Http):
-    """
-    Connection class for the FXMacroData API.
-
-    The API key is optional. USD release data, the USD release calendar and the data catalogue
-    answer without one; other currencies and FX rates need a key.
-    """
-
-    url: str = "https://api.fxmacrodata.com"
-    api_key: str | None = Field(default_factory=partial(get_env_var, "FXMACRODATA_API_KEY"))
-    method: str = HTTPMethod.GET
-
-    model_config = ConfigDict(arbitrary_types_allowed=True)
-
-    @property
-    def has_valid_api_key(self) -> bool:
-        """True when the key is printable ASCII with no whitespace (checked without echoing it)."""
-        key = self.api_key
-        return bool(key) and key.isascii() and key.isprintable() and " " not in key
-
-    @model_validator(mode="after")
-    def setup_headers(self):
-        """Setup headers after model validation.
-
-        The key is stripped, and only a well-formed key is put in the header. A malformed key is
-        reported by the tool at call time, so the HTTP library never sees it (its errors would
-        include the header value).
-        """
-        self.headers.update({"User-Agent": "dynamiq"})
-        if self.api_key is not None:
-            self.api_key = self.api_key.strip() or None
-        if self.has_valid_api_key:
-            self.headers.update({"X-API-Key": self.api_key})
-        return self
-
-
 class ZenRows(Http):
     """
     Connection class for ZenRows Scrape API.
@@ -1595,6 +1576,27 @@ class Daytona(BaseApiKeyConnection):
                 target=self.target,
             )
             self._client = DaytonaSDK(config)
+        return self._client
+
+
+class Boxd(BaseApiKeyConnection):
+    api_key: str = Field(default_factory=partial(get_env_var, "BOXD_API_KEY"))
+    org: str | None = Field(default_factory=partial(get_env_var, "BOXD_ORG", None))
+    region: str | None = Field(default_factory=partial(get_env_var, "BOXD_REGION", None))
+
+    _client: Any = PrivateAttr(default=None)
+
+    def connect(self):
+        pass
+
+    def get_client(self):
+        """Get or create a cached boxd SDK client instance."""
+        if self._client is None:
+            if not self.api_key:
+                raise ValueError("A boxd API key is required. Set BOXD_API_KEY or pass api_key to the connection.")
+            from boxd import Boxd as BoxdSDK
+
+            self._client = BoxdSDK(api_key=self.api_key, region=self.region)
         return self._client
 
 
@@ -2736,24 +2738,6 @@ class DatabricksSQL(BaseConnection):
 class OpenRouter(BaseApiKeyConnection):
     api_key: str = Field(default_factory=partial(get_env_var, "OPENROUTER_API_KEY"))
     url: str = Field(default_factory=partial(get_env_var, "OPENROUTER_API_BASE", "https://openrouter.ai/api/v1"))
-
-    def connect(self):
-        pass
-
-    @property
-    def conn_params(self) -> dict:
-        """
-        Returns the parameters required for connection.
-        """
-        return {
-            "api_base": self.url,
-            "api_key": self.api_key,
-        }
-
-
-class AtlasCloud(BaseApiKeyConnection):
-    api_key: str = Field(default_factory=partial(get_env_var, "ATLASCLOUD_API_KEY"))
-    url: str = Field(default_factory=partial(get_env_var, "ATLASCLOUD_API_BASE", "https://api.atlascloud.ai/v1"))
 
     def connect(self):
         pass

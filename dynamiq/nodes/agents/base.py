@@ -84,6 +84,7 @@ from dynamiq.nodes.agents.utils import (
     is_image_file,
     is_video_file,
     media_url,
+    process_tool_output_for_agent,
     process_tool_output_with_sandbox_persistence,
     summarize_binary_tool_output,
     told_file_names,
@@ -2674,7 +2675,14 @@ class Agent(AgentIterativeCheckpointMixin, Node):
                             **kwargs,
                         ).value
                         error_message = failed.error if failed.error is not None else str(failed.content)
-                    raise ToolExecutionException(error_message)
+                    # An error can quote a whole response body, so it is cut as an output is, once the hooks saw it all.
+                    raise ToolExecutionException(
+                        process_tool_output_for_agent(
+                            error_message,
+                            max_tokens=self.tool_output_max_length,
+                            truncate=self.tool_output_truncate_enabled,
+                        )
+                    )
                 elif issubclass(tool_result.error.type, HookStopException):
                     raise HookStopException(error_message)
                 elif issubclass(tool_result.error.type, InputStreamingTimeoutError):
