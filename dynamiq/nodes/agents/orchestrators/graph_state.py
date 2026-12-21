@@ -1,5 +1,6 @@
 import copy
 import json
+import re
 from typing import Any, ClassVar
 
 from pydantic import BaseModel, Field, model_validator
@@ -18,14 +19,21 @@ from dynamiq.types.cancellation import CanceledException
 from dynamiq.utils.logger import logger
 
 
-def _parse_manager_agent_input(result: str) -> Any:
-    normalized_result = result.strip()
+_THINK_BLOCK_PREFIX_RE = re.compile(r"^(?:\s*<think>.*?</think>\s*)+", re.IGNORECASE | re.DOTALL)
+
+
+def _strip_manager_json_wrapper(result: str) -> str:
+    normalized_result = _THINK_BLOCK_PREFIX_RE.sub("", result).strip()
     if normalized_result.startswith("```") and normalized_result.endswith("```"):
         opening_fence, separator, fenced_result = normalized_result.partition("\n")
         if separator and opening_fence.strip().lower() in {"```", "```json"}:
             normalized_result = fenced_result.rsplit("```", 1)[0].strip()
 
-    return json.loads(normalized_result)["input"]
+    return normalized_result
+
+
+def _parse_manager_agent_input(result: str) -> Any:
+    return json.loads(_strip_manager_json_wrapper(result))["input"]
 
 
 class StateInputSchema(BaseModel):

@@ -1456,61 +1456,6 @@ class ScaleSerp(Http):
         return self
 
 
-class Serply(Http):
-    """
-    Connection class for Serply Search API.
-    """
-
-    url: str = "https://api.serply.io"
-    api_key: str = Field(default_factory=partial(get_env_var, "SERPLY_API_KEY"))
-    method: str = HTTPMethod.GET
-
-    model_config = ConfigDict(arbitrary_types_allowed=True)
-
-    @model_validator(mode="after")
-    def setup_headers(self):
-        """Setup headers after model validation."""
-        if self.api_key:
-            self.headers.update({"X-Api-Key": self.api_key, "User-Agent": "dynamiq"})
-        return self
-
-
-class FXMacroData(Http):
-    """
-    Connection class for the FXMacroData API.
-
-    The API key is optional. USD release data, the USD release calendar and the data catalogue
-    answer without one; other currencies and FX rates need a key.
-    """
-
-    url: str = "https://api.fxmacrodata.com"
-    api_key: str | None = Field(default_factory=partial(get_env_var, "FXMACRODATA_API_KEY"))
-    method: str = HTTPMethod.GET
-
-    model_config = ConfigDict(arbitrary_types_allowed=True)
-
-    @property
-    def has_valid_api_key(self) -> bool:
-        """True when the key is printable ASCII with no whitespace (checked without echoing it)."""
-        key = self.api_key
-        return bool(key) and key.isascii() and key.isprintable() and " " not in key
-
-    @model_validator(mode="after")
-    def setup_headers(self):
-        """Setup headers after model validation.
-
-        The key is stripped, and only a well-formed key is put in the header. A malformed key is
-        reported by the tool at call time, so the HTTP library never sees it (its errors would
-        include the header value).
-        """
-        self.headers.update({"User-Agent": "dynamiq"})
-        if self.api_key is not None:
-            self.api_key = self.api_key.strip() or None
-        if self.has_valid_api_key:
-            self.headers.update({"X-API-Key": self.api_key})
-        return self
-
-
 class ZenRows(Http):
     """
     Connection class for ZenRows Scrape API.
@@ -2752,24 +2697,6 @@ class DatabricksSQL(BaseConnection):
 class OpenRouter(BaseApiKeyConnection):
     api_key: str = Field(default_factory=partial(get_env_var, "OPENROUTER_API_KEY"))
     url: str = Field(default_factory=partial(get_env_var, "OPENROUTER_API_BASE", "https://openrouter.ai/api/v1"))
-
-    def connect(self):
-        pass
-
-    @property
-    def conn_params(self) -> dict:
-        """
-        Returns the parameters required for connection.
-        """
-        return {
-            "api_base": self.url,
-            "api_key": self.api_key,
-        }
-
-
-class AtlasCloud(BaseApiKeyConnection):
-    api_key: str = Field(default_factory=partial(get_env_var, "ATLASCLOUD_API_KEY"))
-    url: str = Field(default_factory=partial(get_env_var, "ATLASCLOUD_API_BASE", "https://api.atlascloud.ai/v1"))
 
     def connect(self):
         pass
