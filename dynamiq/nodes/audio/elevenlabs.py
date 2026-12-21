@@ -21,10 +21,11 @@ class Voices(str, enum.Enum):
     Domi = "AZnzlk1XvdvUeBnXmlld"
     Dave = "CYw3kZ02Hs0563khs1Fj"
     Fin = "D38z5RcWu1voky8WS1ja"
-    Sarah = "EXAVITQu4vr4xnSDxMaL"
+    # ElevenLabs removes the original Sarah and Charlie on 2026-12-31; these are its suggested replacements.
+    Sarah = "OZ0L6eISlOejga3XjDFt"
     Antoni = "ErXwobaYiN019PkySvjV"
     Thomas = "GBv7mTt0atIp3Br8iCZE"
-    Charlie = "IKne3meq5aSn9XLyUdCD"
+    Charlie = "jSuBIjxMKhqIfb0wCK1F"
     Emily = "LcfcDJNUP1GQjkzn1xUU"
 
 
