@@ -6,6 +6,7 @@ import numpy as np
 import pytest
 from psycopg import errors as psycopg_errors
 
+from dynamiq.components.retrievers.pgvector import PGVectorDocumentRetriever
 from dynamiq.storages.vector import PGVectorStore
 from dynamiq.storages.vector.pgvector.pgvector import PGVectorIndexMethod, PGVectorVectorFunction
 from dynamiq.types import Document
@@ -68,6 +69,33 @@ def _store_capturing_sql(monkeypatch, **store_params):
     cursor.reset_mock()  # drop the table check the constructor ran
     cursor.fetchall.return_value = []
     return store, cursor
+
+
+@pytest.mark.parametrize("keys", [{}, {"content_key": "body", "embedding_key": "vec"}], ids=["default", "custom"])
+@pytest.mark.parametrize(
+    "search",
+    [None, {}, {"query": "q", "alpha": 1.0}, {"query": "q", "alpha": 0.0}, {"query": "q", "alpha": 0.5}],
+    ids=["list", "embedding", "semantic", "keyword", "hybrid"],
+)
+def test_reads_documents_from_requested_columns(monkeypatch, keys, search):
+    store, cursor = _store_capturing_sql(monkeypatch)
+    cursor.execute.return_value.fetchall.return_value = [
+        {
+            "id": "a",
+            "metadata": {},
+            keys.get("content_key", "content"): "text",
+            keys.get("embedding_key", "embedding"): "[0.1,0.2]",
+        }
+    ]
+
+    if search is None:
+        documents = store.list_documents(include_embeddings=True, **keys)
+    else:
+        retriever = PGVectorDocumentRetriever(vector_store=store)
+        result = retriever.run(query_embedding=[0.3, 0.4], exclude_document_embeddings=False, **search, **keys)
+        documents = result["documents"]
+
+    assert documents == [Document(id="a", content="text", metadata={}, embedding=[0.1, 0.2])]
 
 
 @pytest.mark.parametrize(
