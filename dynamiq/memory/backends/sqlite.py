@@ -226,8 +226,9 @@ class SQLite(MemoryBackend):
             params = []
 
             if query:
-                where_clauses.append("content LIKE ?")
-                params.append(f"%{query}%")
+                escaped_query = query.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+                where_clauses.append(r"content LIKE ? ESCAPE '\'")
+                params.append(f"%{escaped_query}%")
 
             if filters:
                 for key, value in filters.items():
