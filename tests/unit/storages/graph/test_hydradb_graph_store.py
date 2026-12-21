@@ -2,6 +2,7 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
+from neo4j.exceptions import ClientError, CypherSyntaxError
 
 from dynamiq.connections import HydraDB as HydraDBConnection
 from dynamiq.storages.graph import HydraDBGraphStore as LazyHydraDBGraphStore
@@ -184,8 +185,52 @@ def test_introspect_schema_uses_configured_properties_when_discovery_fails():
     assert schema["note"] == "Properties were configured, not discovered."
 
 
-def test_introspect_schema_without_config_returns_empty_lists_and_a_note():
+def _scan_client(labels, edges, rejected=()):
+    """Return a driver mock for the discovery scans. ``rejected`` holds query fragments the engine refuses."""
     client = MagicMock()
+    queries = []
+
+    def execute_query(query, parameters_=None, database_=None, **kwargs):
+        queries.append(query)
+        if any(fragment in query for fragment in rejected):
+            raise CypherSyntaxError("OpenCypher query is not supported yet")
+        if "UNWIND labels(n)" in query:
+            return ([_row({"label": label}) for label in labels], None, ["label"])
+        if "type(e)" in query:
+            rows = [_row({"sources": s, "type": t, "destinations": d}) for s, t, d in edges]
+            return (rows, None, ["sources", "type", "destinations"])
+        if "properties(" in query:
+            return ([_row({"props": {"name": "Ada"}})], None, ["props"])
+        return ([_row({"c": 1})], None, ["c"])
+
+    client.execute_query.side_effect = execute_query
+    client.queries = queries
+    return client
+
+
+def test_introspect_schema_without_config_discovers_labels_and_types():
+    client = _scan_client(
+        labels=["Person", "Company", "Vendor"],
+        edges=[(["Person"], "WORKS_AT", ["Company", "Vendor"]), (["Person"], "KNOWS", ["Person"])],
+    )
+    store = HydraDBGraphStore(client=client)
+
+    schema = store.introspect_schema(include_properties=True)
+
+    assert schema["labels"] == ["Company", "Person", "Vendor"]
+    assert schema["relationship_types"] == ["KNOWS", "WORKS_AT"]
+    assert schema["relationships"] == [
+        "(:`Person`)-[:`KNOWS`]->(:`Person`)",
+        "(:`Person`)-[:`WORKS_AT`]->(:`Company`)",
+        "(:`Person`)-[:`WORKS_AT`]->(:`Vendor`)",
+    ]
+    assert {"labels": "Person", "properties": [{"property": "name", "type": "STRING"}]} in schema["node_properties"]
+    assert "note" not in schema
+    assert not any("count(*)" in query for query in client.queries)
+
+
+def test_introspect_schema_without_config_returns_a_note_when_the_engine_rejects_the_scan():
+    client = _scan_client(labels=[], edges=[], rejected=("UNWIND labels(n)",))
     store = HydraDBGraphStore(client=client)
 
     schema = store.introspect_schema(include_properties=True)
@@ -197,7 +242,76 @@ def test_introspect_schema_without_config_returns_empty_lists_and_a_note():
     assert schema["relationships"] == []
     assert "graph_labels" in schema["note"]
     assert "db.labels()" in schema["note"]
-    client.execute_query.assert_not_called()
+    assert len(client.queries) == 1
+
+
+def test_introspect_schema_raises_when_discovery_fails_for_another_reason():
+    client = MagicMock()
+    client.execute_query.side_effect = ClientError("database not found")
+    store = HydraDBGraphStore(client=client)
+
+    with pytest.raises(ClientError):
+        store.introspect_schema(include_properties=False)
+
+
+def test_introspect_schema_discovers_types_between_configured_labels():
+    client = _scan_client(
+        labels=[],
+        edges=[(["Person"], "WORKS_AT", ["Company"]), (["Person"], "OWNS", ["Car"])],
+    )
+    store = HydraDBGraphStore(client=client, labels=["Person", "Company"])
+
+    schema = store.introspect_schema(include_properties=False)
+
+    assert schema["labels"] == ["Person", "Company"]
+    assert schema["relationship_types"] == ["WORKS_AT"]
+    assert schema["relationships"] == ["(:`Person`)-[:`WORKS_AT`]->(:`Company`)"]
+
+
+def test_introspect_schema_keeps_configured_labels_when_the_type_scan_is_rejected():
+    client = _scan_client(labels=[], edges=[], rejected=("type(e)",))
+    store = HydraDBGraphStore(client=client, labels=["Person"])
+
+    schema = store.introspect_schema(include_properties=False)
+
+    assert schema["labels"] == ["Person"]
+    assert schema["relationship_types"] == []
+    assert "graph_relationship_types" in schema["note"]
+
+
+def test_introspect_schema_discovers_labels_for_configured_types():
+    client = _scan_client(
+        labels=["Person"],
+        edges=[(["Person"], "KNOWS", ["Person"]), (["Person"], "BLOCKED", ["Person"])],
+    )
+    store = HydraDBGraphStore(client=client, relationship_types=["KNOWS"])
+
+    schema = store.introspect_schema(include_properties=False)
+
+    assert schema["labels"] == ["Person"]
+    assert schema["relationship_types"] == ["KNOWS"]
+
+
+def test_introspect_schema_skips_discovered_names_it_cannot_splice():
+    client = _scan_client(labels=["Person", "Odd`) RETURN 1 //"], edges=[(["Person"], "bad-type", ["Person"])])
+    store = HydraDBGraphStore(client=client)
+
+    schema = store.introspect_schema(include_properties=True)
+
+    assert schema["labels"] == ["Person"]
+    assert schema["relationship_types"] == []
+    assert "unsupported characters" in schema["note"]
+    assert not any("Odd" in query or "bad-type" in query for query in client.queries)
+
+
+def test_introspect_schema_says_when_the_scan_hit_its_limit():
+    client = _scan_client(labels=[f"Label{i}" for i in range(100)], edges=[])
+    store = HydraDBGraphStore(client=client)
+
+    schema = store.introspect_schema(include_properties=False)
+
+    assert len(schema["labels"]) == 100
+    assert "may be incomplete" in schema["note"]
 
 
 def test_introspect_schema_rejects_an_invalid_label():

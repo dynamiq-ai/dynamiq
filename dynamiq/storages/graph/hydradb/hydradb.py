@@ -1,7 +1,7 @@
 import re
 from typing import Any, ClassVar, Iterable
 
-from neo4j.exceptions import Neo4jError
+from neo4j.exceptions import CypherSyntaxError, Neo4jError
 
 from dynamiq.connections import HydraDB as HydraDBConnection
 from dynamiq.storages.graph.base import BaseGraphStore
@@ -14,11 +14,14 @@ PROPERTY_KEY_PATTERN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 DEFAULT_DATABASE = "default"
 
 UNCONFIGURED_NOTE = (
-    "HydraDB has no db.labels(), db.relationshipTypes(), or db.schema procedure, and a MATCH needs a "
-    "label, an id, or a property anchor, so labels and relationship types cannot be scanned. Set labels "
-    "and relationship_types on HydraDBGraphStore, or graph_labels and graph_relationship_types on "
-    "CypherExecutor. Optional node_properties and relationship_properties name the properties to report; "
-    "they are configured, not discovered."
+    "This HydraDB engine rejected the scan for labels and relationship types. The legacy engine needs a "
+    "label, an id, or a property in every MATCH, and there is no db.labels(), db.relationshipTypes(), or "
+    "db.schema procedure. Set labels and relationship_types on HydraDBGraphStore, or graph_labels and "
+    "graph_relationship_types on CypherExecutor."
+)
+TYPES_UNCONFIGURED_NOTE = (
+    "This HydraDB engine rejected the scan for relationship types. Set relationship_types on "
+    "HydraDBGraphStore, or graph_relationship_types on CypherExecutor."
 )
 PROPERTIES_CONFIGURED_NOTE = "Properties were configured, not discovered."
 PROPERTIES_MISSING_NOTE = (
@@ -26,6 +29,7 @@ PROPERTIES_MISSING_NOTE = (
     "node_properties on the store, or graph_node_properties on CypherExecutor."
 )
 PROPERTY_SAMPLE_LIMIT = 100
+DISCOVERY_LIMIT = 100
 _TYPE_BY_PYTHON = {
     "str": "STRING",
     "float": "DOUBLE",
@@ -40,9 +44,9 @@ class HydraDBGraphStore(BaseGraphStore):
     """Read and introspection store for HydraDB over the Bolt driver.
 
     Writes stay off. HydraDB node ids are non-negative integers and its Cypher subset rejects
-    ``ON CREATE``, which the shared ``write_graph`` path emits. Labels and relationship types come
-    from configuration: the server has no ``db.labels()`` or ``db.schema`` procedure, and a MATCH
-    cannot scan the graph without an anchor.
+    ``ON CREATE``, which the shared ``write_graph`` path emits. The server has no ``db.labels()``
+    or ``db.schema`` procedure, so labels and relationship types that are not configured are read
+    with a scan. The legacy engine rejects that scan, so there they have to be configured.
     """
 
     _writes_graph: ClassVar[bool] = False
@@ -117,15 +121,27 @@ class HydraDBGraphStore(BaseGraphStore):
     def introspect_schema(self, *, include_properties: bool, **kwargs: Any) -> dict[str, Any]:
         database = kwargs.get("database")
         self._validate_configured()
-        if not self.labels and not self.relationship_types:
-            return _empty_schema(UNCONFIGURED_NOTE)
+        discovery_notes: list[str] = []
+        if self.labels:
+            present_labels = [
+                label
+                for label in _dedupe(self.labels)
+                if self._count(f"MATCH (n:`{label}`) RETURN count(*) AS c", database) > 0
+            ]
+        else:
+            discovered_labels = self._discover_labels(database, discovery_notes)
+            if discovered_labels is None:
+                return _empty_schema(UNCONFIGURED_NOTE)
+            present_labels = discovered_labels
 
-        present_labels = [
-            label
-            for label in _dedupe(self.labels)
-            if self._count(f"MATCH (n:`{label}`) RETURN count(*) AS c", database) > 0
+        if self.labels and self.relationship_types:
+            matched_triples = self._sample_relationships(present_labels, database)
+        else:
+            matched_triples = self._discover_relationships(present_labels, database, discovery_notes)
+        present_types = _dedupe([rel_type for _, rel_type, _ in matched_triples])
+        relationships = [
+            f"(:`{source}`)-[:`{rel_type}`]->(:`{destination}`)" for source, rel_type, destination in matched_triples
         ]
-        present_types, relationships, matched_triples = self._sample_relationships(present_labels, database)
         node_properties, relationship_properties, notes = self._property_payload(
             present_labels,
             present_types,
@@ -133,6 +149,7 @@ class HydraDBGraphStore(BaseGraphStore):
             include_properties=include_properties,
             database=database,
         )
+        notes = discovery_notes + notes
         if self.labels and not present_labels:
             notes.append("None of the configured labels have nodes, so relationship types were not sampled.")
         elif self.relationship_types and present_labels and not present_types:
@@ -153,30 +170,70 @@ class HydraDBGraphStore(BaseGraphStore):
         if self.client:
             self.client.close()
 
-    def _sample_relationships(
-        self, present_labels: list[str], database: str | None
-    ) -> tuple[list[str], list[str], list[tuple[str, str, str]]]:
+    def _discover_labels(self, database: str | None, notes: list[str]) -> list[str] | None:
+        """Scan the graph for labels. Returns None when the engine rejects the scan."""
+        rows = self._scan(
+            f"MATCH (n) UNWIND labels(n) AS label RETURN DISTINCT label LIMIT {DISCOVERY_LIMIT}", database, notes
+        )
+        if rows is None:
+            return None
+        return _supported_names([row["label"] for row in rows], notes)
+
+    def _discover_relationships(
+        self, present_labels: list[str], database: str | None, notes: list[str]
+    ) -> list[tuple[str, str, str]]:
+        """Scan the graph for relationship types and the labels they connect.
+
+        One scan replaces a count per label pair, which grows too fast when labels were discovered.
+        """
+        if not present_labels:
+            return []
+        rows = self._scan(
+            "MATCH (a)-[e]->(b) RETURN DISTINCT labels(a) AS sources, type(e) AS type, labels(b) AS destinations "
+            f"LIMIT {DISCOVERY_LIMIT}",
+            database,
+            notes,
+        )
+        if rows is None:
+            notes.append(TYPES_UNCONFIGURED_NOTE)
+            return []
+        types = set(_supported_names([row["type"] for row in rows], notes))
+        if self.relationship_types:
+            types &= set(self.relationship_types)
+        triples = {
+            (source, row["type"], destination)
+            for row in rows
+            if row["type"] in types
+            for source in row["sources"]
+            for destination in row["destinations"]
+            if source in present_labels and destination in present_labels
+        }
+        return sorted(triples, key=lambda triple: (triple[1], triple[0], triple[2]))
+
+    def _scan(self, query: str, database: str | None, notes: list[str]) -> list[dict[str, Any]] | None:
+        try:
+            records, _, _ = self._execute(query, None, database)
+        except CypherSyntaxError:
+            # The legacy engine rejects a MATCH without an anchor. Other errors are real failures.
+            return None
+        if len(records) >= DISCOVERY_LIMIT:
+            notes.append(f"The scan stopped at {DISCOVERY_LIMIT} rows, so the schema may be incomplete.")
+        return [_record_dict(record) for record in records]
+
+    def _sample_relationships(self, present_labels: list[str], database: str | None) -> list[tuple[str, str, str]]:
         """Count each configured type between labels that have nodes.
 
         ``db.relationshipTypes()`` is not available, so each ordered pair of configured labels is
         counted on its own. The pattern names one type, which the legacy engine requires.
         """
-        present_types: list[str] = []
-        relationships: list[str] = []
         matched_triples: list[tuple[str, str, str]] = []
         for rel_type in _dedupe(self.relationship_types):
-            matched: list[tuple[str, str]] = []
             for source in present_labels:
                 for destination in present_labels:
                     query = f"MATCH (a:`{source}`)-[e:`{rel_type}`]->(b:`{destination}`) RETURN count(*) AS c"
                     if self._count(query, database) > 0:
-                        matched.append((source, destination))
-            if matched:
-                present_types.append(rel_type)
-                for source, destination in matched:
-                    relationships.append(f"(:`{source}`)-[:`{rel_type}`]->(:`{destination}`)")
-                    matched_triples.append((source, rel_type, destination))
-        return present_types, relationships, matched_triples
+                        matched_triples.append((source, rel_type, destination))
+        return matched_triples
 
     def _property_payload(
         self,
@@ -317,6 +374,14 @@ def _dedupe(values: list[str]) -> list[str]:
         seen.add(value)
         ordered.append(value)
     return ordered
+
+
+def _supported_names(names: list[str], notes: list[str]) -> list[str]:
+    # Discovered names are spliced into Cypher text too, so they follow the same rule as configured ones.
+    skipped = sorted({name for name in names if not LABEL_PATTERN.match(name)})
+    if skipped:
+        notes.append(f"Skipped names with unsupported characters: {', '.join(skipped)}.")
+    return sorted({name for name in names if LABEL_PATTERN.match(name)})
 
 
 def _configured_properties(names: list[str]) -> list[dict[str, str]]:

@@ -89,7 +89,8 @@ HydraDB notes:
   Set node properties with UNWIND $rows AS row MERGE (n {id: row.id}) SET n:Label, n.prop = row.prop,
   or with a separate MATCH ... SET. An edge can be MERGE (a {id: $src})-[:TYPE]->(b {id: $dst}).
 - There is no db.labels(), db.relationshipTypes(), or db.schema procedure. Use mode=introspect first.
-  Labels and relationship types come from graph_labels and graph_relationship_types.
+  It reports graph_labels and graph_relationship_types when they are set and scans the graph when they are not.
+  The legacy engine rejects that scan.
 - graph_return_enabled is not supported. RETURN n is a map of properties, not a graph object.
 - One statement per request.
 """
@@ -218,25 +219,29 @@ class CypherExecutor(ConnectionNode):
     graph_labels: list[str] | None = Field(
         default=None,
         description=(
-            "Labels HydraDB introspection may use. HydraDB has no db.labels() procedure, so pass the "
-            "labels the graph actually stores."
+            "Labels HydraDB introspection may use. When unset, introspection scans the graph for them. "
+            "The legacy engine rejects that scan, so set them there."
         ),
     )
     graph_relationship_types: list[str] | None = Field(
         default=None,
         description=(
-            "Relationship types HydraDB introspection may use. Each type is counted between the "
-            "configured labels; a pattern names exactly one type."
+            "Relationship types HydraDB introspection may use. When unset, introspection scans the graph for "
+            "them. The legacy engine rejects that scan, so set them there."
         ),
     )
     graph_node_properties: dict[str, list[str]] | None = Field(
         default=None,
-        description=("Property names to report for each HydraDB node label. They are configured, not discovered."),
+        description=(
+            "Property names to report for each HydraDB node label when the engine rejects properties(). "
+            "Otherwise the names are sampled from the graph."
+        ),
     )
     graph_relationship_properties: dict[str, list[str]] | None = Field(
         default=None,
         description=(
-            "Property names to report for each HydraDB relationship type. They are configured, not discovered."
+            "Property names to report for each HydraDB relationship type when the engine rejects properties(). "
+            "Otherwise the names are sampled from the graph."
         ),
     )
     _graph_store: BaseGraphStore | None = PrivateAttr(default=None)
