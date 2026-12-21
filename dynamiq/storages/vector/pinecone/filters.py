@@ -54,13 +54,47 @@ def _parse_logical_condition(condition: dict[str, Any]) -> dict[str, Any]:
         raise VectorStoreFilterException(msg)
 
     operator = condition["operator"]
-    conditions = [_parse_comparison_condition(c) for c in condition["conditions"]]
+    if operator == "NOT":
+        inverted_condition = _invert_condition({**condition, "operator": "AND"})
+        return _parse_logical_condition(inverted_condition)
 
     if operator in LOGICAL_OPERATORS:
+        conditions = [_parse_comparison_condition(c) for c in condition["conditions"]]
         return {LOGICAL_OPERATORS[operator]: conditions}
 
     msg = f"Unknown logical operator '{operator}'"
     raise VectorStoreFilterException(msg)
+
+
+def _invert_condition(filters: dict[str, Any]) -> dict[str, Any]:
+    """
+    Inverts a filter condition using De Morgan's laws so that ``NOT`` groups can be
+    expressed with Pinecone's supported ``$and`` / ``$or`` and comparison operators.
+
+    Args:
+        filters (dict[str, Any]): The filter condition to invert.
+
+    Returns:
+        dict[str, Any]: The inverted filter condition.
+
+    Raises:
+        VectorStoreFilterException: If an operator cannot be inverted.
+    """
+    inverted_condition = filters.copy()
+    if "operator" not in filters:
+        return inverted_condition
+    operator = filters["operator"]
+    if operator not in OPERATOR_INVERSE:
+        msg = (
+            f"Operator '{operator}' cannot be used inside a 'NOT' filter for Pinecone. "
+            f"Invertible operators are: {sorted(OPERATOR_INVERSE)}"
+        )
+        raise VectorStoreFilterException(msg)
+    inverted_condition["operator"] = OPERATOR_INVERSE[operator]
+    # NOT means "not all of", so negating it gives back the AND of its untouched conditions.
+    if "conditions" in filters and operator != "NOT":
+        inverted_condition["conditions"] = [_invert_condition(c) for c in filters["conditions"]]
+    return inverted_condition
 
 
 def _parse_comparison_condition(condition: dict[str, Any]) -> dict[str, Any]:
@@ -360,3 +394,18 @@ COMPARISON_OPERATORS = {
 }
 
 LOGICAL_OPERATORS = {"AND": "$and", "OR": "$or"}
+
+OPERATOR_INVERSE = {
+    "==": "!=",
+    "!=": "==",
+    ">": "<=",
+    ">=": "<",
+    "<": ">=",
+    "<=": ">",
+    "in": "not in",
+    "not in": "in",
+    "contains_any": "not in",
+    "AND": "OR",
+    "OR": "AND",
+    "NOT": "AND",
+}
