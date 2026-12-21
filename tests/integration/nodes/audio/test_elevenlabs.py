@@ -416,3 +416,18 @@ def test_elevenlabstts_request_url(mock_elevenlabs_response_text, requests_mock,
 
     assert response.status == RunnableStatus.SUCCESS
     assert call_mock.called_once
+
+
+@pytest.mark.parametrize(
+    "voice, voice_id",
+    [(Voices.Sarah, "OZ0L6eISlOejga3XjDFt"), (Voices.Charlie, "jSuBIjxMKhqIfb0wCK1F")],
+)
+def test_elevenlabs_expiring_voices_use_replacement_ids(requests_mock, voice, voice_id):
+    connection = connections.ElevenLabs(api_key="api-key")
+    call_mock = requests_mock.post(f"https://api.elevenlabs.io/v1/text-to-speech/{voice_id}", content=b"mp3")
+    node = ElevenLabsTTS(connection=connection, voice_id=voice)
+
+    response = node.run(input_data={"text": "Mock text"})
+
+    assert response.status == RunnableStatus.SUCCESS
+    assert call_mock.called_once
