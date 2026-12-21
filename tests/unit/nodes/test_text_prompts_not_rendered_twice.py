@@ -57,5 +57,3 @@ def test_contextual_splitter_sends_document_with_template_markup_unchanged(mock_
 
     assert context == "cleaned"
     assert PAGE_WITH_TEMPLATE_MARKUP in _sent_text(mock_llm_executor)
-
-
