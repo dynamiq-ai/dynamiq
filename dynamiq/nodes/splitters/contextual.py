@@ -115,7 +115,7 @@ class ContextualSplitter(Node):
         **kwargs,
     ) -> str:
         config = ensure_config(config)
-        prompt = Prompt(messages=[Message(role=MessageRole.USER, content=prompt_text)])
+        prompt = Prompt(messages=[Message(role=MessageRole.USER, content=prompt_text, static=True)])
         run_kwargs = dict(kwargs)
         run_kwargs.pop("config", None)
         run_kwargs.pop("input_data", None)
