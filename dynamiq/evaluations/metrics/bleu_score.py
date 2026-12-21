@@ -95,9 +95,9 @@ class BleuScoreEvaluator(BaseEvaluator):
         """
         Compute the BLEU score for a single pair of ground truth (reference) and answer.
 
-        The input strings are into sentences. The reference is provided
-        in a format expected by sacrebleu (a list of lists) and the candidate is provided
-        as a list of sentences.
+        Punctuation is removed, then the whole answer is scored as one segment against the whole
+        ground truth. An answer shorter than four words is scored on the n-grams it has, so an
+        identical one-word answer scores 1.0. If either text has no words, the score is 0.0.
 
         Args:
             ground_truth_answer (str): The reference answer.
@@ -108,65 +108,27 @@ class BleuScoreEvaluator(BaseEvaluator):
         """
         single_input = RunSingleInput(ground_truth_answer=ground_truth_answer, answer=answer)
 
-        ref_sentences = self._process_text_for_bleu(single_input.ground_truth_answer)
-        resp_sentences = self._process_text_for_bleu(single_input.answer)
-
-        structured_refs = [[sent] for sent in ref_sentences]
-        hypothesis = resp_sentences
+        reference = self._remove_punctuation(single_input.ground_truth_answer)
+        hypothesis = self._remove_punctuation(single_input.answer)
 
         # sacrebleu returns a percentage.
-        bleu_result = self._corpus_bleu(hypothesis, structured_refs).score / 100.0
+        bleu_result = self._corpus_bleu([hypothesis], [[reference]], use_effective_order=True).score / 100.0
         score = round(float(bleu_result), 2)
 
         output = RunSingleOutput(score=score)
         return output.score
 
-    def _process_text_for_bleu(self, text: str) -> list[str]:
+    def _remove_punctuation(self, text: str) -> str:
         """
-        Process text into clean sentences for BLEU score computation.
+        Remove all punctuation from a text.
 
         Args:
-            text (str): The text to process.
+            text (str): The text to clean.
 
         Returns:
-            list[str]: List of cleaned sentences.
+            str: The text without punctuation.
         """
-        raw_sentences = self._split_text_into_sentences(text)
-
-        cleaned_sentences = [self._clean_sentence(sentence) for sentence in raw_sentences]
-
-        # Filter out empty or very short sentences (likely fragments)
-        return [s for s in cleaned_sentences if s and len(s.split()) > 1]
-
-    def _split_text_into_sentences(self, text: str) -> list[str]:
-        """
-        Split text into sentences based on punctuation boundaries.
-
-        Args:
-            text (str): The text to split.
-
-        Returns:
-            list[str]: List of sentences.
-        """
-        # Split on ., !, or ? followed by whitespace or end of string
-        sentences = re.split(r"(?<=[.!?])\s+|(?<=[.!?])$", text)
-        return [s.strip() for s in sentences if s.strip()]
-
-    def _clean_sentence(self, sentence: str) -> str:
-        """
-        Clean a sentence by removing all punctuation.
-
-        Args:
-            sentence (str): The sentence to clean.
-
-        Returns:
-            str: Cleaned sentence with punctuation removed.
-        """
-        cleaned = sentence.strip()
-
-        cleaned = re.sub(r"[^\w\s]", "", cleaned)
-
-        return cleaned.strip()
+        return re.sub(r"[^\w\s]", "", text).strip()
 
     def run(self, ground_truth_answers: list[str], answers: list[str]) -> list[float]:
         """
