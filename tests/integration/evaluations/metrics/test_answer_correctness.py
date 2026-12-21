@@ -1,5 +1,7 @@
 from unittest.mock import MagicMock
 
+import pytest
+
 from dynamiq.evaluations.metrics.answer_correctness import AnswerCorrectnessEvaluator
 
 
@@ -142,3 +144,70 @@ def test_answer_correctness_evaluator(openai_node):
     computed_scores = [result.score for result in correctness_scores.results]
     for computed, expected in zip(computed_scores, expected_scores):
         assert abs(computed - expected) < 0.01, f"Expected {expected}, got {computed}"
+
+
+@pytest.mark.parametrize(
+    ("verdict", "expected_score"),
+    [
+        ("false", 0.0),
+        ("No", 0.0),
+        ("0", 0.0),
+        (0, 0.0),
+        (False, 0.0),
+        ("maybe", 0.0),
+        ("true", 1.0),
+        ("YES", 1.0),
+        (1, 1.0),
+        (True, 1.0),
+    ],
+)
+def test_answer_correctness_reads_verdict_values(openai_node, llm_replies, verdict, expected_score):
+    llm_replies(
+        {"statements": ["Paris is the capital of Germany."]},
+        {"statements": ["Berlin is the capital of Germany."]},
+        {"match": verdict, "reasoning": "Compared the capital named in both texts."},
+        {"match": verdict, "reasoning": "Compared the capital named in both texts."},
+    )
+
+    result = AnswerCorrectnessEvaluator(llm=openai_node).run(
+        questions=["What is the capital of Germany?"],
+        answers=["Paris is the capital of Germany."],
+        ground_truth_answers=["Berlin is the capital of Germany."],
+    )
+
+    assert result.results[0].score == expected_score
+
+
+def test_answer_correctness_recall_counts_covered_ground_truth_statements(openai_node, llm_replies):
+    supported = {"match": True, "reasoning": "The reference states this."}
+    missing = {"match": False, "reasoning": "The answer does not state this."}
+    llm_replies(
+        {"statements": ["Paris is in France.", "Paris is a city.", "Paris is a capital.", "Paris is French."]},
+        {
+            "statements": [
+                "Paris is the capital of France.",
+                "Paris hosts the Louvre.",
+                "Paris has about two million inhabitants.",
+                "Paris lies on the Seine.",
+            ]
+        },
+        supported,
+        supported,
+        supported,
+        supported,
+        supported,
+        missing,
+        missing,
+        missing,
+    )
+
+    result = AnswerCorrectnessEvaluator(llm=openai_node).run(
+        questions=["What is Paris?"],
+        answers=["Paris is a French city and the capital of France."],
+        ground_truth_answers=["Paris, the capital of France on the Seine, hosts the Louvre and two million people."],
+    )
+
+    # Precision is 4/4 and recall 1/4 of the ground truth statements, so F1 is 2 * 1 * 0.25 / 1.25.
+    assert result.results[0].score == 0.4
+    assert "TP (present) = 1 " in result.results[0].reasoning
+    assert "Recall = TP/(TP+FN) = 0.25" in result.results[0].reasoning

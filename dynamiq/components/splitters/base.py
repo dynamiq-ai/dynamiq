@@ -53,6 +53,7 @@ class SplitterComponentBase(BaseModel):
     model_config = ConfigDict(arbitrary_types_allowed=True, extra="allow")
 
     PARENT_DOC_KEY: ClassVar[str] = "parent_chunk_id"
+    PARENT_ID_NAMESPACE: ClassVar[str] = "parent"
 
     chunk_size: int = Field(default=4000, gt=0)
     chunk_overlap: int = Field(default=200, ge=0)
@@ -177,14 +178,26 @@ class SplitterComponentBase(BaseModel):
         )
         return kwargs
 
+    def _parent_metadata(self, source: Document) -> dict[str, Any]:
+        """Metadata of a parent chunk: the source's own, so filters by file or tenant find parents like children."""
+        metadata = deepcopy(source.metadata) if source.metadata else {}
+        metadata["source_id"] = source.id
+        metadata["is_parent"] = True
+        return metadata
+
+    def _parent_id_seed(self, source: Document) -> str:
+        """Seed for deterministic parent-chunk IDs, distinct from the children's: a short source's parent and its only
+        child hold the same text at the same index."""
+        return f"{source.id}:{self.PARENT_ID_NAMESPACE}"
+
     def _attach_parent_chunks(self, source: Document, child_chunks: list[Document]) -> list[Document]:
         """Build parent chunks (larger context) and stamp each child with its parent's ID."""
         parent = self.__class__(**self._parent_splitter_kwargs())
         parent_chunks = parent._build_documents(
             parent.split_text(source.content),
             source.content,
-            base_metadata={"source_id": source.id, "is_parent": True},
-            doc_id=source.id,
+            base_metadata=self._parent_metadata(source),
+            doc_id=self._parent_id_seed(source),
         )
         for child in child_chunks:
             if not child.metadata or "start_index" not in child.metadata:

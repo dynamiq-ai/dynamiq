@@ -184,3 +184,13 @@ def test_a_long_per_call_timeout_extends_a_sandbox_made_for_the_call():
 
     remote.set_timeout.assert_called_once_with(1800)
     assert tool.timeout == 600
+
+
+def test_a_successful_e2b_tool_command_returns_stderr_too():
+    handle = MagicMock()
+    handle.wait.return_value = MagicMock(exit_code=0, stdout="done", stderr="warning")
+    sandbox = MagicMock()
+    sandbox.commands.run.return_value = handle
+    tool = E2BInterpreterTool.model_construct(name="e2b", id="e2b")
+
+    assert tool._execute_shell_command("make", sandbox) == "done\n[stderr] warning"

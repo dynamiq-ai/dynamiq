@@ -400,8 +400,8 @@ class Agent(AgentIterativeCheckpointMixin, Node):
         description=(
             "Hooks around user input, LLM calls, tool calls (sub-agents included) and the final answer. "
             "`type` is the hook's import path: a built-in (dynamiq.nodes.agents.hooks.PIIHook, PromptInjectionHook, "
-            "ToolPolicyHook, CallLimitHook, RegexHook, TransformHook; or the short name pii, prompt_injection, "
-            "tool_policy, call_limit, regex, transform) or a Python subclass of Hook."
+            "ToolPolicyHook, CallLimitHook, RegexHook, TransformHook, JudgementHook; or the short name pii, "
+            "prompt_injection, tool_policy, call_limit, regex, transform, judgement) or a Python subclass of Hook."
         ),
     )
     tool_output_sandbox_persistence: ToolOutputSandboxPersistenceConfig = Field(
@@ -770,9 +770,10 @@ class Agent(AgentIterativeCheckpointMixin, Node):
             tool.is_optimized_for_agents = True
 
         for hook in self.hooks:
-            detector = getattr(hook, "detector", None)
-            if isinstance(detector, Node) and detector.is_postponed_component_init:
-                detector.init_components(connection_manager)
+            for field_name in hook.embedded_node_fields:
+                node = getattr(hook, field_name, None)
+                if isinstance(node, Node) and node.is_postponed_component_init:
+                    node.init_components(connection_manager)
 
         if self.long_term_memory and self.long_term_memory.backend.embedder.is_postponed_component_init:
             self.long_term_memory.backend.embedder.init_components(connection_manager)
@@ -1058,11 +1059,18 @@ class Agent(AgentIterativeCheckpointMixin, Node):
                     videos.append(item)
 
             other_files = []
+            has_workspace = bool(self.sandbox_backend or self.file_store_backend)
             for file in input_data.files or []:
                 if is_image_file(file):
                     images.append(file)
+                    # The model sees it, and code and file tools need the file too. Media the model cannot
+                    # take is added to the files further down.
+                    if has_workspace and self.llm.is_vision_supported:
+                        other_files.append(file)
                 elif is_video_file(file):
                     videos.append(file)
+                    if has_workspace and self.llm.is_video_input_supported:
+                        other_files.append(file)
                 else:
                     other_files.append(file)
 
@@ -2139,11 +2147,14 @@ class Agent(AgentIterativeCheckpointMixin, Node):
 
     @staticmethod
     def _hook_to_dict(hook: Hook, dumped: dict, **kwargs) -> dict:
-        """A hook's detector is a node: serialized as the agent's other nodes are (``for_tracing`` included)."""
-        detector = getattr(hook, "detector", None)
-        if not isinstance(detector, Node):
-            return dumped
-        return {**dumped, "detector": detector.to_dict(**kwargs)}
+        """A hook's embedded nodes (a detector, a judge) are serialized as the agent's other nodes are
+        (``for_tracing`` included)."""
+        nodes = {
+            field_name: node.to_dict(**kwargs)
+            for field_name in hook.embedded_node_fields
+            if isinstance(node := getattr(hook, field_name, None), Node)
+        }
+        return {**dumped, **nodes} if nodes else dumped
 
     def _snapshot_hook_state(self) -> dict | None:
         """JSON-safe copy of the run's hook state for checkpoints."""
@@ -2406,6 +2417,8 @@ class Agent(AgentIterativeCheckpointMixin, Node):
         )
 
         is_child_agent = isinstance(tool, SubAgentTool)
+        # As the loop decides it: a delegate_final that tool_params put in the call doesn't make the answer final.
+        answer_is_final = delegate_final and is_child_agent
 
         def hook_call(tool_input: Any) -> ToolCall:
             return ToolCall(
@@ -2414,6 +2427,7 @@ class Agent(AgentIterativeCheckpointMixin, Node):
                 tool_id=tool.authored_id,
                 is_sub_agent=is_child_agent,
                 group=getattr(getattr(tool, "_owner_server", None), "name", None),
+                delegate_final=answer_is_final,
             )
 
         # Resolved before the sub-agent is built: a mocked delegation suppresses the whole
@@ -2678,7 +2692,9 @@ class Agent(AgentIterativeCheckpointMixin, Node):
             if is_child_agent and tool.max_calls is not None:
                 tool.increment_call_count()
 
-            files_note = self._handle_tool_generated_files(tool, tool_result)
+            # The hooks screen what the model is told of the files before any is saved, and the files are saved only
+            # once the hooks pass, so nothing of a result they block reaches the workspace.
+            files_note = self._tool_files_note(tool_result)
             if effective_delegate_final:
                 # The note is the model's: an answer delegated as final reaches the user as the sub-agent gave it.
                 files_note = ""
@@ -2690,26 +2706,34 @@ class Agent(AgentIterativeCheckpointMixin, Node):
                 )
             tool_output_meta = {k: v for k, v in tool_result.output.items() if k not in ("content", "files")}
             if not isinstance(tool, ContextManagerTool):
-                hooked_result = self._run_hooks(
-                    HookPoint.AFTER_TOOL,
-                    ToolResult(content=tool_result_output_content, output=tool_output_meta),
-                    config,
-                    call=hook_call(merged_input),
-                    tool_call_id=tool_run_id,
-                    **kwargs,
-                ).value
+                try:
+                    hooked_result = self._run_hooks(
+                        HookPoint.AFTER_TOOL,
+                        ToolResult(content=tool_result_output_content, output=tool_output_meta),
+                        config,
+                        call=hook_call(merged_input),
+                        tool_call_id=tool_run_id,
+                        **kwargs,
+                    ).value
+                except BaseException:
+                    self._discard_tool_files(tool_result)
+                    raise
                 tool_result_output_content, tool_output_meta = hooked_result.content, hooked_result.output
+            saved_note = self._handle_tool_generated_files(tool, tool_result)
 
-            # The note goes after the output's preview or cut, so the model always reads it. A note the hooks changed or
-            # blocked is theirs, and stays in what they returned.
+            # What became of the files takes the place of the note the hooks screened: after the output's preview or
+            # cut when the note ends the result, so the model always reads it, else where it stands, inside a result a
+            # hook passed wrapped. A note the hooks changed or blocked is theirs, and stays in what they returned.
             note_after = ""
-            if (
-                files_note
-                and isinstance(tool_result_output_content, str)
-                and tool_result_output_content.endswith(files_note)
-            ):
-                note_after = files_note
-                tool_result_output_content = tool_result_output_content.removesuffix(files_note).removesuffix("\n\n")
+            if files_note and isinstance(tool_result_output_content, str):
+                if tool_result_output_content.endswith(files_note):
+                    note_after = saved_note
+                    tool_result_output_content = tool_result_output_content.removesuffix(files_note).removesuffix(
+                        "\n\n"
+                    )
+                elif files_note in tool_result_output_content:
+                    before, _, after = tool_result_output_content.rpartition(files_note)
+                    tool_result_output_content = f"{before}{saved_note}{after}"
 
             tool_result_content_processed = process_tool_output_with_sandbox_persistence(
                 content=tool_result_output_content,
@@ -2897,7 +2921,8 @@ class Agent(AgentIterativeCheckpointMixin, Node):
         return existing_names
 
     def _handle_tool_generated_files(self, tool: Node, tool_result: RunnableResult) -> str:
-        """Save the files a tool returned in the agent's workspace, and say what became of them.
+        """Save the files a tool returned in the agent's workspace, and say what became of them. It runs once the hooks
+        passed the result, which screened what ``_tool_files_note`` tells of the files.
 
         A file keeps its name, with an extension from its content type when it has none. A name the tool chose gets
         ``_1``, ``_2`` ... while the workspace already holds it, so no call overwrites another's file, unless a file
@@ -2935,16 +2960,9 @@ class Agent(AgentIterativeCheckpointMixin, Node):
 
         if not (self.sandbox_backend or self.file_store_backend):
             on_disk = [file for file in files if isinstance(file, DiskFile)]
-            left_on_disk = sum(isinstance(file, DiskFile) for file in left_out)
-            if not (on_disk or left_on_disk):
-                return ""
             for file in on_disk:
                 file.close()
-            names = told_file_names([self._tool_file_label(file) for file in on_disk], left_on_disk)
-            return (
-                f"Files not saved (the agent has no sandbox or file store): {names}. If you asked the tool for a file,"
-                " call it again without asking for one, so its answer holds the content."
-            )
+            return self._unsaved_files_note(on_disk, left_out)
 
         saved, not_saved = [], []
         for file in files:
@@ -2960,11 +2978,63 @@ class Agent(AgentIterativeCheckpointMixin, Node):
         if saved:
             logger.info(f"Tool '{tool.name}' generated {len(saved)} file(s)")
             logger.debug(f"Tool '{tool.name}' generated file(s): {saved}")
+        return self._saved_files_note(saved, not_saved, len(left_out))
+
+    def _tool_files_note(self, tool_result: RunnableResult) -> str:
+        """What the model is told of the files a tool returned, as ``_handle_tool_generated_files`` tells it once each
+        is saved under its own name, for the hooks to screen before any is saved. Saving may still number a name
+        (``name_1``) or fail, which the model is then told in its place. Nothing is saved or closed here.
+        """
+        files = tool_result.output.get("files") if isinstance(tool_result.output, dict) else None
+        if not files:
+            return ""
+        kept, left_out = files[:MAX_TOOL_RESULT_FILES], files[MAX_TOOL_RESULT_FILES:]
+        if not (self.sandbox_backend or self.file_store_backend):
+            return self._unsaved_files_note([file for file in kept if isinstance(file, DiskFile)], left_out)
+        root = f"{self.sandbox_backend.base_path.rstrip('/')}/" if self.sandbox_backend else ""
+        saved, not_saved = [], []
+        for file in kept:
+            if isinstance(file, (io.BytesIO, bytes, DiskFile)):
+                saved.append(f"{root}{self._tool_file_name(file)}")
+            else:
+                error = self._tool_file_type_error(file)
+                not_saved.append(f"{self._tool_file_label(file)} ({type(error).__name__}: {error})")
+        return self._saved_files_note(saved, not_saved, len(left_out))
+
+    def _unsaved_files_note(self, on_disk: list[DiskFile], left_out: list[Any]) -> str:
+        """What an agent with no workspace tells the model of the files on disk a tool returned, which it does not
+        keep, or "" when there are none."""
+        left_on_disk = sum(isinstance(file, DiskFile) for file in left_out)
+        if not (on_disk or left_on_disk):
+            return ""
+        names = told_file_names([self._tool_file_label(file) for file in on_disk], left_on_disk)
+        return (
+            f"Files not saved (the agent has no sandbox or file store): {names}. If you asked the tool for a file,"
+            " call it again without asking for one, so its answer holds the content."
+        )
+
+    @staticmethod
+    def _saved_files_note(saved: list[str], not_saved: list[str], left_out: int) -> str:
+        """What the model is told of the files a tool returned to an agent with a workspace: those saved, by where
+        they are, and those not saved, with why, or left out past the first ``MAX_TOOL_RESULT_FILES``."""
         notes = [f"Files saved: {told_file_names(saved)}"] if saved else []
         if not_saved or left_out:
             why = f"the agent keeps at most {MAX_TOOL_RESULT_FILES} files of a tool's result"
-            notes.append(f"Files not saved: {told_file_names(not_saved, len(left_out), why)}")
+            notes.append(f"Files not saved: {told_file_names(not_saved, left_out, why)}")
         return "\n".join(notes)
+
+    @staticmethod
+    def _discard_tool_files(tool_result: RunnableResult) -> None:
+        """Close the files on disk of a result the hooks blocked, which is never saved: closing deletes the ones a tool
+        made for it (``DiskFile.temporary``)."""
+        files = tool_result.output.get("files") if isinstance(tool_result.output, dict) else None
+        for file in files or []:
+            if isinstance(file, DiskFile):
+                file.close()
+
+    @staticmethod
+    def _tool_file_type_error(file: Any) -> TypeError:
+        return TypeError(f"unsupported file type {type(file).__name__}")
 
     def _save_tool_file(self, tool: Node, file: Any) -> str:
         """Save one file a tool returned in the workspace and return where it is."""
@@ -2984,7 +3054,7 @@ class Agent(AgentIterativeCheckpointMixin, Node):
                 file.seek(0)
         if isinstance(file, bytes):
             return self._store_tool_file(tool, file, file)
-        raise TypeError(f"unsupported file type {type(file).__name__}")
+        raise self._tool_file_type_error(file)
 
     def _store_tool_file(self, tool: Node, file: io.BytesIO | bytes | DiskFile, content: bytes | BinaryIO) -> str:
         """Store ``content``, the bytes of ``file``, under the name the workspace gives it; return its path."""

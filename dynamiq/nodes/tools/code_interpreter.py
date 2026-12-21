@@ -233,6 +233,24 @@ def handle_file_upload(files: list[bytes | io.BytesIO | FileInfo]) -> list[io.By
 ERROR_OUTPUT_MAX_CHARS = 5000
 
 
+def join_shell_streams(stdout: str | None, stderr: str | None) -> str:
+    """
+    Build the output of a successful shell command, keeping what it wrote to stderr.
+
+    Warnings and logs (Python logging, pip) are written to stderr even when the command succeeds.
+
+    Args:
+        stdout: The command's stdout.
+        stderr: The command's stderr.
+
+    Returns:
+        str: The stdout, followed by the stderr labelled as such if there is any.
+    """
+    if not stderr:
+        return stdout or ""
+    return "\n".join(part for part in (stdout, f"[stderr] {stderr}") if part)
+
+
 def tail_of_output(output: str, max_chars: int = ERROR_OUTPUT_MAX_CHARS) -> str:
     """
     Shorten a failing command's output for its error message, keeping the end, where the cause usually is.
@@ -452,7 +470,7 @@ class BaseCodeInterpreterTool(ConnectionNode, abc.ABC):
     def _execute_shell_command(
         self, command: str, sandbox: Any, env: dict | None = None, cwd: str | None = None, timeout: int | None = None
     ) -> str:
-        """Execute shell command. Return stdout. Raise ToolExecutionException on error."""
+        """Execute shell command. Return stdout and any stderr. Raise ToolExecutionException on error."""
         ...
 
     @abc.abstractmethod

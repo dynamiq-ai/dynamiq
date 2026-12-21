@@ -26,6 +26,7 @@ from dynamiq.storages.vector.qdrant.converters import (
     convert_qdrant_point_to_dynamiq_document,
 )
 from dynamiq.storages.vector.qdrant.filters import convert_filters_to_qdrant
+from dynamiq.storages.vector.utils import normalize_deletion_filters, raise_for_documents_without_embedding
 from dynamiq.types import Document
 from dynamiq.types.dry_run import DryRunConfig
 
@@ -344,9 +345,6 @@ class QdrantVectorStore(BaseVectorStore, DryRunMixin):
             msg = "Filter must be a dictionary or an instance of `qdrant_client.http.models.Filter`"
             raise ValueError(msg)
 
-        if filters and not isinstance(filters, rest.Filter) and "operator" not in filters:
-            raise ValueError("Filter must contain an 'operator' key")
-
         return list(
             self.get_documents_generator(
                 filters,
@@ -373,6 +371,9 @@ class QdrantVectorStore(BaseVectorStore, DryRunMixin):
 
         Returns:
             The number of documents written to the document store.
+
+        Raises:
+            ValueError: If an element is not a Document or a document has no embedding.
         """
         if not self._collection_exists(self.index_name):
             if self.create_if_not_exist:
@@ -393,6 +394,7 @@ class QdrantVectorStore(BaseVectorStore, DryRunMixin):
             if not isinstance(doc, Document):
                 msg = f"DocumentStore.write_documents() expects a list of Documents but got an element of {type(doc)}."
                 raise ValueError(msg)
+        raise_for_documents_without_embedding(documents)
 
         if len(documents) == 0:
             logger.warning("Calling QdrantDocumentStore.write_documents() with empty list")
@@ -471,6 +473,17 @@ class QdrantVectorStore(BaseVectorStore, DryRunMixin):
         """
         if delete_all:
             self.client.delete_collection(collection_name=self.index_name)
+            # Leave an empty collection behind, so the store stays usable without `create_if_not_exist`.
+            self.recreate_collection(
+                collection_name=self.index_name,
+                distance=self.get_distance(self.metric),
+                embedding_dim=self.dimension,
+                use_sparse_embeddings=self.use_sparse_embeddings,
+                sparse_idf=self.sparse_idf,
+                delete_existing=False,
+                copy_init_from=False,
+            )
+            self._create_payload_index(self.index_name, self.payload_fields_to_index)
         elif document_ids:
             ids = [convert_id(_id) for _id in document_ids]
             try:
@@ -494,6 +507,8 @@ class QdrantVectorStore(BaseVectorStore, DryRunMixin):
             filters (dict[str, Any]): The filters to apply to the document list.
         """
         if filters:
+            if not isinstance(filters, rest.Filter):
+                filters = normalize_deletion_filters(filters)
             documents = self.filter_documents(filters=filters)
             if document_ids := [doc.id for doc in documents]:
                 self.delete_documents(document_ids=document_ids)
@@ -1082,6 +1097,7 @@ class QdrantVectorStore(BaseVectorStore, DryRunMixin):
         use_sparse_embeddings: bool | None = None,
         sparse_idf: bool = False,
         delete_existing: bool = True,
+        copy_init_from: bool = True,
     ) -> bool:
         """Recreates the Qdrant collection with the specified parameters.
 
@@ -1095,6 +1111,7 @@ class QdrantVectorStore(BaseVectorStore, DryRunMixin):
                 for BM42.
             delete_existing: Whether to delete the collection first if it exists. When False, a collection that
                 another writer created in the meantime is kept.
+            copy_init_from: Whether to fill the new collection from `init_from`. False leaves it empty.
 
         Returns:
             bool: Whether this call created the collection.
@@ -1141,7 +1158,7 @@ class QdrantVectorStore(BaseVectorStore, DryRunMixin):
                 wal_config=self.wal_config,
                 quantization_config=self.quantization_config,
                 # qdrant-client 1.16 rejects init_from, so it is only sent when set.
-                **({"init_from": self.init_from} if self.init_from is not None else {}),
+                **({"init_from": self.init_from} if copy_init_from and self.init_from is not None else {}),
             )
         except UnexpectedResponse as exc:
             if getattr(exc, "status_code", None) == 404:

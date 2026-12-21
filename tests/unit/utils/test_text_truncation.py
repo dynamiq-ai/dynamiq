@@ -1,4 +1,10 @@
+import tiktoken
+
 from dynamiq.utils import TruncationMethod, truncate_text_for_embedding
+
+
+def _token_count(text: str) -> int:
+    return len(tiktoken.get_encoding("cl100k_base").encode(text))
 
 
 def test_no_truncation_needed():
@@ -56,13 +62,15 @@ def test_custom_truncation_message():
     assert custom_message in result
 
 
-def test_token_estimation():
-    """Test that token estimation works roughly correctly."""
-    text = "A" * 500
+def test_token_counting():
+    """Test that tokens, not characters, decide whether and where text is cut."""
+    assert truncate_text_for_embedding("A" * 500, max_tokens=100) == "A" * 500
+
+    text = "word " * 500
     result = truncate_text_for_embedding(text, max_tokens=100)
 
     assert len(result) < len(text)
-    assert len(result) <= 450
+    assert 90 < _token_count(result) <= 100
 
 
 def test_very_small_limit():
@@ -70,9 +78,9 @@ def test_very_small_limit():
     text = "This is a longer message that should be truncated"
     result = truncate_text_for_embedding(text, max_tokens=5)
 
-    assert len(result) <= 25
+    assert _token_count(result) <= 5
     assert len(result) < len(text)
-    assert result == text[:20] or "...[truncated]..." in result
+    assert text.startswith(result)
 
 
 def test_backward_compatibility_with_strings():

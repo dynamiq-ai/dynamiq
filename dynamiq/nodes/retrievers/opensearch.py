@@ -10,6 +10,7 @@ from dynamiq.nodes.retrievers.base import Retriever
 from dynamiq.runnables import RunnableConfig
 from dynamiq.storages.vector import OpenSearchVectorStore
 from dynamiq.storages.vector.opensearch.opensearch import OpenSearchVectorStoreParams
+from dynamiq.storages.vector.utils import merge_filters
 from dynamiq.types.cancellation import check_cancellation
 
 
@@ -28,7 +29,10 @@ class OpenSearchRetrieverInputSchema(BaseModel):
     """
 
     query_embedding: list[float] = Field(..., description="Vector query for similarity search")
-    filters: dict[str, Any] = Field(default={}, description="Filters to apply for retrieving specific documents")
+    filters: dict[str, Any] = Field(
+        default={},
+        description="Filters to apply for retrieving specific documents, combined with AND with the node's filters",
+    )
     top_k: int = Field(default=0, description="Number of documents to retrieve")
     exclude_document_embeddings: bool = Field(default=True, description="Whether to exclude embeddings in response")
     scale_scores: bool = Field(default=False, description="Whether to scale scores to 0-1 range")
@@ -131,7 +135,7 @@ class OpenSearchDocumentRetriever(Retriever, OpenSearchVectorStoreParams):
 
         output = self.document_retriever.run(
             query_embedding=input_data.query_embedding,
-            filters=input_data.filters or self.filters,
+            filters=merge_filters(self.filters, input_data.filters),
             top_k=input_data.top_k or self.top_k,
             exclude_document_embeddings=input_data.exclude_document_embeddings,
             scale_scores=input_data.scale_scores,

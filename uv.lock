@@ -519,7 +519,7 @@ wheels = [
 
 [[package]]
 name = "boxd"
-version = "0.3.8"
+version = "0.3.9"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "grpcio", version = "1.86.0", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.11.5'" },
@@ -528,9 +528,9 @@ dependencies = [
     { name = "pydantic", marker = "python_full_version >= '3.11.5'" },
     { name = "typing-extensions", marker = "python_full_version >= '3.11.5'" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/57/1d/d8d7c5428be05e7ea8ebe6ec5462d4c6c7c0fbf7d5608fa7281f8c32a625/boxd-0.3.8.tar.gz", hash = "sha256:3e5f170870df3d1f4a6efff973cd80713d9fac11c6ad1a080ff9e617fbe6eda7", size = 377527, upload-time = "2026-12-03T08:58:55.606Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/cd/0d/14be0bb677dcb6f5f34998a0485a2de0aaefe239f08ae276f0a7726c3ca2/boxd-0.3.9.tar.gz", hash = "sha256:090e8839da0decd189c27e8c1bf3699cdce512b77bfa44a74b4039479a1ce9ef", size = 389500, upload-time = "2026-12-04T15:27:32.656Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/8f/0a/14a524971e2150509536529f8b811dee159d7e3271fcd827cce80aa30b74/boxd-0.3.8-py3-none-any.whl", hash = "sha256:97f7baa09e2f4f3f962c69faa94c3d2a5def365f4dd97fca9dcdad553c0ff365", size = 238120, upload-time = "2026-12-03T08:58:54.514Z" },
+    { url = "https://files.pythonhosted.org/packages/92/d9/b116e3433b5cc003b21d41407579edf6b75e5fbedc37c021bc2291ad7916/boxd-0.3.9-py3-none-any.whl", hash = "sha256:c85dca13df45a05d10c835086202369ad969e90a3b869baacf1a0f48f42cf6f8", size = 244476, upload-time = "2026-12-04T15:27:31.407Z" },
 ]
 
 [[package]]
@@ -1620,7 +1620,7 @@ wheels = [
 
 [[package]]
 name = "dynamiq"
-version = "0.76.0"
+version = "0.77.0"
 source = { editable = "." }
 dependencies = [
     { name = "boto3", marker = "python_full_version >= '3.11.5' or (extra == 'extra-7-dynamiq-all' and extra == 'extra-7-dynamiq-boxd') or (extra == 'extra-7-dynamiq-boxd' and extra == 'extra-7-dynamiq-vectorstores')" },
@@ -1849,7 +1849,7 @@ requires-dist = [
     { name = "jinja2", specifier = ">=3.1.6,<3.2.0" },
     { name = "jsonpath-ng", specifier = ">=1.6.1,<1.7.0" },
     { name = "jsonpickle", specifier = ">=3.0.3,<3.1.0" },
-    { name = "litellm", specifier = "==1.103.10" },
+    { name = "litellm", specifier = "==1.113.1" },
     { name = "lxml", specifier = ">=6.1.3,<7.0.0" },
     { name = "markdown", marker = "extra == 'files'", specifier = ">=3.8.1,<4.0.0" },
     { name = "matplotlib", marker = "extra == 'data'", specifier = ">=3.10.7,<4.0.0" },
@@ -3341,34 +3341,40 @@ wheels = [
 
 [[package]]
 name = "litellm"
-version = "1.103.10"
+version = "1.113.1"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "aiohttp", marker = "python_full_version >= '3.11.5' or (extra == 'extra-7-dynamiq-all' and extra == 'extra-7-dynamiq-boxd') or (extra == 'extra-7-dynamiq-boxd' and extra == 'extra-7-dynamiq-vectorstores')" },
+    { name = "anyio", marker = "python_full_version >= '3.11.5' or (extra == 'extra-7-dynamiq-all' and extra == 'extra-7-dynamiq-boxd') or (extra == 'extra-7-dynamiq-boxd' and extra == 'extra-7-dynamiq-vectorstores')" },
     { name = "boto3", marker = "python_full_version >= '3.11.5' or (extra == 'extra-7-dynamiq-all' and extra == 'extra-7-dynamiq-boxd') or (extra == 'extra-7-dynamiq-boxd' and extra == 'extra-7-dynamiq-vectorstores')" },
     { name = "certifi", marker = "python_full_version >= '3.11.5' or (extra == 'extra-7-dynamiq-all' and extra == 'extra-7-dynamiq-boxd') or (extra == 'extra-7-dynamiq-boxd' and extra == 'extra-7-dynamiq-vectorstores')" },
     { name = "click", marker = "python_full_version >= '3.11.5' or (extra == 'extra-7-dynamiq-all' and extra == 'extra-7-dynamiq-boxd') or (extra == 'extra-7-dynamiq-boxd' and extra == 'extra-7-dynamiq-vectorstores')" },
     { name = "fastuuid", marker = "python_full_version >= '3.11.5' or (extra == 'extra-7-dynamiq-all' and extra == 'extra-7-dynamiq-boxd') or (extra == 'extra-7-dynamiq-boxd' and extra == 'extra-7-dynamiq-vectorstores')" },
+    { name = "filelock", marker = "python_full_version >= '3.11.5' or (extra == 'extra-7-dynamiq-all' and extra == 'extra-7-dynamiq-boxd') or (extra == 'extra-7-dynamiq-boxd' and extra == 'extra-7-dynamiq-vectorstores')" },
     { name = "httpx", extra = ["http2"], marker = "python_full_version >= '3.11.5' or (extra == 'extra-7-dynamiq-all' and extra == 'extra-7-dynamiq-boxd') or (extra == 'extra-7-dynamiq-boxd' and extra == 'extra-7-dynamiq-vectorstores')" },
+    { name = "huggingface-hub", marker = "python_full_version >= '3.11.5' or (extra == 'extra-7-dynamiq-all' and extra == 'extra-7-dynamiq-boxd') or (extra == 'extra-7-dynamiq-boxd' and extra == 'extra-7-dynamiq-vectorstores')" },
     { name = "importlib-metadata", marker = "python_full_version >= '3.11.5' or (extra == 'extra-7-dynamiq-all' and extra == 'extra-7-dynamiq-boxd') or (extra == 'extra-7-dynamiq-boxd' and extra == 'extra-7-dynamiq-vectorstores')" },
     { name = "jinja2", marker = "python_full_version >= '3.11.5' or (extra == 'extra-7-dynamiq-all' and extra == 'extra-7-dynamiq-boxd') or (extra == 'extra-7-dynamiq-boxd' and extra == 'extra-7-dynamiq-vectorstores')" },
     { name = "jsonschema", marker = "python_full_version >= '3.11.5' or (extra == 'extra-7-dynamiq-all' and extra == 'extra-7-dynamiq-boxd') or (extra == 'extra-7-dynamiq-boxd' and extra == 'extra-7-dynamiq-vectorstores')" },
     { name = "openai", marker = "python_full_version >= '3.11.5' or (extra == 'extra-7-dynamiq-all' and extra == 'extra-7-dynamiq-boxd') or (extra == 'extra-7-dynamiq-boxd' and extra == 'extra-7-dynamiq-vectorstores')" },
+    { name = "packaging", marker = "python_full_version >= '3.11.5' or (extra == 'extra-7-dynamiq-all' and extra == 'extra-7-dynamiq-boxd') or (extra == 'extra-7-dynamiq-boxd' and extra == 'extra-7-dynamiq-vectorstores')" },
     { name = "pydantic", marker = "python_full_version >= '3.11.5' or (extra == 'extra-7-dynamiq-all' and extra == 'extra-7-dynamiq-boxd') or (extra == 'extra-7-dynamiq-boxd' and extra == 'extra-7-dynamiq-vectorstores')" },
     { name = "pydantic-settings", marker = "python_full_version >= '3.11.5' or (extra == 'extra-7-dynamiq-all' and extra == 'extra-7-dynamiq-boxd') or (extra == 'extra-7-dynamiq-boxd' and extra == 'extra-7-dynamiq-vectorstores')" },
     { name = "python-dotenv", marker = "python_full_version >= '3.11.5' or (extra == 'extra-7-dynamiq-all' and extra == 'extra-7-dynamiq-boxd') or (extra == 'extra-7-dynamiq-boxd' and extra == 'extra-7-dynamiq-vectorstores')" },
+    { name = "pyyaml", marker = "python_full_version >= '3.11.5' or (extra == 'extra-7-dynamiq-all' and extra == 'extra-7-dynamiq-boxd') or (extra == 'extra-7-dynamiq-boxd' and extra == 'extra-7-dynamiq-vectorstores')" },
     { name = "tiktoken", marker = "python_full_version >= '3.11.5' or (extra == 'extra-7-dynamiq-all' and extra == 'extra-7-dynamiq-boxd') or (extra == 'extra-7-dynamiq-boxd' and extra == 'extra-7-dynamiq-vectorstores')" },
     { name = "tokenizers", marker = "python_full_version >= '3.11.5' or (extra == 'extra-7-dynamiq-all' and extra == 'extra-7-dynamiq-boxd') or (extra == 'extra-7-dynamiq-boxd' and extra == 'extra-7-dynamiq-vectorstores')" },
+    { name = "typing-extensions", marker = "python_full_version >= '3.11.5' or (extra == 'extra-7-dynamiq-all' and extra == 'extra-7-dynamiq-boxd') or (extra == 'extra-7-dynamiq-boxd' and extra == 'extra-7-dynamiq-vectorstores')" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/fc/0d/4d210a75f88820903421d36d8160ed07e844e53941730433c294145d5b98/litellm-1.103.10.tar.gz", hash = "sha256:b1bf12810b6565156c6b23bda2ccaf115c6edafbbf92e98220ecbc73f89d6972", size = 18763166, upload-time = "2026-10-27T19:41:29.156Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/1e/50/48a58a270125c78f64ff73a4e43735662124c3d4b92acdb66a64a14bb398/litellm-1.113.1.tar.gz", hash = "sha256:e9fa9d616a9aef214752648cf70fc199d19e6f58acc08b636f765d6f843c8865", size = 32339888, upload-time = "2026-12-09T23:02:25.647Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/88/c3/6ba11f169a9acc9a9f1079b4ae998339a16c42d8806a23613be8cd4ed87c/litellm-1.103.10-cp310-abi3-macosx_10_12_x86_64.whl", hash = "sha256:0085bb61fdb321ce17014eac697d8d7513f36e6681d490af845e8d8b9af8e613", size = 27617034, upload-time = "2026-10-27T19:41:09.209Z" },
-    { url = "https://files.pythonhosted.org/packages/65/f2/dde77f2f18303bf9aa869a9c4b24e2d58d50977a1a4bd97e22734f9929fb/litellm-1.103.10-cp310-abi3-macosx_11_0_arm64.whl", hash = "sha256:7451792391b9e268e812b17a4a5cc0d34dba9bac8d51615798ebcc58f10e1b09", size = 27075436, upload-time = "2026-10-27T19:41:12.677Z" },
-    { url = "https://files.pythonhosted.org/packages/34/6f/54181ae5987dec3442d902e3199498f855e14644092d44dc2b7704e6a2d9/litellm-1.103.10-cp310-abi3-manylinux_2_28_aarch64.whl", hash = "sha256:ca4cbf0492f65c383de264da0ff98f48d4eb56e4edf4a55713d2562a554b986f", size = 27388878, upload-time = "2026-10-27T19:41:15.568Z" },
-    { url = "https://files.pythonhosted.org/packages/e9/a1/6b49bbaa6bd180f981e51f03d56f86c3e3f47dc41d7994b54b0a893f57f6/litellm-1.103.10-cp310-abi3-manylinux_2_28_x86_64.whl", hash = "sha256:f639bd02ac34869080b7792732336345bc066ffb04be301093090425f6caa2bc", size = 27934228, upload-time = "2026-10-27T19:41:18.366Z" },
-    { url = "https://files.pythonhosted.org/packages/b3/4c/7eedabeabf932658f31db95179607e31842e7e04e30be615d2233aa883df/litellm-1.103.10-cp310-abi3-musllinux_1_2_aarch64.whl", hash = "sha256:5774a19560e93b1da1838b160d0ac4fec5238c11bde2cd2411422a06fb4f5e7f", size = 27463638, upload-time = "2026-10-27T19:41:21.225Z" },
-    { url = "https://files.pythonhosted.org/packages/d0/5e/d044b5092079b76b509e29faf0bd2f7a66f4d0ecdd1ffe53d0a8dc9e694e/litellm-1.103.10-cp310-abi3-musllinux_1_2_x86_64.whl", hash = "sha256:a7d2b6a0de7c0abfc97fe89184cb2b719a5f76170a4cac9ffd4d14e85fbb3b73", size = 28047479, upload-time = "2026-10-27T19:41:23.808Z" },
-    { url = "https://files.pythonhosted.org/packages/0a/5b/8e011f2fed0a445b71b24a79cc426e30433e7435b684167c1953202a3a8a/litellm-1.103.10-cp310-abi3-win_amd64.whl", hash = "sha256:adbcbb663a9cc96331de0f6ddd60e81d883288b901b7a4f6fbbfeb66edb669cd", size = 27992824, upload-time = "2026-10-27T19:41:26.523Z" },
+    { url = "https://files.pythonhosted.org/packages/a3/03/2731853ac40283844644c2ff757c05379484a14ccb6f9fcac84e62425703/litellm-1.113.1-cp310-abi3-macosx_10_12_x86_64.whl", hash = "sha256:7e792efcc86e1f0f5fb1c4f5af11916dbf43be1a545b65d4f01412b333026b2c", size = 55670661, upload-time = "2026-12-09T23:01:48.415Z" },
+    { url = "https://files.pythonhosted.org/packages/e7/58/314acb59eeb9d53a62904ffee9688684a704cb5fe14524d84c4d2ea1cec8/litellm-1.113.1-cp310-abi3-macosx_11_0_arm64.whl", hash = "sha256:7a089cb34bff02c3af852739b9e7eb91786d11b38247a217ee5cbb0db9f4d17e", size = 53446272, upload-time = "2026-12-09T23:01:54.93Z" },
+    { url = "https://files.pythonhosted.org/packages/50/9a/4f6acca53a7e7b45ec4e61b18ba4b5317ff56291d25dfa862a66ca1c6147/litellm-1.113.1-cp310-abi3-manylinux_2_28_aarch64.whl", hash = "sha256:5ae8a02a7e419fb2b781760c2e6fc5f80012b63f16b4257f6dc436de6dc8516f", size = 54824538, upload-time = "2026-12-09T23:02:00.391Z" },
+    { url = "https://files.pythonhosted.org/packages/23/2b/f3943cb2cf3ebb4df2d736456079eef2f6ad08ce5cb2a002c92831937f58/litellm-1.113.1-cp310-abi3-manylinux_2_28_x86_64.whl", hash = "sha256:2a32465b69fa84f2b8c861542e639bccbb8cc0dc7671e76ea1b1b984f9b08735", size = 56475953, upload-time = "2026-12-09T23:02:05.649Z" },
+    { url = "https://files.pythonhosted.org/packages/88/05/cc6a6ed745bceb060d87cf8801dc4ea0418ac3fcc33eca8b3b0cc7a0130b/litellm-1.113.1-cp310-abi3-musllinux_1_2_aarch64.whl", hash = "sha256:fe591e2eb538574af7b3c7902d981516bbca6bc49161e0a71511cbc372e8bd1d", size = 54959572, upload-time = "2026-12-09T23:02:10.459Z" },
+    { url = "https://files.pythonhosted.org/packages/09/f4/c6b5ee8b11181c481b7528d99ac8a0bfab145324e9eb79084ee7c9e79db5/litellm-1.113.1-cp310-abi3-musllinux_1_2_x86_64.whl", hash = "sha256:ea68fe833e47055377f2d68ee474b01c6975854ed217cf25d983ea05d8082c43", size = 56738832, upload-time = "2026-12-09T23:02:16.233Z" },
+    { url = "https://files.pythonhosted.org/packages/fe/9b/daaa1e88c2836589ee246735c6d0327c1288902ce45d393900b49a008c65/litellm-1.113.1-cp310-abi3-win_amd64.whl", hash = "sha256:5191f995698b3d288cb3c768a5c7316d2375f7fe8924a420740fc16c9f8b78b1", size = 58771666, upload-time = "2026-12-09T23:02:21.478Z" },
 ]
 
 [[package]]

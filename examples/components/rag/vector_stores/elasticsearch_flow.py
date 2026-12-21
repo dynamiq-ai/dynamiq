@@ -1,19 +1,20 @@
 """
-Example of using Elasticsearch as a vector store in a RAG workflow.
-This example demonstrates:
-1. Document conversion and splitting
-2. Vector embedding generation
-3. Storage in Elasticsearch
-4. Vector similarity search
-5. Answer generation using retrieved context
+Retrieval-augmented answers over Elasticsearch.
+
+Indexing converts an HTML article, splits it, embeds the chunks with OpenAI and writes them to Elasticsearch.
+Retrieval embeds the question, finds the closest chunks and has an LLM answer from them.
+
+Set OPENAI_API_KEY, and ELASTICSEARCH_URL with ELASTICSEARCH_API_KEY or ELASTICSEARCH_USERNAME and
+ELASTICSEARCH_PASSWORD (or ELASTICSEARCH_CLOUD_ID for Elastic Cloud).
 """
 
 from io import BytesIO
+from pathlib import Path
 
 from dynamiq import Workflow
 from dynamiq.connections import Elasticsearch as ElasticsearchConnection
 from dynamiq.connections import OpenAI as OpenAIConnection
-from dynamiq.nodes.converters import PyPDFConverter
+from dynamiq.nodes.converters import HTMLConverter
 from dynamiq.nodes.embedders import OpenAIDocumentEmbedder, OpenAITextEmbedder
 from dynamiq.nodes.llms import OpenAI
 from dynamiq.nodes.retrievers import ElasticsearchDocumentRetriever
@@ -21,162 +22,72 @@ from dynamiq.nodes.splitters.document import DocumentSplitter
 from dynamiq.nodes.writers import ElasticsearchDocumentWriter
 from dynamiq.prompts import Message, Prompt
 
-# Initialize Elasticsearch connection
-es_connection = ElasticsearchConnection()
+ARTICLE = Path(__file__).resolve().parents[2] / "tools" / "extra_data" / "file.html"
+INDEX_NAME = "support-articles"
 
-# Initialize OpenAI connection
+es_connection = ElasticsearchConnection()
 openai_connection = OpenAIConnection()
 
+PROMPT = """Answer the question from the context only. If the context does not answer it, say so.
 
-def create_indexing_workflow(files: list[str]) -> None:
-    """Create and run the document indexing workflow."""
+Question: {{ query }}
 
-    # Initialize workflow
-    rag_wf = Workflow()
+Context:
+{% for document in documents %}
+- {{ document.content }}
+{% endfor %}
+"""
 
-    # PDF converter
-    converter = PyPDFConverter(document_creation_mode="one-doc-per-page")
-    rag_wf.flow.add_nodes(converter)
 
-    # Document splitter
-    document_splitter = (
-        DocumentSplitter(
-            split_by="sentence",
-            split_length=10,
-            split_overlap=1,
-        )
-        .inputs(documents=converter.outputs.documents)
-        .depends_on(converter)
+def index(path: Path) -> int:
+    """Convert, split, embed and write one file; return how many chunks were written."""
+    workflow = Workflow()
+    converter = HTMLConverter()
+    splitter = DocumentSplitter(split_by="passage", split_length=2).inputs(documents=converter.outputs.documents)
+    splitter.depends_on(converter)
+    embedder = OpenAIDocumentEmbedder(connection=openai_connection, model="text-embedding-3-small")
+    embedder.inputs(documents=splitter.outputs.documents).depends_on(splitter)
+    writer = ElasticsearchDocumentWriter(
+        connection=es_connection, index_name=INDEX_NAME, dimension=1536, create_if_not_exist=True
     )
-    rag_wf.flow.add_nodes(document_splitter)
+    writer.inputs(documents=embedder.outputs.documents).depends_on(embedder)
+    workflow.flow.add_nodes([converter, splitter, embedder, writer])
 
-    # OpenAI embeddings
-    embedder = (
-        OpenAIDocumentEmbedder(
-            connection=openai_connection,
-            model="text-embedding-3-small",
-        )
-        .inputs(documents=document_splitter.outputs.documents)
-        .depends_on(document_splitter)
-    )
-    rag_wf.flow.add_nodes(embedder)
-
-    # Elasticsearch vector store
-    vector_store = (
-        ElasticsearchDocumentWriter(
-            connection=es_connection,
-            index_name="documents",
-            dimension=1536,
-            similarity="cosine",
-            create_if_not_exist=True,
-            index_settings={
-                "number_of_shards": 1,
-                "number_of_replicas": 1,
-            },
-            mapping_settings={
-                "dynamic": "strict",
-            },
-        )
-        .inputs(documents=embedder.outputs.documents)
-        .depends_on(embedder)
-    )
-    rag_wf.flow.add_nodes(vector_store)
-
-    # Prepare input data
-    input_data = {
-        "files": [BytesIO(open(path, "rb").read()) for path in files],
-        "metadata": [{"filename": path} for path in files],
-    }
-
-    # Run indexing workflow
-    rag_wf.run(input_data=input_data)
-    print(f"Successfully indexed {len(files)} documents")
+    file = BytesIO(path.read_bytes())
+    file.name = path.name
+    result = workflow.run(input_data={"files": [file], "metadata": [{"filename": path.name}]})
+    if result.status.value != "success":
+        raise RuntimeError(f"Indexing failed: {result.output}")
+    return result.output[writer.id]["output"]["upserted_count"]
 
 
-def create_retrieval_workflow(question: str) -> str:
-    """Create and run the document retrieval workflow."""
-
-    # Initialize workflow
-    retrieval_wf = Workflow()
-
-    # Query embedder
-    embedder = OpenAITextEmbedder(
+def answer(question: str) -> str:
+    """Retrieve the closest chunks and answer the question from them."""
+    workflow = Workflow()
+    embedder = OpenAITextEmbedder(connection=openai_connection, model="text-embedding-3-small")
+    retriever = ElasticsearchDocumentRetriever(connection=es_connection, index_name=INDEX_NAME, top_k=3)
+    retriever.inputs(query_embedding=embedder.outputs.embedding).depends_on(embedder)
+    llm = OpenAI(
         connection=openai_connection,
-        model="text-embedding-3-small",
+        model="gpt-6.1-sol",
+        prompt=Prompt(messages=[Message(content=PROMPT, role="user")]),
     )
-    retrieval_wf.flow.add_nodes(embedder)
+    llm.inputs(documents=retriever.outputs.documents, query=embedder.outputs.query).depends_on([retriever, embedder])
+    workflow.flow.add_nodes([embedder, retriever, llm])
 
-    # Elasticsearch retriever
-    document_retriever = (
-        ElasticsearchDocumentRetriever(
-            connection=es_connection,
-            index_name="documents",
-            top_k=5,
-        )
-        .inputs(
-            query=embedder.outputs.embedding,  # Pass embedding for vector search
-            scale_scores=True,  # Scale scores to 0-1 range
-        )
-        .depends_on(embedder)
-    )
-    retrieval_wf.flow.add_nodes(document_retriever)
-
-    # Answer generation
-    prompt_template = """
-    Please answer the question based on the provided context.
-
-    Question: {{ query }}
-
-    Context:
-    {% for document in documents %}
-    - {{ document.content }} (Relevance Score: {{ document.score }})
-    {% endfor %}
-
-    Answer:
-    """
-
-    prompt = Prompt(messages=[Message(content=prompt_template, role="user")])
-
-    answer_generator = (
-        OpenAI(
-            connection=openai_connection,
-            model="gpt-6.1-sol",
-            prompt=prompt,
-        )
-        .inputs(
-            documents=document_retriever.outputs.documents,
-            query=embedder.outputs.query,
-        )
-        .depends_on([document_retriever, embedder])
-    )
-    retrieval_wf.flow.add_nodes(answer_generator)
-
-    # Run retrieval workflow
-    result = retrieval_wf.run(
-        input_data={
-            "query": question,
-        }
-    )
-    return result.output.get(answer_generator.id).get("output", {}).get("content")
+    result = workflow.run(input_data={"query": question})
+    if result.status.value != "success":
+        raise RuntimeError(f"Retrieval failed: {result.output}")
+    return result.output[llm.id]["output"]["content"]
 
 
 def main():
-    # Example usage
-    files = ["example_file.pdf"]
-
-    # Index documents
-    create_indexing_workflow(files)
-
-    # Ask questions
-    questions = [
-        "Name shown on tax return?",
-        "Current name, address?",
-    ]
-
-    for question in questions:
-        print(f"\nQuestion: {question}")
-        answer = create_retrieval_workflow(question)
-        print(f"Answer: {answer}")
+    print(f"Indexed {index(ARTICLE)} chunks of {ARTICLE.name}")
+    for question in (
+        "Can a customer add an item to an order that is already in transit?",
+        "Which members get free shipping on a separate order?",
+    ):
+        print(f"\nQuestion: {question}\nAnswer: {answer(question)}")
 
 
 if __name__ == "__main__":
