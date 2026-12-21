@@ -67,7 +67,14 @@ class ZenRowsTool(ConnectionNode):
 
     def _handle_response(self, response: Any, input_data: ZenRowsInputSchema) -> dict[str, Any]:
         if response.status_code >= 400:
-            error = response.json().get("detail")
+            try:
+                body = response.json()
+                error = body.get("detail", body) if isinstance(body, dict) else body
+            except ValueError:
+                error = response.text
+            error = f"HTTP {response.status_code}: {error}"
+            if self.connection.api_key:
+                error = error.replace(self.connection.api_key, "***")
             logger.error(f"Tool {self.name} - {self.id}: failed to get results. Error: {error}")
             raise ToolExecutionException(
                 f"Tool '{self.name}' failed to execute the requested action. "
