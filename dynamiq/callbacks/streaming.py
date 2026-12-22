@@ -520,6 +520,8 @@ class AgentStreamingParserCallback(BaseStreamingCallbackHandler):
 
         # Tracks current tool call index for parallel function calling
         self._fc_current_index: int = -1
+        # Some servers reuse one index for every parallel call, so the call id tells those apart
+        self._fc_current_id: str | None = None
 
         self.mode_name = getattr(self.agent.inference_mode, "name", str(self.agent.inference_mode)).upper()
 
@@ -537,11 +539,18 @@ class AgentStreamingParserCallback(BaseStreamingCallbackHandler):
 
         if self.mode_name == InferenceMode.FUNCTION_CALLING.value:
             # One chunk can carry several tool calls; each one goes through the parser in order.
-            for text_delta, function_name, tc_index in self._extract_function_calling_text(chunk):
-                if tc_index != self._fc_current_index:
+            for text_delta, function_name, tc_index, call_id in self._extract_function_calling_text(chunk):
+                # Only a delta that names a function opens another call on the same index
+                new_id_on_index = bool(
+                    function_name and call_id and self._fc_current_id and call_id != self._fc_current_id
+                )
+                if tc_index != self._fc_current_index or new_id_on_index:
                     if self._fc_current_index != -1:
                         self._reset_tool_call_state()
                     self._fc_current_index = tc_index
+                    self._fc_current_id = None
+                if function_name and call_id:
+                    self._fc_current_id = call_id
 
                 if function_name and function_name == FINAL_ANSWER_FUNCTION_NAME:
                     self._answer_started = True
@@ -715,13 +724,14 @@ class AgentStreamingParserCallback(BaseStreamingCallbackHandler):
 
         return extracted_content
 
-    def _extract_function_calling_text(self, chunk: dict[str, Any]) -> list[tuple[str, str | None, int]]:
+    def _extract_function_calling_text(self, chunk: dict[str, Any]) -> list[tuple[str, str | None, int, str | None]]:
         """
-        Extract incremental JSON values (arguments), function name, and tool call index
+        Extract incremental JSON values (arguments), function name, tool call index, and call id
         for every tool call in an LLM streaming chunk in FUNCTION_CALLING inference mode.
 
         Returns:
-            list[tuple[str, str | None, int]]: (arguments_text, function_name, tool_call_index) per tool call.
+            list[tuple[str, str | None, int, str | None]]: (arguments_text, function_name, tool_call_index, call_id)
+                per tool call.
                 A chunk without tool calls yields one empty entry at the current index.
         """
         choices = chunk.get("choices") or []
@@ -740,10 +750,10 @@ class AgentStreamingParserCallback(BaseStreamingCallbackHandler):
 
                 if function_data.get("arguments"):
                     arguments_text = function_data["arguments"]
-            parsed.append((arguments_text, function_name, tc_index))
+            parsed.append((arguments_text, function_name, tc_index, tool_call.get("id")))
 
         if not parsed:
-            parsed.append(("", None, self._fc_current_index if self._fc_current_index != -1 else 0))
+            parsed.append(("", None, self._fc_current_index if self._fc_current_index != -1 else 0, None))
         return parsed
 
     def _resolve_tool_data(self) -> AgentToolData:
