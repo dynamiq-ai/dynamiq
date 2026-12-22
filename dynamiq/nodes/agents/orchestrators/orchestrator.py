@@ -97,6 +97,7 @@ class Orchestrator(IterativeCheckpointMixin, Node, ABC):
     manager: AgentManager
     objective: str = ""
     enable_handle_input: bool = True
+    max_user_analyze_retries: int = 3
 
     def __init__(self, **kwargs):
         """
@@ -184,7 +185,8 @@ class Orchestrator(IterativeCheckpointMixin, Node, ABC):
             logger.error(error_message)
             return DecisionResult(decision=Decision.RESPOND, message="Manager did not return any result.")
 
-        analysis, data = self.extract_json_from_output(result_text=raw_text)
+        extracted = self.extract_json_from_output(result_text=raw_text)
+        analysis, data = extracted if extracted is not None else ("", None)
         if self.manager.streaming.enabled and self.manager.streaming.mode == StreamingMode.ALL:
             self.manager.stream_content(
                 content={"analysis": analysis, "data": data},
@@ -203,7 +205,13 @@ class Orchestrator(IterativeCheckpointMixin, Node, ABC):
                     message="Unable to extract valid JSON from manager output after multiple attempts.",
                 )
             _json_prompt_fix = " Please provide a valid JSON response, inside <output>...</output> tags."
-            return self._analyze_user_input(input_task + _json_prompt_fix, config=config, attempt=attempt + 1, **kwargs)
+            return self._analyze_user_input(
+                input_task + _json_prompt_fix,
+                description=description,
+                config=config,
+                attempt=attempt + 1,
+                **kwargs,
+            )
 
         decision_str = data.get("decision", Decision.RESPOND.value)
         message = data.get("message", "")
