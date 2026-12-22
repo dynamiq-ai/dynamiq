@@ -162,9 +162,15 @@ def guess_mime_type_from_bytes(data: bytes, filename: str = None) -> str:
     elif data.startswith(b"<?xml"):
         return "application/xml"
     elif data.startswith(b"{") or data.startswith(b"["):
-        json.loads(data.decode("utf-8"))
-        return "application/json"
-    elif data.startswith(b"Name,") or b"," in data[:100] and b"\n" in data[:100]:
+        try:
+            json.loads(data.decode("utf-8"))
+        except UnicodeDecodeError:
+            return "application/octet-stream"
+        except json.JSONDecodeError:
+            pass
+        else:
+            return "application/json"
+    if data.startswith(b"Name,") or b"," in data[:100] and b"\n" in data[:100]:
         return "text/csv"
     elif data.startswith(b"#") or (b" " in data and b"\n" in data and len(data.split(b"\n")) > 1):
         return "text/plain"
