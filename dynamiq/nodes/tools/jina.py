@@ -620,6 +620,19 @@ class JinaSearchTool(ConnectionNode):
 
         return body
 
+    @staticmethod
+    def _extract_link_pairs(links: Any) -> list[tuple[str, str]]:
+        """Normalize Jina link summaries from dict ({label: url}) or list ([[label, url], ...])."""
+        if isinstance(links, dict):
+            return [(str(label), str(url)) for label, url in links.items()]
+        if isinstance(links, list):
+            pairs: list[tuple[str, str]] = []
+            for entry in links:
+                if isinstance(entry, (list, tuple)) and len(entry) == 2:
+                    pairs.append((str(entry[0]), str(entry[1])))
+            return pairs
+        return []
+
     def _format_search_results(self, results: dict[str, Any], include_full: bool) -> str:
         """Format the search results into a readable string format."""
         formatted_results = []
@@ -636,6 +649,10 @@ class JinaSearchTool(ConnectionNode):
             if result.get("images"):
                 image_lines = [f"    • {label}: {img_url}" for label, img_url in result["images"].items()]
                 formatted_results.append("- Images:\n" + "\n".join(image_lines))
+            link_pairs = self._extract_link_pairs(result.get("links"))
+            if link_pairs:
+                link_lines = [f"    • [{label or link_url}]({link_url})" for label, link_url in link_pairs]
+                formatted_results.append("- Links:\n" + "\n".join(link_lines))
             formatted_results.append("")
         return "\n".join(formatted_results).strip()
 
@@ -669,13 +686,17 @@ class JinaSearchTool(ConnectionNode):
             result = "\n".join(result_sections).strip()
         else:
             images = {}
+            links = {}
             for d in search_result.get("data", []):
                 images.update(d.get("images", {}))
+                for label, link_url in self._extract_link_pairs(d.get("links")):
+                    links[label] = link_url
             result = {
                 "result": formatted_results,
                 "sources_with_url": sources_with_url,
                 "raw_response": search_result,
                 "images": images,
+                "links": links,
                 "query": request_body["q"],
                 "request_body": request_body,
                 "headers_used": {k: v for k, v in headers.items() if k.startswith("X-")},
