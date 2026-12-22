@@ -230,6 +230,9 @@ class LinkupTool(ConnectionNode):
             if answer:
                 result_parts.extend(["## Answer", answer])
             result_parts.extend(["## Search Results", formatted_results])
+            images = [r for r in search_result.get("results") or [] if r.get("type") == "image"]
+            if images:
+                result_parts.extend(["## Images", "\n".join(self._format_sources(images))])
             result = "\n\n".join(result_parts)
 
             structured_sources = [
