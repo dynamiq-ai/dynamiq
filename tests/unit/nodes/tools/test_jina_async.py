@@ -75,3 +75,84 @@ async def test_jina_search_execute_async_failure():
         result = await node.run_async(input_data={"query": "foo"})
 
     assert result.status.value == "failure"
+
+
+def test_jina_search_formats_links_dict_in_agent_and_non_agent_modes():
+    payload = {
+        "data": [
+            {
+                "title": "Example",
+                "url": "https://example.com",
+                "description": "Desc",
+                "links": {
+                    "Docs": "https://example.com/docs",
+                    "Blog": "https://example.com/blog",
+                },
+            }
+        ]
+    }
+    request_body = {"q": "example"}
+    headers = {"X-With-Links-Summary": "true"}
+
+    agent_tool = JinaSearchTool(
+        connection=connections.Jina(api_key="k"),
+        include_links=True,
+        is_optimized_for_agents=True,
+    )
+    agent_output = agent_tool._format_search_response(payload, request_body, headers, include_full=False)
+    agent_content = agent_output["content"]
+    assert "- Links:" in agent_content
+    assert "[Docs](https://example.com/docs)" in agent_content
+    assert "[Blog](https://example.com/blog)" in agent_content
+
+    raw_tool = JinaSearchTool(
+        connection=connections.Jina(api_key="k"),
+        include_links=True,
+        is_optimized_for_agents=False,
+    )
+    raw_output = raw_tool._format_search_response(payload, request_body, headers, include_full=False)
+    raw_content = raw_output["content"]
+    assert raw_content["links"] == {
+        "Docs": "https://example.com/docs",
+        "Blog": "https://example.com/blog",
+    }
+    assert "- Links:" in raw_content["result"]
+    assert "[Docs](https://example.com/docs)" in raw_content["result"]
+
+
+def test_jina_search_formats_links_list_pairs_for_all_mode():
+    payload = {
+        "data": [
+            {
+                "title": "Example",
+                "url": "https://example.com",
+                "links": [
+                    ["Docs", "https://example.com/docs"],
+                    ["Docs", "https://example.com/docs-v2"],
+                ],
+            }
+        ]
+    }
+    request_body = {"q": "example"}
+    headers = {"X-With-Links-Summary": "all"}
+
+    agent_tool = JinaSearchTool(
+        connection=connections.Jina(api_key="k"),
+        include_links="all",
+        is_optimized_for_agents=True,
+    )
+    agent_content = agent_tool._format_search_response(payload, request_body, headers, include_full=False)["content"]
+    assert "- Links:" in agent_content
+    assert "[Docs](https://example.com/docs)" in agent_content
+    assert "[Docs](https://example.com/docs-v2)" in agent_content
+
+    raw_tool = JinaSearchTool(
+        connection=connections.Jina(api_key="k"),
+        include_links="all",
+        is_optimized_for_agents=False,
+    )
+    raw_content = raw_tool._format_search_response(payload, request_body, headers, include_full=False)["content"]
+    assert "links" in raw_content
+    assert raw_content["links"]["Docs"] == "https://example.com/docs-v2"
+    assert "[Docs](https://example.com/docs)" in raw_content["result"]
+    assert "[Docs](https://example.com/docs-v2)" in raw_content["result"]
