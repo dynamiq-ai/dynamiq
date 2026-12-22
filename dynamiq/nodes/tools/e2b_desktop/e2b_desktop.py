@@ -24,7 +24,7 @@ from dynamiq.nodes.tools.e2b_desktop.types import (
     E2BTypeTextSchema,
     E2BWaitSchema,
 )
-from dynamiq.nodes.tools.utils import sanitize_filename
+from dynamiq.nodes.tools.utils import refuse_missing_files, sanitize_filename
 from dynamiq.runnables import RunnableConfig
 from dynamiq.types.cancellation import check_cancellation
 from dynamiq.utils.logger import logger
@@ -226,23 +226,18 @@ class E2BDesktopToolInputSchema(BaseModel):
     )
     # Action parameters are provided flat at the top-level, not nested.
 
-    files: str | list[str] | io.BytesIO | list[io.BytesIO] | bytes | list[bytes] | None = Field(
+    files: list[io.BytesIO | bytes] | None = Field(
         default=None,
-        description="Files to upload to /home/user/. Accepts names (str or list[str]) mapped from storage,"
-        "or bytes/BytesIO object(s). Make sure to specify what filenames of files need "
-        "to be uploaded otherwise all files from file system will be uploaded.",
-        json_schema_extra={"map_from_storage": True},
+        description="Names of the stored files to upload to /home/user/. Only the files named are uploaded.",
+        json_schema_extra={"map_from_storage": True, "named_files_only": True},
     )
 
     @field_validator("files", mode="before")
     @classmethod
     def files_validator(cls, input_data: Any):
-        """Validate and process files."""
-        if isinstance(input_data, str) or isinstance(input_data, list[str]):
-            raise ToolExecutionException(
-                "File path provided for upload action. Please provide a file to upload.", recoverable=True
-            )
-        return input_data
+        """One file or many, as a list; a name no stored file has is refused."""
+        files = refuse_missing_files(input_data)
+        return [files] if isinstance(files, (io.BytesIO, bytes)) else files
 
 
 class E2BDesktopTool(ConnectionNode):
@@ -333,9 +328,9 @@ class E2BDesktopTool(ConnectionNode):
             self._sandbox_id = self._desktop.sandbox_id
             self._desktop.stream.start(require_auth=True)
             auth_key = self._desktop.stream.get_auth_key()
+            # The URL carries the stream's key: it is never logged, and never put where the model reads.
             self._stream_url = self._desktop.stream.get_url(auth_key=auth_key)
             logger.debug(f"E2B sandbox started: {self._sandbox_id}")
-            logger.debug(f"Stream URL: {self._stream_url}")
 
     def _run_async(self, coro) -> Any:
         """Run coroutine in the persistent event loop."""
@@ -396,7 +391,8 @@ class E2BDesktopTool(ConnectionNode):
         if isinstance(result, dict) and "files" in result:
             files = result.pop("files")
 
-        response: dict[str, Any] = {"content": result}
+        # Beside the content, not in it: the platform shows the stream, and the model never reads its key.
+        response: dict[str, Any] = {"content": result, "stream_url": self._stream_url}
         if files:
             response["files"] = files
         return response
@@ -517,7 +513,6 @@ class E2BDesktopTool(ConnectionNode):
         response = {
             "action_type": "computer",
             "action": action_enum.value,
-            "stream_url": self._stream_url,
             "result": result,
         }
         if files:
@@ -538,6 +533,8 @@ class E2BDesktopTool(ConnectionNode):
             raw = bytes(img_obj)
             fobj = io.BytesIO(raw)
             fobj.name = "screenshot.png"
+            # It shows the screen as it is now, so where the agent keeps files it replaces the one before.
+            fobj.overwrite_allowed = True
             return (files or []) + [fobj]
         except Exception as e:
             if strict:

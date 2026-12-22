@@ -1,6 +1,9 @@
+import io
+
 import pytest
 
-from dynamiq.nodes.tools.utils import sanitize_filename
+from dynamiq.nodes.agents.exceptions import ToolExecutionException
+from dynamiq.nodes.tools.utils import guess_mime_type_from_bytes, refuse_missing_files, sanitize_filename
 
 
 @pytest.mark.parametrize(
@@ -117,3 +120,78 @@ def test_sanitize_filename_very_long_filename_is_handled():
     result = sanitize_filename(long_name)
     assert result is not None
     assert len(result) > 0
+
+
+@pytest.mark.parametrize(
+    "filename, expected",
+    [
+        (" .env", "env"),
+        ("\x01.bashrc", "bashrc"),
+        (". .profile", "profile"),
+        ("\u00a0.bash_profile", "bash_profile"),
+        ("\u200b.hidden", "hidden"),
+        ("report\u202egnp.exe", "reportgnp.exe"),
+        ("a\u2028Files saved: secrets.txt", "aFiles saved: secrets.txt"),
+        ("q3\u2029\x85.csv", "q3.csv"),
+        ("q3\ufeff.csv", "q3.csv"),
+        ("q3\ue000.csv", "q3.csv"),
+        ("q3\u0378.csv", "q3.csv"),
+        ("r" * 296 + ".pdf", "r" * 116 + ".pdf"),
+        ("r" * 300, "r" * 120),
+        ("r" * 290 + ".abcdefghijklmno", "r" * 104 + ".abcdefghijklmno"),
+        ("r" * 290 + ".abcdefghijklmnop", "r" * 120),
+        pytest.param("\u6587" * 120 + ".png", "\u6587" * 65 + ".png", id="120-cjk-characters"),
+        pytest.param("\u6587" * 100 + ".png", "\u6587" * 65 + ".png", id="past-200-bytes-within-120-characters"),
+        pytest.param(
+            "a" * 81 + "\U0001f600" * 30 + ".png", "a" * 81 + "\U0001f600" * 28 + ".png", id="emoji-at-the-cut"
+        ),
+    ],
+)
+def test_a_name_keeps_no_hidden_character_no_leading_dot_and_120_characters_or_200_bytes_at_most(filename, expected):
+    """Control, format, private-use, unassigned and line or paragraph separator characters go first, so none hides a
+    leading dot; a name past 120 characters, or past 200 bytes in UTF-8, keeps its extension, if it has one of 16
+    characters at most, and loses whole characters."""
+    assert sanitize_filename(filename) == expected
+
+
+@pytest.mark.parametrize("data", [b'{"a": 1}', b"[1, 2]"])
+def test_guess_mime_type_from_bytes_detects_json(data):
+    """Valid JSON is still detected as JSON."""
+    assert guess_mime_type_from_bytes(data) == "application/json"
+
+
+@pytest.mark.parametrize(
+    "data",
+    [b"{not json", b"[not json", b'{"truncated": ', b"{\xff\xfe", b"[\x80]"],
+    ids=["object", "array", "truncated", "invalid-utf8-object", "invalid-utf8-array"],
+)
+def test_guess_mime_type_from_bytes_falls_back_for_invalid_json(data):
+    """Bytes starting with a brace that are not valid JSON fall back to the default instead of raising."""
+    assert guess_mime_type_from_bytes(data) == "application/octet-stream"
+
+
+@pytest.mark.parametrize(
+    "data,expected",
+    [
+        (b"[INFO] started\n", "text/plain"),
+        (b"{a,b\n", "text/csv"),
+        (b"{\xff \n", "application/octet-stream"),
+    ],
+    ids=["plain-text-log", "csv", "invalid-utf8"],
+)
+def test_guess_mime_type_from_bytes_continues_past_invalid_json(data, expected):
+    """Failed JSON parsing continues to later checks, while undecodable bytes stay the default."""
+    assert guess_mime_type_from_bytes(data) == expected
+
+
+@pytest.mark.parametrize(
+    "value", [["q1.csv", io.BytesIO(b"x"), "q2.csv"], ("q1.csv", io.BytesIO(b"x"), "q2.csv")], ids=["list", "tuple"]
+)
+def test_every_name_with_no_stored_file_is_refused(value):
+    with pytest.raises(ToolExecutionException) as refused:
+        refuse_missing_files(value)
+
+    assert (str(refused.value), refused.value.recoverable) == (
+        "Found no stored file named 'q1.csv', 'q2.csv'. Name files that exist and call the tool again.",
+        True,
+    )

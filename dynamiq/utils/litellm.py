@@ -11,10 +11,13 @@ import sys
 import threading
 from collections.abc import Callable
 from types import ModuleType
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from dynamiq.utils.lazy_imports import eager_imports_enabled
 from dynamiq.utils.logger import logger
+
+if TYPE_CHECKING:
+    import tiktoken
 
 _lock = threading.RLock()
 _litellm: ModuleType | None = None
@@ -38,6 +41,11 @@ def get_litellm() -> ModuleType:
         with _lock:
             import litellm  # deferred: importing litellm takes seconds
 
+            if _litellm is None:
+                # litellm prints hints such as the "Provider List" banner to stdout, including from the thread that
+                # reloads its model cost map and replays dynamiq's registrations after setup. Set it back to False
+                # after this call to see them.
+                litellm.suppress_debug_info = True
             while _setup_steps:
                 _running_steps += 1  # before the pop, so the check above always sees the step
                 step = _setup_steps.pop(0)
@@ -99,6 +107,25 @@ def supports_pdf_input(*args: Any, **kwargs: Any) -> bool:
 
 def supports_prompt_caching(*args: Any, **kwargs: Any) -> bool:
     return get_litellm().utils.supports_prompt_caching(*args, **kwargs)
+
+
+def get_default_encoding() -> "tiktoken.Encoding":
+    """Return litellm's cl100k_base tiktoken encoding, read from the tokenizer files litellm ships.
+
+    tiktoken downloads an encoding that is not in its cache. Loading this one points tiktoken's cache at litellm's files
+    (``TIKTOKEN_CACHE_DIR``), as litellm does when it first counts tokens, so nothing is downloaded. The module is
+    internal to litellm, so if a litellm release moves it, tiktoken loads cl100k_base itself, from its cache or the web.
+    """
+    get_litellm()
+    try:
+        # Deferred: importing the module loads tiktoken and reads the encoding file.
+        from litellm.litellm_core_utils.default_encoding import encoding
+    except (ImportError, AttributeError):
+        import tiktoken
+
+        return tiktoken.get_encoding("cl100k_base")
+
+    return encoding
 
 
 # The setup steps wait for the first get_litellm() call: running them here could import dynamiq.nodes.llms while a

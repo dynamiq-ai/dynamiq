@@ -8,6 +8,8 @@ from dynamiq.nodes.agents.exceptions import ToolExecutionException
 from dynamiq.nodes.node import ConnectionNode, ensure_config
 from dynamiq.nodes.types import ActionType
 from dynamiq.runnables import RunnableConfig
+from dynamiq.storages.vector.exceptions import VectorStoreFilterException
+from dynamiq.storages.vector.utils import merge_filters
 from dynamiq.types import Document
 from dynamiq.types.cancellation import check_cancellation
 from dynamiq.utils.logger import logger
@@ -17,12 +19,41 @@ DESCRIPTION = (
     "Access control is enforced by the Dynamiq API based on the connection credentials."
 )
 
+PROVIDER_TITLE = "dynamiq_item_source_provider_title"
+PROVIDER_NAME = "dynamiq_item_source_provider_name"
+PROVIDER_URL = "dynamiq_item_source_provider_url"
+PROVIDER_MODIFIED_AT = "dynamiq_item_source_provider_modified_at"
+
+DEFAULT_METADATA_FIELDS = [
+    "title",
+    "source_url",
+    "url",
+    "source",
+    PROVIDER_TITLE,
+    PROVIDER_NAME,
+    PROVIDER_URL,
+    PROVIDER_MODIFIED_AT,
+    "h1",
+    "h2",
+    "h3",
+]
+
+# Metadata keys shown under one plain label. The first non-empty key in a group is used, so a chunk
+# without `title` falls back to the title its source provider (Confluence, Google Drive, ...) stored.
+LABELLED_METADATA_FIELDS: list[tuple[str, tuple[str, ...]]] = [
+    ("Title", ("title", PROVIDER_TITLE, PROVIDER_NAME)),
+    ("URL", ("url", "source_url", PROVIDER_URL)),
+    ("Modified", (PROVIDER_MODIFIED_AT,)),
+]
+SECTION_METADATA_FIELDS = ("h1", "h2", "h3")
+
 
 class DynamiqKnowledgebaseVectorSearchInputSchema(BaseModel):
     query: str = Field(..., description="Parameter to provide a query to retrieve documents.")
     filters: dict[str, Any] = Field(
         default_factory=dict,
-        description="Parameter to provide filters to apply for retrieving specific documents.",
+        description="Parameter to provide filters to apply for retrieving specific documents. They are combined "
+        "with AND with the filters configured on the tool, so they can only narrow its scope, never widen it.",
     )
     limit: int | None = Field(default=None, description="Parameter to provide how many documents to retrieve.")
     similarity_threshold: float | None = Field(
@@ -67,7 +98,7 @@ class DynamiqKnowledgebaseVectorSearch(ConnectionNode):
         description="Default alpha for hybrid retrieval. 0 is keyword-only, 1 is semantic-only.",
     )
     metadata_fields: list[str] | None = Field(
-        default_factory=lambda: ["title", "source_url", "url", "source"],
+        default_factory=lambda: list(DEFAULT_METADATA_FIELDS),
         description=(
             "Allowlist of document metadata keys to include in the formatted content (case-insensitive). "
             "Set to None to include every metadata field returned by the API."
@@ -84,8 +115,17 @@ class DynamiqKnowledgebaseVectorSearch(ConnectionNode):
         return f"{self.connection.url.rstrip('/')}/v1/knowledgebases/{self.knowledgebase_id}/vector-search"
 
     def _build_request_kwargs(self, input_data: DynamiqKnowledgebaseVectorSearchInputSchema) -> dict[str, Any]:
-        """Build the kwargs for the search request. Input overrides node-level defaults."""
-        filters = input_data.filters or self.filters
+        """Build the kwargs for the search request.
+
+        Input overrides node-level defaults, except filters: input filters are combined with the configured ones with
+        AND, so a caller can narrow the configured scope but never widen it.
+        """
+        try:
+            filters = merge_filters(self.filters, input_data.filters)
+        except (ValueError, VectorStoreFilterException) as e:
+            raise ToolExecutionException(
+                f"Invalid filters: {e}. Please correct the filters and try again.", recoverable=True
+            ) from e
         limit = input_data.limit if input_data.limit is not None else self.limit
         similarity_threshold = (
             input_data.similarity_threshold
@@ -147,6 +187,7 @@ class DynamiqKnowledgebaseVectorSearch(ConnectionNode):
 
         Only metadata keys in ``self.metadata_fields`` are emitted (case-insensitive) so internal
         fields (embeddings, chunk ids, ACL data, ...) are not leaked. ``metadata_fields=None`` emits all.
+        Title, URL, modified time and section headings get plain labels; other keys are shown as is.
         """
         allowed = None if self.metadata_fields is None else {field.lower() for field in self.metadata_fields}
 
@@ -155,10 +196,7 @@ class DynamiqKnowledgebaseVectorSearch(ConnectionNode):
             metadata_lines: list[str] = []
             if doc.score is not None:
                 metadata_lines.append(f"Score: {doc.score}")
-            for key, value in (doc.metadata or {}).items():
-                if allowed is not None and key.lower() not in allowed:
-                    continue
-                metadata_lines.append(f"{key}: {value}")
+            metadata_lines.extend(self._format_metadata_lines(doc.metadata or {}, allowed))
 
             metadata_block = "\n".join(metadata_lines) if metadata_lines else "No metadata available."
             content_block = (doc.content or "").strip()
@@ -173,6 +211,44 @@ class DynamiqKnowledgebaseVectorSearch(ConnectionNode):
             )
 
         return "\n\n".join(formatted_docs)
+
+    @staticmethod
+    def _format_metadata_lines(metadata: dict[str, Any], allowed: set[str] | None) -> list[str]:
+        """Format allowed metadata, labelling known source fields and skipping repeated values."""
+        by_key = {key.lower(): (key, value) for key, value in metadata.items()}
+        lines: list[str] = []
+        handled: set[str] = set()
+
+        for label, keys in LABELLED_METADATA_FIELDS:
+            # A group allowed by any of its keys, so an explicit ["title"] still picks up the provider title.
+            if allowed is not None and not allowed.intersection(keys):
+                continue
+            shown: list[Any] = []
+            for key in keys:
+                if key not in by_key:
+                    continue
+                handled.add(key)
+                original_key, value = by_key[key]
+                if value in (None, "") or value in shown:
+                    continue
+                if not shown:
+                    lines.append(f"{label}: {value}")
+                elif allowed is None or key in allowed:
+                    lines.append(f"{original_key}: {value}")
+                shown.append(value)
+
+        if allowed is None or allowed.intersection(SECTION_METADATA_FIELDS):
+            headings = [by_key[key][1] for key in SECTION_METADATA_FIELDS if key in by_key and by_key[key][1]]
+            handled.update(SECTION_METADATA_FIELDS)
+            if headings:
+                lines.append(f"Section: {' > '.join(str(heading) for heading in headings)}")
+
+        for key, value in metadata.items():
+            if key.lower() in handled or (allowed is not None and key.lower() not in allowed):
+                continue
+            lines.append(f"{key}: {value}")
+
+        return lines
 
     @staticmethod
     def _to_document(item: Any) -> Document:

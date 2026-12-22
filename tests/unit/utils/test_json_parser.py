@@ -241,3 +241,37 @@ def test_multiple_issues_single_quotes_trailing_comma_python_literals():
 def test_empty_json_object_and_array():
     assert parse_llm_json_output("{}") == {}
     assert parse_llm_json_output("[]") == []
+
+
+@pytest.mark.parametrize(
+    "response",
+    [
+        '[Answer]: {"score": 1.0}',
+        'See [the docs](https://example.com) for details.\n{"score": 1.0}',
+        'Step 1] done. Result: {"score": 1.0}',
+    ],
+)
+def test_bracketed_prose_before_json_is_skipped(response):
+    assert parse_llm_json_output(response) == {"score": 1.0}
+
+
+@pytest.mark.parametrize(
+    "response",
+    [
+        '{"result": {"score": 0.2}, "reason": oops broken}',
+        '[{"k": 1}, nope]',
+    ],
+)
+def test_broken_outer_json_is_not_replaced_by_an_inner_part(response):
+    with pytest.raises(ValueError):
+        parse_llm_json_output(response)
+
+
+def test_comment_after_string_ending_in_escaped_backslash():
+    response = '{"path": "C:\\\\", // the drive root\n "ok": true}'
+    assert parse_llm_json_output(response) == {"path": "C:\\", "ok": True}
+
+
+def test_escaped_quote_inside_string_does_not_end_it():
+    input_str = '{"quote": "say \\"hi\\" // not a comment", /* gone */ "n": 1}'
+    assert json.loads(clean_json_string(input_str)) == {"quote": 'say "hi" // not a comment', "n": 1}

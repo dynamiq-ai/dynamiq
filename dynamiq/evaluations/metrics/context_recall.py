@@ -4,6 +4,7 @@ from typing import Any
 from pydantic import BaseModel, PrivateAttr, field_validator, model_validator
 from dynamiq.evaluations import BaseEvaluator
 from dynamiq.evaluations.llm_evaluator import LLMEvaluator
+from dynamiq.evaluations.metrics.utils import parse_binary_verdict
 from dynamiq.nodes.llms import BaseLLM
 from dynamiq.utils.logger import logger
 
@@ -245,11 +246,13 @@ class ContextRecallEvaluator(BaseEvaluator):
                     logger.debug(f"No classifications returned for question: {question}, context: {context}.")
             else:
                 classifications_raw = first_result["classifications"]
-                for item in classifications_raw:
+                for item in classifications_raw if isinstance(classifications_raw, list) else []:
+                    # A malformed item counts as not attributed instead of failing every sample of the run.
+                    item = item if isinstance(item, dict) else {}
                     classification_item = ClassificationItem(
-                        statement=item["statement"],
-                        reason=item["reason"],
-                        attributed=int(item["attributed"]),
+                        statement=str(item.get("statement", "")),
+                        reason=str(item.get("reason", "")),
+                        attributed=int(parse_binary_verdict(item.get("attributed"))),
                     )
                     classifications.append(classification_item)
 

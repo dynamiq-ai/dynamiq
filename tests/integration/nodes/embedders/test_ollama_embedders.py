@@ -76,7 +76,12 @@ def ollama_server(*embed_bodies):
 
 
 def embed_calls(mock_post):
-    return [call.kwargs for call in mock_post.call_args_list if call.kwargs["url"].endswith("/api/embed")]
+    # Only what Ollama receives; litellm also passes transport options such as headers and timeout.
+    return [
+        {"url": call.kwargs["url"], "json": call.kwargs["json"]}
+        for call in mock_post.call_args_list
+        if call.kwargs["url"].endswith("/api/embed")
+    ]
 
 
 def test_workflow_with_ollama_text_embedder(

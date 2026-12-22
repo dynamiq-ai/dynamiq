@@ -1,8 +1,18 @@
+import json
+import math
+import numbers
+import re
 from typing import Any
+
+from dynamiq.storages.vector.utils import normalize_filters
+
+# A field name, or `$meta`, optionally followed by JSON path segments such as `["key"]` or `[0]`. A key may hold any
+# character; only a backslash-escaped quote or backslash can appear inside it, so it cannot end the string early.
+FIELD_PATTERN = re.compile(r'(?:\$meta|[A-Za-z_][A-Za-z0-9_]*)(?:\[(?:\d+|"(?:[^"\\]|\\.)*")\])*')
 
 
 class Filter:
-    LOGICAL_OPERATORS = {"AND": " and ", "OR": " or ", "NOT": "not "}
+    LOGICAL_OPERATORS = {"AND": " and ", "OR": " or ", "NOT": " and "}
     COMPARISON_OPERATORS = {
         "==": "==",
         "!=": "!=",
@@ -22,15 +32,20 @@ class Filter:
         Args:
             filter_criteria (Dict[str, Any]): The filters to apply.
         """
-        self.filter_criteria = filter_criteria
+        self.filter_criteria = normalize_filters(filter_criteria) if filter_criteria else filter_criteria
+        # Criteria such as an AND group without conditions normalize to None: they constrain nothing.
+        self._constrains_nothing = bool(filter_criteria) and self.filter_criteria is None
 
     def build_filter_expression(self) -> str:
         """
         Builds the filter expression string from the filter criteria.
 
         Returns:
-            str: The constructed filter expression string compatible with the database.
+            str: The constructed filter expression string compatible with the database, empty when the criteria
+                constrain nothing.
         """
+        if self._constrains_nothing:
+            return ""
         return self._parse_filter(self.filter_criteria)
 
     def _parse_filter(self, filter_term: dict[str, Any]) -> str:
@@ -49,7 +64,9 @@ class Filter:
                 raise ValueError(f"Unsupported logical operator: {operator}")
 
             sub_expressions = [self._parse_filter(cond) for cond in filter_term["conditions"]]
-            return f"({self.LOGICAL_OPERATORS[operator].join(sub_expressions)})"
+            expression = f"({self.LOGICAL_OPERATORS[operator].join(sub_expressions)})"
+            # NOT negates the whole group: not (c1 and c2), consistent with the Weaviate and Turbopuffer filters.
+            return f"not {expression}" if operator == "NOT" else expression
 
         elif "field" in filter_term and "operator" in filter_term and "value" in filter_term:
             field = filter_term["field"]
@@ -76,21 +93,55 @@ class Filter:
         if operator not in self.COMPARISON_OPERATORS:
             raise ValueError(f"Unsupported comparison operator: {operator}")
 
+        # Field and value are written into the expression text, so both must not be able to change its structure.
+        if not isinstance(field, str) or not FIELD_PATTERN.fullmatch(field):
+            raise ValueError(f"Invalid filter field: {field!r}")
+
         if operator == "contains_any":
             if not isinstance(value, list):
                 raise ValueError(f"{field}'s value must be a list when using 'contains_any' comparator")
             # dynamiq's MilvusVectorStore stores metadata as dynamic JSON fields, so the JSON
             # variant is used rather than ARRAY_CONTAINS_ANY (which targets typed Array fields).
             # https://milvus.io/docs/json-operators.md
-            return f"json_contains_any({field}, {value})"
+            return f"json_contains_any({field}, {self._format_value(value)})"
         elif operator == "in" and isinstance(value, list):
-            return f"{field} in {value}"
+            return f"{field} in {self._format_value(value)}"
         elif operator == "not in" and isinstance(value, list):
-            return f"{field} not in {value}"
-        elif isinstance(value, str):
-            return f'{field} {self.COMPARISON_OPERATORS[operator]} "{value}"'
+            return f"{field} not in {self._format_value(value)}"
         else:
-            return f"{field} {self.COMPARISON_OPERATORS[operator]} {value}"
+            return f"{field} {self.COMPARISON_OPERATORS[operator]} {self._format_value(value)}"
+
+    @classmethod
+    def _format_value(cls, value: Any) -> str:
+        """
+        Renders a filter value as a Milvus expression literal.
+
+        Args:
+            value (Any): A string, number, boolean, or a list of those.
+
+        Returns:
+            str: The literal to place in the expression.
+
+        Raises:
+            ValueError: If the value has an unsupported type.
+        """
+        if isinstance(value, list):
+            return f"[{', '.join(cls._format_scalar(v) for v in value)}]"
+        return cls._format_scalar(value)
+
+    @staticmethod
+    def _format_scalar(value: Any) -> str:
+        if isinstance(value, str):
+            # A JSON string is a valid Milvus string literal: quotes and backslashes are escaped.
+            return json.dumps(value, ensure_ascii=False)
+        if isinstance(value, bool):
+            return str(value)
+        # Converted first, since subclasses such as IntEnum and numpy scalars have reprs Milvus cannot parse.
+        if isinstance(value, numbers.Integral):
+            return repr(int(value))
+        if isinstance(value, numbers.Real) and math.isfinite(value):
+            return repr(float(value))
+        raise ValueError(f"Unsupported filter value: {value!r}")
 
     @staticmethod
     def from_dict(filter_dict: dict[str, Any]) -> "Filter":

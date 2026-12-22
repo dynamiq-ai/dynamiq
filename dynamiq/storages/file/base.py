@@ -194,7 +194,8 @@ class FileStore(abc.ABC, BaseModel):
         Args:
             directory: Directory to list (empty string for root)
             recursive: Whether to list files recursively
-            pattern: Glob pattern to filter files
+            pattern: Glob pattern to filter files. Without "/" it matches the file name; with "/"
+                it matches the path relative to ``directory``.
 
         Returns:
             List of FileInfo objects

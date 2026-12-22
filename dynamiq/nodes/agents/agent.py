@@ -17,6 +17,8 @@ from dynamiq.nodes.agents.components import parser, schema_generator
 from dynamiq.nodes.agents.components.history_manager import HistoryManagerMixin
 from dynamiq.nodes.agents.exceptions import (
     ActionParsingException,
+    HookBlockedException,
+    HookStopException,
     JSONParsingError,
     MaxLoopsExceededException,
     OutputFileNotFoundError,
@@ -45,7 +47,7 @@ from dynamiq.nodes.tools.todo_tools import TodoItem, TodoWriteTool
 from dynamiq.nodes.types import ActionType, Behavior, InferenceMode
 from dynamiq.prompts import Message, MessageRole, VisionMessage
 from dynamiq.runnables import RunnableConfig, RunnableStatus
-from dynamiq.types.cancellation import check_cancellation
+from dynamiq.types.cancellation import CanceledException, check_cancellation
 from dynamiq.types.llm_tool import Tool
 from dynamiq.types.streaming import (
     AgentReasoningEventMessageData,
@@ -140,7 +142,7 @@ class FunctionCall(BaseModel):
         except Exception:
             raise ActionParsingException(
                 "Your tool call is missing required fields. "
-                "Every tool call must include 'thought' (your reasoning) "
+                "Every tool call must include 'thought' (a few words on what the call does) "
                 "and the tool's parameters as top-level fields.",
                 recoverable=True,
             )
@@ -151,8 +153,8 @@ class FunctionCall(BaseModel):
         except Exception:
             raise ActionParsingException(
                 "Your final answer call is missing required fields. "
-                "The 'provide_final_answer' function must include 'thought' (your reasoning) "
-                "and 'answer' (your final response to the user).",
+                "The 'provide_final_answer' function must include 'thought' (a few words on what the answer "
+                "covers) and 'answer' (your final response to the user).",
                 recoverable=True,
             )
 
@@ -192,6 +194,20 @@ UNKNOWN_TOOL_NAME = "unknown_tool"
 
 TOOL_ERROR_PREFIX = "[tool_error]"
 
+RUN_FAILING_TOOL_RESULT = "The tool failed with an error that ended the run."
+
+# Calls these leave open: a canceled call and a timed-out wait for a person are ended by the run that resumes,
+# and a hook that ends the run streams its own event.
+CALL_LEFT_OPEN = (CanceledException, InputStreamingTimeoutError, HookBlockedException)
+
+
+def is_sub_agent_hook_stop(error: Exception) -> bool:
+    """A sub-agent stopped by its own hook: that hook's event is on the sub-agent's run, not on this call.
+
+    Its stop reaches this agent rebuilt without a hook name, which a block by this agent's own hooks always has.
+    """
+    return isinstance(error, HookStopException) and error.hook is None
+
 
 def mark_tool_failure(content: str, success: Any) -> str:
     """Tag a failed tool result so the model can tell it apart from a success.
@@ -208,13 +224,17 @@ def default_cache_control(llm: Node) -> BaseModel | None:
     """Prompt caching config for providers that cache nothing without a breakpoint.
 
     Returns None when the node has no ``cache_control`` field, the model does not support
-    caching, or the caller already chose -- ``cache_control=False`` is how you opt out.
+    caching, or the caller already chose -- ``cache_control=False`` is how you opt out, and
+    breakpoints of their own (``cache_control_injection_points``) are a choice too: ours on
+    top could pass Anthropic's limit of 4 and fail every request.
 
     Keyed on the field's value, not ``model_fields_set``: deserialization marks every
     field as set, so that would read a YAML round trip as an opt-out.
     """
     field = type(llm).model_fields.get("cache_control")
     if field is None or llm.cache_control is not None:
+        return None
+    if (llm.model_extra or {}).get("cache_control_injection_points"):
         return None
 
     # `Bedrock` serves far more than Claude, and an unsupporting model rejects the request
@@ -282,6 +302,10 @@ class Agent(HistoryManagerMixin, BaseAgent):
     # handlers can echo it back to the model after a parsing failure.
     _last_llm_output: str = PrivateAttr(default="")
     _fixed_context_over_limit_warned: bool = PrivateAttr(default=False)
+
+    @property
+    def to_dict_exclude_tracing_params(self) -> dict[str, bool]:
+        return super().to_dict_exclude_tracing_params | {"format_schema": True}
 
     @field_validator("response_format", mode="before")
     @classmethod
@@ -778,6 +802,7 @@ class Agent(HistoryManagerMixin, BaseAgent):
                 name=resolved.name if resolved else tp["name"],
                 type=resolved.type if resolved else "unknown",
                 action_type=resolved.action_type.value if resolved and resolved.action_type else None,
+                id=resolved.id if resolved else None,
             )
             per_tool_reasoning.append(
                 AgentReasoningEventMessageData(
@@ -848,6 +873,7 @@ class Agent(HistoryManagerMixin, BaseAgent):
                 name=resolved.name if resolved else tool_name,
                 type=resolved.type if resolved else "unknown",
                 action_type=resolved.action_type.value if resolved and resolved.action_type else None,
+                id=resolved.id if resolved else None,
             )
             per_tool_summary.append(
                 AgentToolResultEventMessageData(
@@ -860,6 +886,8 @@ class Agent(HistoryManagerMixin, BaseAgent):
                     status=(
                         RunnableStatus.SKIP
                         if tp.get("tool_run_id") in self._blocked_tool_run_ids
+                        # A call with no result never started: an earlier one failed the run.
+                        or not (result_entry or tp.get("refused"))
                         else RunnableStatus.SUCCESS if result_entry.get("success") else RunnableStatus.FAILURE
                     ),
                 ).model_dump()
@@ -1395,12 +1423,7 @@ class Agent(HistoryManagerMixin, BaseAgent):
         tool = self.tool_by_names.get(self.sanitize_tool_name(action))
 
         if not tool:
-            error_message = (
-                f"Unknown tool: {action}. Use only available tools and provide only the tool's name in the "
-                "action field. Do not include any additional reasoning. "
-                "Please correct the action field or state that you cannot answer the question."
-            )
-            return error_message, [], False, False, None
+            return self._unknown_tool_message(action), [], False, False, None
 
         if isinstance(action_input, dict):
             action_input, stripped_fields = strip_inaccessible_fields(tool.resolved_input_schema, action_input)
@@ -1417,6 +1440,7 @@ class Agent(HistoryManagerMixin, BaseAgent):
             name=tool.name,
             type=tool.type,
             action_type=tool.action_type.value if tool.action_type else None,
+            id=tool.id,
         )
 
         self._stream_agent_event(
@@ -1432,6 +1456,7 @@ class Agent(HistoryManagerMixin, BaseAgent):
             config,
             **kwargs,
         )
+        result_streamed = False
         try:
             check_cancellation(config)
             if isinstance(tool, ContextManagerTool):
@@ -1455,6 +1480,7 @@ class Agent(HistoryManagerMixin, BaseAgent):
                     skip_message = (
                         "Nothing was summarized because the conversation history is small enough to fit in context."
                     )
+                    result_streamed = True
                     self._stream_agent_event(
                         AgentToolResultEventMessageData(
                             tool_run_id=tool_run_id,
@@ -1517,6 +1543,7 @@ class Agent(HistoryManagerMixin, BaseAgent):
                     elif live_filter and isinstance(tool_result, str):
                         shown_result = live_filter.mask_all(tool_result)
                 # Stream tool result (with files) before streaming final answer
+                result_streamed = True
                 self._stream_agent_event(
                     AgentToolResultEventMessageData(
                         tool_run_id=tool_run_id,
@@ -1550,6 +1577,7 @@ class Agent(HistoryManagerMixin, BaseAgent):
                     preserved=to_preserve,
                 )
 
+            result_streamed = True
             self._stream_agent_event(
                 AgentToolResultEventMessageData(
                     tool_run_id=tool_run_id,
@@ -1608,6 +1636,33 @@ class Agent(HistoryManagerMixin, BaseAgent):
                 **kwargs,
             )
             return error_message, [], False, False, None
+
+        except Exception as error:
+            if result_streamed or (isinstance(error, CALL_LEFT_OPEN) and not is_sub_agent_hook_stop(error)):
+                raise
+            # The call still gets its end event, without the error's text: no AFTER_TOOL hook has seen it, so it
+            # could show what a hook would have masked.
+            try:
+                self._stream_agent_event(
+                    AgentToolResultEventMessageData(
+                        tool_run_id=tool_run_id,
+                        name=tool.name,
+                        tool=tool_data,
+                        input=action_input,
+                        result=RUN_FAILING_TOOL_RESULT,
+                        files=[],
+                        loop_num=loop_num,
+                        output={},
+                        status=RunnableStatus.FAILURE,
+                    ),
+                    "tool",
+                    config,
+                    **kwargs,
+                )
+            except Exception as stream_error:
+                # The run fails with the tool's error, not with the stream's.
+                logger.error(f"Failed to stream the end of tool call {tool_run_id}: {stream_error}")
+            raise
 
     @staticmethod
     def _accepts_input(tool: Node, tool_input: Any) -> bool:
@@ -2746,18 +2801,36 @@ class Agent(HistoryManagerMixin, BaseAgent):
         # to a different tool. Only execution skips them.
         executable = [tp for tp in prepared_tools if not tp.get("refused")]
 
+        # A run-failing error is held until the batch has streamed its end.
+        run_failures: list[Exception] = []
+
         def _execute_single_tool_to_result(tool_payload: dict[str, Any], **extra) -> dict[str, Any]:
             """Execute a single tool and wrap the result as a dict."""
-            tool_result, tool_files, is_delegated, success, dependency = self._execute_single_tool(
-                tool_payload["name"],
-                tool_payload["input"],
-                tool_payload.get("thought") or thought or "",
-                loop_num,
-                config,
-                collect_dependency=True,
-                **extra,
-                **kwargs,
-            )
+            try:
+                tool_result, tool_files, is_delegated, success, dependency = self._execute_single_tool(
+                    tool_payload["name"],
+                    tool_payload["input"],
+                    tool_payload.get("thought") or thought or "",
+                    loop_num,
+                    config,
+                    collect_dependency=True,
+                    **extra,
+                    **kwargs,
+                )
+            except Exception as e:
+                if isinstance(e, CALL_LEFT_OPEN) and not is_sub_agent_hook_stop(e):
+                    # The batch stays open with this call, and the run still fails with the error that came first.
+                    if run_failures:
+                        raise run_failures[0]
+                    raise
+                run_failures.append(e)
+                tool_result, tool_files, is_delegated, success, dependency = (
+                    RUN_FAILING_TOOL_RESULT,
+                    [],
+                    False,
+                    False,
+                    None,
+                )
             return {
                 "order": tool_payload["order"],
                 "tool_call_id": tool_payload.get("tool_call_id"),
@@ -2802,7 +2875,9 @@ class Agent(HistoryManagerMixin, BaseAgent):
                             f"Agent {self.name} - {self.id}: {len(parallel_group)} parallel tool calls "
                             f"queued across {max_workers} workers (max_parallel_tool_calls)."
                         )
-                    with ContextAwareThreadPoolExecutor(max_workers=max_workers) as executor:
+                    executor = ContextAwareThreadPoolExecutor(max_workers=max_workers)
+                    # The executor waits for every call before the group's file names are forgotten.
+                    with self._parallel_tool_calls(), executor:
                         future_map = {}
                         for tool_payload in parallel_group:
                             check_cancellation(config)
@@ -2816,7 +2891,8 @@ class Agent(HistoryManagerMixin, BaseAgent):
                             future_map[future] = tool_payload
 
                         for future in as_completed(future_map.keys()):
-                            check_cancellation(config)
+                            if not run_failures:
+                                check_cancellation(config)
                             all_results.append(future.result())
                 elif len(parallel_group) == 1:
                     all_results.append(
@@ -2835,6 +2911,8 @@ class Agent(HistoryManagerMixin, BaseAgent):
                         self._run_depends = parallel_deps
 
                 for tool_payload in sequential_group:
+                    if run_failures:
+                        break
                     check_cancellation(config)
                     all_results.append(
                         _execute_single_tool_to_result(
@@ -2844,9 +2922,18 @@ class Agent(HistoryManagerMixin, BaseAgent):
                         )
                     )
 
-                self._stream_batch_tool_result_event(
-                    batch_tool_run_id, prepared_tools, all_results, loop_num, config, **kwargs
-                )
+                try:
+                    self._stream_batch_tool_result_event(
+                        batch_tool_run_id, prepared_tools, all_results, loop_num, config, **kwargs
+                    )
+                except Exception as stream_error:
+                    if not run_failures:
+                        raise
+                    # The run fails with the tool's error, not with the stream's.
+                    logger.error(f"Failed to stream the end of tool batch {batch_tool_run_id}: {stream_error}")
+
+            if run_failures:
+                raise run_failures[0]
 
         observation_parts: list[str] = []
         aggregated_files: dict[str, Any] = {}

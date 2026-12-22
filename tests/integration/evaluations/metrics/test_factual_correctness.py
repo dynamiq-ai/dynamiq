@@ -1,5 +1,7 @@
 from unittest.mock import MagicMock
 
+import pytest
+
 from dynamiq.evaluations.metrics import FactualCorrectnessEvaluator
 
 
@@ -354,3 +356,143 @@ def test_factual_correctness_evaluator_with_list_of_lists(openai_node):
 
     for computed, expected in zip(correctness_scores, expected_scores):
         assert abs(computed - expected) < 0.01, f"Expected {expected}, got {computed}"
+
+
+def test_factual_correctness_counts_answer_claims_without_a_verdict_as_unsupported(openai_node):
+    evaluator = FactualCorrectnessEvaluator(llm=openai_node, mode="precision")
+    evaluator._claim_decomposer.run = MagicMock(
+        side_effect=[{"results": [{"claims": ["A.", "B.", "C."]}]}, {"results": [{"claims": ["A."]}]}]
+    )
+    # One verdict is missing its value and the judge returned nothing for the third claim.
+    evaluator._nli_evaluator.run = MagicMock(
+        return_value={
+            "results": [
+                {"results": [{"claim": "A.", "verdict": "1", "reason": "Stated."}, {"claim": "B.", "reason": "?"}]}
+            ]
+        }
+    )
+
+    run_output = evaluator.run(answers=["A. B. C."], contexts=["A."], verbose=False)
+
+    assert abs(run_output.results[0].score - 1 / 3) < 0.01
+
+
+def _verdicts(*values):
+    return {"results": [{"results": [{"claim": f"C{i}.", "verdict": v, "reason": "."} for i, v in enumerate(values)]}]}
+
+
+def test_factual_correctness_recall_is_the_share_of_context_claims_covered(openai_node):
+    evaluator = FactualCorrectnessEvaluator(llm=openai_node, mode="recall")
+    evaluator._claim_decomposer.run = MagicMock(
+        side_effect=[
+            {"results": [{"claims": ["A.", "A again.", "A once more."]}]},
+            {"results": [{"claims": ["A.", "B."]}]},
+        ]
+    )
+    # All three answer claims are supported, but the answer covers only one of the two context claims.
+    evaluator._nli_evaluator.run = MagicMock(side_effect=[_verdicts("1", "1", "1"), _verdicts("1", "0")])
+
+    run_output = evaluator.run(answers=["A. A again. A once more."], contexts=["A. B."], verbose=False)
+
+    assert run_output.results[0].score == 0.5
+
+
+def test_factual_correctness_f1_uses_context_claim_recall(openai_node):
+    evaluator = FactualCorrectnessEvaluator(llm=openai_node, mode="f1", beta=1.0)
+    evaluator._claim_decomposer.run = MagicMock(
+        side_effect=[
+            {"results": [{"claims": ["A.", "A again.", "A once more."]}]},
+            {"results": [{"claims": ["A.", "B."]}]},
+        ]
+    )
+    evaluator._nli_evaluator.run = MagicMock(side_effect=[_verdicts("1", "1", "1"), _verdicts("1", "0")])
+
+    run_output = evaluator.run(answers=["A. A again. A once more."], contexts=["A. B."], verbose=False)
+
+    # Precision 1.0 and recall 0.5.
+    assert run_output.results[0].score == 0.67
+
+
+def test_factual_correctness_counts_context_claims_without_verdicts_as_not_covered(openai_node):
+    evaluator = FactualCorrectnessEvaluator(llm=openai_node, mode="recall")
+    evaluator._claim_decomposer.run = MagicMock(
+        side_effect=[{"results": [{"claims": ["A."]}]}, {"results": [{"claims": ["A.", "B."]}]}]
+    )
+    evaluator._nli_evaluator.run = MagicMock(side_effect=[_verdicts("1"), {"results": []}])
+
+    run_output = evaluator.run(answers=["A."], contexts=["A. B."], verbose=False)
+
+    assert run_output.results[0].score == 0.0
+
+
+def _score_with_mode(openai_node, evaluator_mode=None, run_mode=None, single_mode=None, beta=1.0):
+    evaluator_kwargs = {"llm": openai_node, "beta": beta}
+    if evaluator_mode is not None:
+        evaluator_kwargs["mode"] = evaluator_mode
+    evaluator = FactualCorrectnessEvaluator(**evaluator_kwargs)
+    evaluator._claim_decomposer.run = MagicMock(
+        side_effect=[
+            {"results": [{"claims": ["A.", "X."]}]},
+            {"results": [{"claims": ["A.", "B.", "C.", "D."]}]},
+        ]
+    )
+    # One of the two answer claims is supported, and the answer covers one of the four context claims.
+    evaluator._nli_evaluator.run = MagicMock(side_effect=[_verdicts("1", "0"), _verdicts("1", "0", "0", "0")])
+    if single_mode is not None:
+        return evaluator.run_single(answer="A. X.", context="A. B. C. D.", mode=single_mode).score
+    return evaluator.run(answers=["A. X."], contexts=["A. B. C. D."], mode=run_mode).results[0].score
+
+
+@pytest.mark.parametrize(
+    "mode, expected_score",
+    [
+        ("precision", 0.5),
+        ("PRECISION", 0.5),
+        ("Precision", 0.5),
+        ("recall", 0.25),
+        ("Recall", 0.25),
+        (" recall ", 0.25),
+        ("f1", 0.33),
+        ("F1", 0.33),
+    ],
+)
+def test_factual_correctness_reads_the_mode_in_any_letter_case(openai_node, mode, expected_score):
+    # Precision 1/2, recall 1/4, F1 2 * 0.5 * 0.25 / 0.75 = 1/3.
+    assert _score_with_mode(openai_node, evaluator_mode=mode) == expected_score
+    assert _score_with_mode(openai_node, run_mode=mode) == expected_score
+    assert _score_with_mode(openai_node, single_mode=mode) == expected_score
+
+
+def test_factual_correctness_mode_passed_to_run_overrides_the_evaluator_mode(openai_node):
+    assert _score_with_mode(openai_node, evaluator_mode="recall", run_mode="PRECISION") == 0.5
+    assert _score_with_mode(openai_node, evaluator_mode="precision", single_mode="Recall") == 0.25
+
+
+def test_factual_correctness_f1_mode_uses_beta(openai_node):
+    # F2 = 5 * 0.5 * 0.25 / (4 * 0.5 + 0.25) = 0.625 / 2.25.
+    assert _score_with_mode(openai_node, evaluator_mode="F1", beta=2.0) == 0.28
+
+
+@pytest.mark.parametrize("mode", ["precison", "accuracy", "f2", ""])
+def test_factual_correctness_rejects_an_unknown_mode(openai_node, mode):
+    with pytest.raises(ValueError, match="Unknown factual correctness mode"):
+        FactualCorrectnessEvaluator(llm=openai_node, mode=mode)
+    evaluator = FactualCorrectnessEvaluator(llm=openai_node)
+    # The mode is checked before any call to the judge.
+    evaluator._claim_decomposer.run = MagicMock(side_effect=AssertionError("the judge was called"))
+    evaluator._nli_evaluator.run = MagicMock(side_effect=AssertionError("the judge was called"))
+    with pytest.raises(ValueError, match="Unknown factual correctness mode"):
+        evaluator.run(answers=["A."], contexts=["A."], mode=mode)
+    with pytest.raises(ValueError, match="Unknown factual correctness mode"):
+        evaluator.run_single(answer="A.", context="A.", mode=mode)
+
+
+def test_factual_correctness_reads_a_mode_assigned_after_construction(openai_node):
+    evaluator = FactualCorrectnessEvaluator(llm=openai_node)
+    evaluator.mode = "Recall"
+    evaluator._claim_decomposer.run = MagicMock(
+        side_effect=[{"results": [{"claims": ["A.", "X."]}]}, {"results": [{"claims": ["A.", "B.", "C.", "D."]}]}]
+    )
+    evaluator._nli_evaluator.run = MagicMock(side_effect=[_verdicts("1", "0"), _verdicts("1", "0", "0", "0")])
+
+    assert evaluator.run_single(answer="A. X.", context="A. B. C. D.").score == 0.25

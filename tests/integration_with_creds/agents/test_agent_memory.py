@@ -58,7 +58,7 @@ def anthropic_connection():
 def anthropic_llm(anthropic_connection):
     return Anthropic(
         name="Anthropic",
-        model="claude-sonnet-4-5",
+        model="claude-sonnet-4-6",
         connection=anthropic_connection,
         cache_control=AnthropicCacheControl(),
         max_tokens=1024,

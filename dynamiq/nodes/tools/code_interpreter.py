@@ -233,6 +233,24 @@ def handle_file_upload(files: list[bytes | io.BytesIO | FileInfo]) -> list[io.By
 ERROR_OUTPUT_MAX_CHARS = 5000
 
 
+def join_shell_streams(stdout: str | None, stderr: str | None) -> str:
+    """
+    Build the output of a successful shell command, keeping what it wrote to stderr.
+
+    Warnings and logs (Python logging, pip) are written to stderr even when the command succeeds.
+
+    Args:
+        stdout: The command's stdout.
+        stderr: The command's stderr.
+
+    Returns:
+        str: The stdout, followed by the stderr labelled as such if there is any.
+    """
+    if not stderr:
+        return stdout or ""
+    return "\n".join(part for part in (stdout, f"[stderr] {stderr}") if part)
+
+
 def tail_of_output(output: str, max_chars: int = ERROR_OUTPUT_MAX_CHARS) -> str:
     """
     Shorten a failing command's output for its error message, keeping the end, where the cause usually is.
@@ -452,7 +470,7 @@ class BaseCodeInterpreterTool(ConnectionNode, abc.ABC):
     def _execute_shell_command(
         self, command: str, sandbox: Any, env: dict | None = None, cwd: str | None = None, timeout: int | None = None
     ) -> str:
-        """Execute shell command. Return stdout. Raise ToolExecutionException on error."""
+        """Execute shell command. Return stdout and any stderr. Raise ToolExecutionException on error."""
         ...
 
     @abc.abstractmethod
@@ -560,10 +578,26 @@ class BaseCodeInterpreterTool(ConnectionNode, abc.ABC):
     def _initialize_persistent_sandbox(self):
         """Initialize the persistent sandbox, install packages, and upload initial files."""
         logger.debug(f"Tool {self.name} - {self.id}: " f"Initializing Persistent Sandbox with timeout {self.timeout}s")
-        self._sandbox = self._create_sandbox_with_retry()
-        self._install_default_packages(self._sandbox)
-        if self.files:
-            self._upload_files(files=self.files, sandbox=self._sandbox)
+        sandbox = self._create_sandbox_with_retry()
+        self._prepare_new_sandbox(sandbox, destroy_on_failure=True)
+        self._sandbox = sandbox
+
+    def _prepare_new_sandbox(self, sandbox: Any, destroy_on_failure: bool) -> None:
+        """Install the default packages and upload the initial files into a sandbox that was just created.
+
+        A sandbox that fails here is not handed to anyone, so it is destroyed rather than left running.
+        """
+        try:
+            self._install_default_packages(sandbox)
+            if self.files:
+                self._upload_files(files=self.files, sandbox=sandbox)
+        except Exception:
+            if destroy_on_failure:
+                try:
+                    self._destroy_sandbox(sandbox)
+                except Exception as e:
+                    logger.warning(f"Tool {self.name} - {self.id}: Failed to destroy sandbox: {e}")
+            raise
 
     def _install_default_packages(self, sandbox: Any) -> None:
         """Install the default packages in the specified sandbox."""
@@ -784,9 +818,7 @@ class BaseCodeInterpreterTool(ConnectionNode, abc.ABC):
             sandbox = self._sandbox
         else:
             sandbox = self._create_sandbox_with_retry()
-            self._install_default_packages(sandbox)
-            if self.files:
-                self._upload_files(files=self.files, sandbox=sandbox)
+            self._prepare_new_sandbox(sandbox, destroy_on_failure=not self.persistent_sandbox)
 
         tool_data = {
             "tool_session_id": self._get_sandbox_id(sandbox),

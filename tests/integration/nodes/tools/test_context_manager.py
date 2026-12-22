@@ -156,9 +156,10 @@ def test_fc_summarizer_input_preserves_all_substantive_info():
         - the user prompt
         - tool names the agent decided to call
         - tool arguments (what was asked of each tool)
-        - chain-of-thought the agent emitted alongside each tool call
         - tool outputs (the actual returned data)
         - final answer text the agent produced
+
+    The thought the agent emitted alongside each call is left out.
     """
     tool, _ = _mock_tool([{"content": "unused"}])
 
@@ -174,9 +175,9 @@ def test_fc_summarizer_input_preserves_all_substantive_info():
     assert '"city": "Paris"' in body, "Paris tool call arguments missing from summarizer input"
     assert '"city": "Tokyo"' in body, "Tokyo tool call arguments missing from summarizer input"
 
-    # The thought emitted with each tool call is in its arguments too.
-    assert "Need Paris first" in body, "tool-call thought missing from summarizer input"
-    assert "Both readings in hand" in body, "final-answer thought missing from summarizer input"
+    # Claude 5-family models refuse to summarize a transcript that carries the agent's thoughts.
+    assert "Need Paris first" not in body, "tool-call thought reached the summarizer"
+    assert "Both readings in hand" not in body, "final-answer thought reached the summarizer"
 
     assert PARIS_OBSERVATION in body, "Paris tool output missing from summarizer input"
     assert TOKYO_OBSERVATION in body, "Tokyo tool output missing from summarizer input"

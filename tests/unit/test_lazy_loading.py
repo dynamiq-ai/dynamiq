@@ -40,6 +40,7 @@ DEFERRED_MODULES = [
     "browserbase",
     "playwright",
     "stagehand",
+    "boxd",
     "daytona",
     "e2b",
     "google.cloud.aiplatform",
@@ -72,7 +73,9 @@ def run_python(code: str, **env: str) -> list[str]:
         capture_output=True,
         text=True,
         timeout=300,
-        env={**inherited, "DYNAMIQ_EAGER_IMPORTS": "", **env},
+        # litellm refreshes its model cost map in a background thread, and a model registered while that refresh
+        # swaps the map only shows up once it finishes. The bundled map keeps these checks off that race.
+        env={**inherited, "DYNAMIQ_EAGER_IMPORTS": "", "LITELLM_LOCAL_MODEL_COST_MAP": "True", **env},
     )
     assert result.returncode == 0, result.stderr
     return result.stdout.splitlines()

@@ -1,5 +1,7 @@
 import json
 import re
+import threading
+import weakref
 from typing import Any, ClassVar
 
 from psycopg import sql
@@ -9,6 +11,17 @@ from dynamiq.storages.graph.base import BaseGraphStore
 from dynamiq.utils.logger import logger
 
 LABEL_PATTERN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+
+# Stores of concurrent runs share a connection through ConnectionManager. A read-only query runs as several
+# statements inside one transaction, and a statement another thread sends in between would run inside it, so every
+# query on a connection runs under that connection's lock.
+_connection_locks: "weakref.WeakKeyDictionary[Any, threading.Lock]" = weakref.WeakKeyDictionary()
+_connection_locks_guard = threading.Lock()
+
+
+def _connection_lock(conn: Any) -> threading.Lock:
+    with _connection_locks_guard:
+        return _connection_locks.setdefault(conn, threading.Lock())
 
 
 class ApacheAgeGraphStore(BaseGraphStore):
@@ -46,20 +59,48 @@ class ApacheAgeGraphStore(BaseGraphStore):
         self,
         query: str,
         parameters: dict[str, Any] | None = None,
+        routing: str | None = None,
         **kwargs: Any,
     ) -> tuple[list[Any], dict[str, Any], list[str]]:
+        """Run a Cypher query through AGE's ``cypher()`` function.
+
+        AGE accepts the graph name and the query only as constants written into the SQL, so they are
+        inlined (the graph name is validated, the query is dollar-quoted). Only the parameters are bound.
+
+        Args:
+            query: Cypher text.
+            parameters: Values for ``$name`` placeholders in the query.
+            routing: 'r' or 'read' runs the query in a read-only transaction.
+        """
         self._ensure_age_loaded()
         params = parameters or {}
         safe_graph = self._validate_label(self.graph_name)
-        sql = "SELECT ag_catalog.agtype_to_json(result) AS result " "FROM cypher(%s, %s, %s::agtype) AS (result agtype)"
-        with self.client.cursor() as cursor:
-            cursor.execute(sql, (safe_graph, query, json.dumps(params)))
-            rows = cursor.fetchall()
+        # agtype_to_json rejects scalars such as integers, so each value is wrapped in a one-item list.
+        statement = sql.SQL(
+            "SELECT ag_catalog.agtype_to_json(ag_catalog.agtype_build_list(result)) AS result "
+            "FROM cypher({graph}, {query}, %s::agtype) AS (result agtype)"
+        ).format(
+            graph=sql.Literal(safe_graph),
+            # psycopg reads % as a placeholder marker, so a literal % in the query must be doubled.
+            query=sql.SQL(self._to_dollar_quoted(query).replace("%", "%%")),
+        )
+        read_only = isinstance(routing, str) and routing.strip().lower() in {"r", "read"}
+        with _connection_lock(self.client), self.client.cursor() as cursor:
+            if read_only:
+                with self.client.transaction():
+                    cursor.execute("SET TRANSACTION READ ONLY")
+                    cursor.execute(statement, (json.dumps(params),))
+                    rows = cursor.fetchall()
+            else:
+                cursor.execute(statement, (json.dumps(params),))
+                rows = cursor.fetchall()
 
         records: list[Any] = []
         for row in rows:
             value = row["result"] if isinstance(row, dict) else row[0]
-            records.append(value)
+            if isinstance(value, str):
+                value = json.loads(value)
+            records.append(value[0])
 
         summary = {"query": query, "counters": {}, "result_available_after": None}
         return records, summary, []
@@ -93,7 +134,7 @@ class ApacheAgeGraphStore(BaseGraphStore):
         if self._age_loaded:
             return
         try:
-            with self.client.cursor() as cursor:
+            with _connection_lock(self.client), self.client.cursor() as cursor:
                 cursor.execute("LOAD 'age';")
                 cursor.execute('SET search_path = ag_catalog, "$user", public;')
             self._age_loaded = True
@@ -102,7 +143,7 @@ class ApacheAgeGraphStore(BaseGraphStore):
             raise
 
     def _ensure_graph_exists(self) -> None:
-        with self.client.cursor() as cursor:
+        with _connection_lock(self.client), self.client.cursor() as cursor:
             cursor.execute(
                 "SELECT 1 FROM ag_catalog.ag_graph WHERE name = %s",
                 (self.graph_name,),
@@ -114,7 +155,7 @@ class ApacheAgeGraphStore(BaseGraphStore):
 
     def _get_labels(self, *, kind: str) -> list[str]:
         graph_id_column = self._get_graph_id_column()
-        with self.client.cursor() as cursor:
+        with _connection_lock(self.client), self.client.cursor() as cursor:
             query = sql.SQL(
                 """
                 SELECT l.name AS label
@@ -214,7 +255,7 @@ class ApacheAgeGraphStore(BaseGraphStore):
         return f"${tag}$\n{query}\n${tag}$"
 
     def _get_graph_id_column(self) -> str:
-        with self.client.cursor() as cursor:
+        with _connection_lock(self.client), self.client.cursor() as cursor:
             cursor.execute(
                 """
                 SELECT column_name

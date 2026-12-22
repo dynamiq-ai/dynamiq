@@ -15,7 +15,11 @@ from dynamiq.connections.agentcore import (
     normalize_sandbox_path,
 )
 from dynamiq.nodes.agents.exceptions import ToolExecutionException
-from dynamiq.nodes.tools.code_interpreter import DESCRIPTION_SANDBOX_INTERPRETER, BaseCodeInterpreterTool
+from dynamiq.nodes.tools.code_interpreter import (
+    DESCRIPTION_SANDBOX_INTERPRETER,
+    BaseCodeInterpreterTool,
+    join_shell_streams,
+)
 from dynamiq.utils.logger import logger
 
 AGENTCORE_DESCRIPTION_NOTE_HEADER = "-AgentCore Notes:-"
@@ -198,7 +202,7 @@ class BedrockAgentCoreInterpreterTool(BaseCodeInterpreterTool):
 
         if result.is_error or result.exit_code != 0:
             raise ToolExecutionException(f"Error during shell command execution: {result.error_text}", recoverable=True)
-        return result.stdout
+        return join_shell_streams(result.stdout, result.stderr)
 
     def _install_packages(self, sandbox: AgentCoreSession, packages: str) -> None:
         if packages:

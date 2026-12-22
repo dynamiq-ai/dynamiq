@@ -3,6 +3,7 @@ import pytest
 from dynamiq.components.splitters.base import LengthUnit
 from dynamiq.components.splitters.language import Language
 from dynamiq.nodes.splitters.recursive_character import RecursiveCharacterSplitter
+from dynamiq.nodes.splitters.token import TokenSplitter
 from dynamiq.types import Document
 
 
@@ -101,3 +102,126 @@ def test_recursive_character_parent_chunks_are_positionally_matched():
         child_start = child.metadata["start_index"]
         parent_start = parent.metadata["start_index"]
         assert parent_start <= child_start < parent_start + len(parent.content)
+
+
+def test_regex_separator_is_not_joined_literally():
+    splitter = RecursiveCharacterSplitter(
+        chunk_size=40,
+        chunk_overlap=0,
+        separators=[r"\n+"],
+        is_separator_regex=True,
+        add_start_index=False,
+    )
+    splitter.init_components()
+
+    chunks = splitter.execute(splitter.input_schema(documents=[Document(content="alpha\n\nbeta\ngamma")]))["documents"]
+
+    assert len(chunks) == 1
+    assert "\n+" not in chunks[0].content
+    assert chunks[0].content.split() == ["alpha", "beta", "gamma"]
+
+
+def test_markdown_language_preset_keeps_headings_clean_when_merging():
+    splitter = RecursiveCharacterSplitter(chunk_size=200, chunk_overlap=0, language=Language.MARKDOWN)
+    splitter.init_components()
+    text = "# Title\n\nIntro text.\n\n## Section\n\nBody text."
+
+    chunks = splitter.execute(splitter.input_schema(documents=[Document(content=text)]))["documents"]
+
+    assert chunks
+    for chunk in chunks:
+        assert "\\" not in chunk.content
+        assert "{1,6}" not in chunk.content
+
+
+def test_zero_width_regex_separator_merges_without_extra_text():
+    splitter = RecursiveCharacterSplitter(
+        chunk_size=20,
+        chunk_overlap=0,
+        separators=[r"(?=\d)"],
+        is_separator_regex=True,
+        add_start_index=False,
+    )
+    splitter.init_components()
+
+    chunks = splitter.execute(splitter.input_schema(documents=[Document(content="a1b2c3")]))["documents"]
+
+    assert [chunk.content for chunk in chunks] == ["a1b2c3"]
+
+
+def test_markdown_language_preset_keeps_each_heading_level():
+    splitter = RecursiveCharacterSplitter(chunk_size=200, chunk_overlap=0, language=Language.MARKDOWN)
+    splitter.init_components()
+    text = "# Title\n\nIntro.\n\n## Section\n\nBody.\n\n### Sub\n\nMore."
+
+    chunks = splitter.execute(splitter.input_schema(documents=[Document(content=text)]))["documents"]
+
+    assert [chunk.content for chunk in chunks] == [text]
+
+
+def test_regex_separator_rejoins_each_piece_with_its_own_match():
+    splitter = RecursiveCharacterSplitter(
+        chunk_size=8,
+        chunk_overlap=0,
+        separators=[r"\n+"],
+        is_separator_regex=True,
+        add_start_index=False,
+    )
+    splitter.init_components()
+
+    chunks = splitter.execute(splitter.input_schema(documents=[Document(content="aa\nbb\n\ncc\ndd\n\n\nee")]))[
+        "documents"
+    ]
+
+    assert [chunk.content for chunk in chunks] == ["aa\nbb", "cc\ndd", "ee"]
+
+
+def test_literal_separator_still_rejoins_with_the_separator():
+    splitter = RecursiveCharacterSplitter(chunk_size=8, chunk_overlap=0, separators=["\n"], add_start_index=False)
+    splitter.init_components()
+
+    chunks = splitter.execute(splitter.input_schema(documents=[Document(content="aa\nbb\n\ncc\ndd")]))["documents"]
+
+    assert [chunk.content for chunk in chunks] == ["aa\nbb\ncc", "dd"]
+
+
+SHORT_POLICY = "Refunds are issued within 14 days. "
+
+
+@pytest.mark.parametrize("splitter_class", [RecursiveCharacterSplitter, TokenSplitter])
+@pytest.mark.parametrize("content", [SHORT_POLICY, SHORT_POLICY * 40], ids=["short", "long"])
+def test_parent_chunks_carry_source_metadata(splitter_class, content):
+    if splitter_class is TokenSplitter:
+        pytest.importorskip("tiktoken")
+    source_metadata = {"file_path": "policy.pdf", "file_id": "file-1", "tenant_id": "acme", "tags": ["billing"]}
+    splitter = splitter_class(chunk_size=100, chunk_overlap=0, parent_chunk_size=400)
+    splitter.init_components()
+    document = Document(id="doc-1", content=content, metadata=source_metadata)
+
+    chunks = splitter.execute(splitter.input_schema(documents=[document]))["documents"]
+    parent_chunks = [chunk for chunk in chunks if chunk.metadata.get("is_parent")]
+
+    assert parent_chunks
+    for parent in parent_chunks:
+        assert {key: parent.metadata[key] for key in source_metadata} == source_metadata
+        assert parent.metadata["source_id"] == "doc-1"
+    parent_chunks[0].metadata["tags"].append("mutated")
+    assert document.metadata["tags"] == ["billing"]
+    assert all(chunk.metadata["tags"] == ["billing"] for chunk in chunks if chunk is not parent_chunks[0])
+
+
+@pytest.mark.parametrize("splitter_class", [RecursiveCharacterSplitter, TokenSplitter])
+@pytest.mark.parametrize("id_strategy", ["deterministic", "uuid"])
+@pytest.mark.parametrize("content", [SHORT_POLICY, SHORT_POLICY * 40], ids=["short", "long"])
+def test_parent_and_child_chunk_ids_are_distinct(splitter_class, id_strategy, content):
+    if splitter_class is TokenSplitter:
+        pytest.importorskip("tiktoken")
+    splitter = splitter_class(chunk_size=100, chunk_overlap=0, parent_chunk_size=400, id_strategy=id_strategy)
+    splitter.init_components()
+
+    chunks = splitter.execute(splitter.input_schema(documents=[Document(id="doc-1", content=content)]))["documents"]
+    parent_ids = {chunk.id for chunk in chunks if chunk.metadata.get("is_parent")}
+    child_chunks = [chunk for chunk in chunks if not chunk.metadata.get("is_parent")]
+
+    assert len({chunk.id for chunk in chunks}) == len(chunks)
+    assert all(child.metadata["parent_chunk_id"] in parent_ids for child in child_chunks)

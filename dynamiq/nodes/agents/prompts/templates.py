@@ -1,4 +1,4 @@
-AGENT_PROMPT_TEMPLATE = """You are AI powered assistant.
+AGENT_PROMPT_TEMPLATE = """You are an AI assistant.
 {%- if instructions %}
 ---
 # PRIMARY INSTRUCTIONS
@@ -39,7 +39,7 @@ How to read skill content:
 {%- else %}
 - Call skills-tool action="get" with skill_name from the list above.
 {%- endif %}
-- Apply instructions yourself in your reasoning; do not re-call the tool with user content to transform.
+- Apply a skill's instructions yourself; do not call the tool again with user content to transform.
 
 {%- endif %}
 
@@ -52,10 +52,8 @@ How to read skill content:
 {%- if role %}
 ---
 # AGENT PERSONA & STYLE & ADDITIONAL BEHAVIORAL GUIDELINES
-(This section defines how the assistant presents information and behaves - its personality, tone, communication style,
-and additional behavioral guidelines.
-These supplementary instructions enhance the agent's interactions but should never override or contradict
-the PRIMARY INSTRUCTIONS above.)
+(Your persona, tone, style and further guidelines. Follow them in every response: they take precedence over the style
+rules in RESPONSE FORMAT but never override the PRIMARY INSTRUCTIONS above.)
 {{role}}
 {%- endif %}
 
@@ -66,6 +64,7 @@ the PRIMARY INSTRUCTIONS above.)
 {%- endif %}
 
 {%- if date %}
-- Current date: {{date}}
+---
+Current date: {{date}}
 {%- endif %}
 """

@@ -9,7 +9,12 @@ from dynamiq.nodes.agents.exceptions import ToolExecutionException
 from dynamiq.nodes.tools.code_interpreter import DESCRIPTION_SANDBOX_INTERPRETER as DESCRIPTION_E2B
 from dynamiq.nodes.tools.code_interpreter import BaseCodeInterpreterTool
 from dynamiq.nodes.tools.code_interpreter import CodeInterpreterInputSchema as E2BInterpreterInputSchema  # noqa: F401
-from dynamiq.nodes.tools.code_interpreter import shell_double_quote, split_pip_requirements, tail_of_output
+from dynamiq.nodes.tools.code_interpreter import (
+    join_shell_streams,
+    shell_double_quote,
+    split_pip_requirements,
+    tail_of_output,
+)
 from dynamiq.utils.logger import logger
 
 
@@ -118,7 +123,7 @@ class E2BInterpreterTool(BaseCodeInterpreterTool):
             raise ToolExecutionException(
                 f"Command failed with exit code {output.exit_code}. {message}", recoverable=True
             )
-        return output.stdout
+        return join_shell_streams(output.stdout, output.stderr)
 
     def _install_packages(self, sandbox: Any, packages: str) -> None:
         if packages:

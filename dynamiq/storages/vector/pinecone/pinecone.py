@@ -12,6 +12,7 @@ from dynamiq.nodes.dry_run import DryRunMixin
 from dynamiq.storages.vector.base import BaseVectorStore, BaseVectorStoreParams, BaseWriterVectorStoreParams
 from dynamiq.storages.vector.exceptions import VectorStoreException
 from dynamiq.storages.vector.pinecone.filters import _normalize_filters
+from dynamiq.storages.vector.utils import normalize_deletion_filters, raise_for_documents_without_embedding
 from dynamiq.types import Document
 from dynamiq.types.dry_run import DryRunConfig
 from dynamiq.utils.env import get_env_var
@@ -137,6 +138,7 @@ class PineconeVectorStore(BaseVectorStore, DryRunMixin):
         self.index_creation_kwargs = index_creation_kwargs
 
         self._spec = self._get_spec()
+        # Earlier versions wrote this vector for documents without an embedding; reads still leave it out.
         self._dummy_vector = [-10.0] * dimension
         self._index = self.connect_to_index()
         logger.debug(f"PineconeVectorStore initialized with index {self.index_name} and namespace {self.namespace}.")
@@ -301,7 +303,11 @@ class PineconeVectorStore(BaseVectorStore, DryRunMixin):
 
         Args:
             filters (dict[str, Any]): Filters to select documents to delete.
+
+        Raises:
+            VectorStoreFilterException: If the filters select every document.
         """
+        filters = _normalize_filters(normalize_deletion_filters(filters))
         if not self._namespace_exists():
             logger.debug(
                 f"Namespace '{self.namespace}' does not exist in index '{self.index_name}'. "
@@ -309,7 +315,6 @@ class PineconeVectorStore(BaseVectorStore, DryRunMixin):
             )
             return
 
-        filters = _normalize_filters(filters)
         self._index.delete(filter=filters, namespace=self.namespace)
 
     def list_documents(self, include_embeddings: bool = False, content_key: str | None = None) -> list[Document]:
@@ -430,11 +435,12 @@ class PineconeVectorStore(BaseVectorStore, DryRunMixin):
             int: Number of documents successfully written.
 
         Raises:
-            ValueError: If documents are not of type Document.
+            ValueError: If documents are not of type Document, or a document has no embedding.
         """
         if len(documents) > 0 and not isinstance(documents[0], Document):
             msg = "param 'documents' must contain a list of objects of type Document"
             raise ValueError(msg)
+        raise_for_documents_without_embedding(documents)
 
         self._track_documents([doc.id for doc in documents])
 
@@ -507,15 +513,9 @@ class PineconeVectorStore(BaseVectorStore, DryRunMixin):
         """
         documents_for_pinecone = []
         for document in documents:
-            embedding = copy(document.embedding)
-            if embedding is None:
-                logger.warning(
-                    f"Document {document.id} has no embedding. A dummy embedding will be used."
-                )
-                embedding = self._dummy_vector
             doc_for_pinecone = {
                 "id": document.id,
-                "values": embedding,
+                "values": copy(document.embedding),
                 "metadata": dict(document.metadata or {}),
             }
 

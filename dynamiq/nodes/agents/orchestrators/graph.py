@@ -8,7 +8,7 @@ from dynamiq.checkpoints.checkpoint import IterationState
 from dynamiq.connections.managers import ConnectionManager
 from dynamiq.nodes.agents.base import Agent
 from dynamiq.nodes.agents.orchestrators.graph_manager import GraphAgentManager
-from dynamiq.nodes.agents.orchestrators.graph_state import GraphState
+from dynamiq.nodes.agents.orchestrators.graph_state import GraphState, _strip_manager_json_wrapper
 from dynamiq.nodes.agents.orchestrators.orchestrator import (
     Decision,
     Orchestrator,
@@ -262,11 +262,7 @@ class GraphOrchestrator(Orchestrator):
             raise OrchestratorError("Failed to generate final answer")
 
         try:
-            result = manager_result.output.get("content").get("result").strip()
-            if result.startswith("```") and result.endswith("```"):
-                opening_fence, separator, fenced_result = result.partition("\n")
-                if separator and opening_fence.strip().lower() in {"```", "```json"}:
-                    result = fenced_result.rsplit("```", 1)[0].strip()
+            result = _strip_manager_json_wrapper(manager_result.output.get("content").get("result"))
             next_state = json.loads(result)["state"]
 
             if self.manager.streaming.enabled and self.manager.streaming.mode == StreamingMode.ALL:

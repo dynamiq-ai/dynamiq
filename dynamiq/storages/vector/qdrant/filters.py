@@ -3,6 +3,7 @@ from datetime import datetime
 from qdrant_client.http import models
 
 from dynamiq.storages.vector.exceptions import VectorStoreFilterException as FilterError
+from dynamiq.storages.vector.utils import normalize_filters
 
 COMPARISON_OPERATORS = {"==", "!=", ">", ">=", "<", "<=", "in", "not in", "contains_any"}
 LOGICAL_OPERATORS = {"AND", "OR", "NOT"}
@@ -31,28 +32,20 @@ def convert_filters_to_qdrant(
         return filter_term
     if not filter_term:
         return None
+    if is_parent_call and isinstance(filter_term, dict):
+        filter_term = normalize_filters(filter_term)
+        if filter_term is None:
+            return None
 
-    must_clauses: list[models.Filter] = []
-    should_clauses: list[models.Filter] = []
-    must_not_clauses: list[models.Filter] = []
-    # Indicates if there are multiple same LOGICAL OPERATORS on each level
-    # and prevents them from being combined
-    same_operator_flag = False
-    conditions, qdrant_filter, current_level_operators = (
-        [],
-        [],
-        [],
-    )
+    # Clause groups of each logical operator on this level, one group per occurrence of the operator
+    clause_groups: dict[str, list[list[models.Filter]]] = {"AND": [], "OR": [], "NOT": []}
+    conditions, qdrant_filter = [], []
 
     if isinstance(filter_term, dict):
         filter_term = [filter_term]
 
     for item in filter_term:
         operator = item.get("operator")
-
-        same_operator_flag = operator in current_level_operators and operator in LOGICAL_OPERATORS
-        if not same_operator_flag:
-            current_level_operators.append(operator)
 
         if operator is None:
             msg = "Operator not found in filters"
@@ -64,19 +57,10 @@ def convert_filters_to_qdrant(
 
         if operator in LOGICAL_OPERATORS:
             current_filter = convert_filters_to_qdrant(item.get("conditions", []), is_parent_call=False) or []
-
-            # When same_operator_flag is set to True,
-            # ensure each clause is appended as an independent list to avoid merging distinct clauses.
-            if operator == "AND":
-                must_clauses = [must_clauses, current_filter] if same_operator_flag else must_clauses + current_filter
-            elif operator == "OR":
-                should_clauses = (
-                    [should_clauses, current_filter] if same_operator_flag else should_clauses + current_filter
-                )
-            elif operator == "NOT":
-                must_not_clauses = (
-                    [must_not_clauses, current_filter] if same_operator_flag else must_not_clauses + current_filter
-                )
+            # Qdrant excludes a point that matches any "must_not" entry, so NOT of several conditions is one entry.
+            if operator == "NOT" and len(current_filter) > 1:
+                current_filter = [models.Filter(must=current_filter)]
+            clause_groups[operator].append(current_filter)
 
         elif operator in COMPARISON_OPERATORS:
             field = item.get("field")
@@ -99,31 +83,25 @@ def convert_filters_to_qdrant(
             msg = f"Unknown operator {operator} used in filters"
             raise FilterError(msg)
 
-    # If same logical operators have separate clauses, create separate filters
-    if same_operator_flag:
+    # If a logical operator is repeated on this level, keep its clause groups in separate filters
+    if any(len(groups) > 1 for groups in clause_groups.values()):
         qdrant_filter = build_filters_for_repeated_operators(
-            must_clauses, should_clauses, must_not_clauses, qdrant_filter
+            clause_groups["AND"], clause_groups["OR"], clause_groups["NOT"], qdrant_filter
         )
 
-    elif must_clauses or should_clauses or must_not_clauses:
+    elif any(clause_groups.values()):
         qdrant_filter.append(
             models.Filter(
-                must=must_clauses or None,
-                should=should_clauses or None,
-                must_not=must_not_clauses or None,
+                must=sum(clause_groups["AND"], []) or None,
+                should=sum(clause_groups["OR"], []) or None,
+                must_not=sum(clause_groups["NOT"], []) or None,
             )
         )
 
     if is_parent_call:
-        if len(qdrant_filter) == 1 and isinstance(qdrant_filter[0], models.Filter):
+        if len(qdrant_filter) == 1 and not conditions:
             return qdrant_filter[0]
-        else:
-            must_clauses.extend(conditions)
-            return models.Filter(
-                must=must_clauses or None,
-                should=should_clauses or None,
-                must_not=must_not_clauses or None,
-            )
+        return models.Filter(must=qdrant_filter + conditions or None)
 
     elif conditions:
         qdrant_filter.extend(conditions)
@@ -132,53 +110,31 @@ def convert_filters_to_qdrant(
 
 
 def build_filters_for_repeated_operators(
-    must_clauses: list[models.Filter],
-    should_clauses: list[models.Filter],
-    must_not_clauses: list[models.Filter],
+    must_clauses: list[list[models.Filter]],
+    should_clauses: list[list[models.Filter]],
+    must_not_clauses: list[list[models.Filter]],
     qdrant_filter: list[models.Filter],
 ) -> list[models.Filter]:
     """
-    Flattens the nested lists of clauses by creating separate Filters for each clause of a logical
-    operator.
+    Creates a separate Filter for each clause group of a logical operator, so that the groups of a
+    repeated operator are not merged. The caller combines the Filters with AND.
 
     Args:
-        must_clauses: A nested list of must clauses or an empty list.
-        should_clauses: A nested list of should clauses or an empty list.
-        must_not_clauses: A nested list of must_not clauses or an empty list.
+        must_clauses: The must clause groups, one per AND operator.
+        should_clauses: The should clause groups, one per OR operator.
+        must_not_clauses: The must_not clause groups, one per NOT operator.
         qdrant_filter: A list where the generated Filter objects will be appended. This list will be
             modified in-place.
 
     Returns:
         The modified `qdrant_filter` list with appended generated Filter objects.
     """
-
-    if any(isinstance(i, list) for i in must_clauses):
-        for i in must_clauses:
-            qdrant_filter.append(
-                models.Filter(
-                    must=i or None,
-                    should=should_clauses or None,
-                    must_not=must_not_clauses or None,
-                )
-            )
-    if any(isinstance(i, list) for i in should_clauses):
-        for i in should_clauses:
-            qdrant_filter.append(
-                models.Filter(
-                    must=must_clauses or None,
-                    should=i or None,
-                    must_not=must_not_clauses or None,
-                )
-            )
-    if any(isinstance(i, list) for i in must_not_clauses):
-        for i in must_clauses:
-            qdrant_filter.append(
-                models.Filter(
-                    must=must_clauses or None,
-                    should=should_clauses or None,
-                    must_not=i or None,
-                )
-            )
+    for group in must_clauses:
+        qdrant_filter.append(models.Filter(must=group or None))
+    for group in should_clauses:
+        qdrant_filter.append(models.Filter(should=group or None))
+    for group in must_not_clauses:
+        qdrant_filter.append(models.Filter(must_not=group or None))
 
     return qdrant_filter
 
@@ -211,9 +167,9 @@ def _parse_comparison_operation(
     return conditions
 
 
+# Comparisons match whole values with MatchValue. MatchText matches words of the stored text, so a file id such as
+# "report-2024" would also match "report-2024-v2" and "2024 report".
 def _build_eq_condition(key: str, value: models.ValueVariants) -> models.Condition:
-    if isinstance(value, str) and " " in value:
-        return models.FieldCondition(key=key, match=models.MatchText(text=value))
     return models.FieldCondition(key=key, match=models.MatchValue(value=value))
 
 
@@ -221,16 +177,10 @@ def _build_in_condition(key: str, value: list[models.ValueVariants]) -> models.C
     if not isinstance(value, list):
         msg = f"Value {value} is not a list"
         raise FilterError(msg)
-    return models.Filter(
-        should=[
-            (
-                models.FieldCondition(key=key, match=models.MatchText(text=item))
-                if isinstance(item, str) and " " not in item
-                else models.FieldCondition(key=key, match=models.MatchValue(value=item))
-            )
-            for item in value
-        ]
-    )
+    if not value:
+        # Qdrant reads an empty "should" as no constraint, which would match every point.
+        return models.HasIdCondition(has_id=[])
+    return models.Filter(should=[models.FieldCondition(key=key, match=models.MatchValue(value=item)) for item in value])
 
 
 def _build_contains_any_condition(key: str, value: list[models.ValueVariants]) -> models.Condition:
@@ -242,15 +192,7 @@ def _build_contains_any_condition(key: str, value: list[models.ValueVariants]) -
 
 
 def _build_ne_condition(key: str, value: models.ValueVariants) -> models.Condition:
-    return models.Filter(
-        must_not=[
-            (
-                models.FieldCondition(key=key, match=models.MatchText(text=value))
-                if isinstance(value, str) and " " not in value
-                else models.FieldCondition(key=key, match=models.MatchValue(value=value))
-            )
-        ]
-    )
+    return models.Filter(must_not=[models.FieldCondition(key=key, match=models.MatchValue(value=value))])
 
 
 def _build_nin_condition(key: str, value: list[models.ValueVariants]) -> models.Condition:
@@ -258,14 +200,7 @@ def _build_nin_condition(key: str, value: list[models.ValueVariants]) -> models.
         msg = f"Value {value} is not a list"
         raise FilterError(msg)
     return models.Filter(
-        must_not=[
-            (
-                models.FieldCondition(key=key, match=models.MatchText(text=item))
-                if isinstance(item, str) and " " in item
-                else models.FieldCondition(key=key, match=models.MatchValue(value=item))
-            )
-            for item in value
-        ]
+        must_not=[models.FieldCondition(key=key, match=models.MatchValue(value=item)) for item in value]
     )
 
 
