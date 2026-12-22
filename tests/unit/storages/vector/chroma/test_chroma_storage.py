@@ -539,3 +539,70 @@ def test_not_in_filter_excludes_list_metadata_holding_a_value(store_and_collecti
     assert collection.get.call_args.kwargs["where"] == {
         "$and": [{"tags": {"$nin": ["public"]}}, {"tags": {"$not_contains": "public"}}]
     }
+
+
+@pytest.mark.parametrize(
+    ("filters", "expected_where"),
+    [
+        pytest.param(
+            {"operator": "NOT", "conditions": [{"field": "metadata.topic", "operator": "==", "value": "cats"}]},
+            {"topic": {"$ne": "cats"}},
+            id="single-comparison",
+        ),
+        pytest.param(
+            {
+                "operator": "NOT",
+                "conditions": [
+                    {"field": "metadata.topic", "operator": "==", "value": "cats"},
+                    {"field": "metadata.year", "operator": ">", "value": 2020},
+                ],
+            },
+            {"$or": [{"topic": {"$ne": "cats"}}, {"year": {"$lte": 2020}}]},
+            id="multiple-conditions-de-morgan",
+        ),
+        pytest.param(
+            {
+                "operator": "NOT",
+                "conditions": [
+                    {
+                        "operator": "OR",
+                        "conditions": [
+                            {"field": "metadata.topic", "operator": "==", "value": "cats"},
+                            {"field": "metadata.year", "operator": "<=", "value": 2020},
+                        ],
+                    }
+                ],
+            },
+            {"$and": [{"topic": {"$ne": "cats"}}, {"year": {"$gt": 2020}}]},
+            id="negated-or",
+        ),
+        pytest.param(
+            {
+                "operator": "NOT",
+                "conditions": [
+                    {
+                        "operator": "NOT",
+                        "conditions": [
+                            {"field": "metadata.topic", "operator": "==", "value": "cats"},
+                            {"field": "metadata.year", "operator": ">=", "value": 2020},
+                        ],
+                    }
+                ],
+            },
+            {"$and": [{"topic": {"$eq": "cats"}}, {"year": {"$gte": 2020}}]},
+            id="double-negation",
+        ),
+        pytest.param(
+            {"operator": "NOT", "conditions": [{"field": "tags", "operator": "in", "value": ["public"]}]},
+            {"$and": [{"tags": {"$nin": ["public"]}}, {"tags": {"$not_contains": "public"}}]},
+            id="negated-in",
+        ),
+    ],
+)
+def test_not_logic_filter_translates_to_valid_chroma_where(store_and_collection, filters, expected_where):
+    store, collection = store_and_collection
+    collection.get.return_value = {"ids": [], "documents": [], "metadatas": []}
+
+    store.filter_documents(filters)
+
+    assert collection.get.call_args.kwargs["where"] == expected_where

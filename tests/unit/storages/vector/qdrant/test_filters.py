@@ -211,6 +211,10 @@ def _not(field):
     return {"operator": "NOT", "conditions": [{"field": field, "operator": "==", "value": 1}]}
 
 
+def _eq(field, value):
+    return {"field": field, "operator": "==", "value": value}
+
+
 def _cond(field):
     return models.FieldCondition(key=f"metadata.{field}", match=models.MatchValue(value=1))
 
@@ -271,3 +275,37 @@ def test_empty_value_list_matches_no_point_for_in_and_every_point_for_not_in(fil
     )
 
     assert client.count("docs", count_filter=convert_filters_to_qdrant(filters), exact=True).count == expected
+
+
+@pytest.mark.parametrize(
+    ("filters", "expected"),
+    [
+        ({"operator": "NOT", "conditions": [_eq("team", "eng"), _eq("year", 2024)]}, [1, 2, 3]),
+        (
+            {
+                "operator": "AND",
+                "conditions": [
+                    {"operator": "NOT", "conditions": [_eq("team", "eng"), _eq("year", 2024)]},
+                    {"operator": "NOT", "conditions": [_eq("team", "ops"), _eq("year", 2023)]},
+                ],
+            },
+            [1, 2],
+        ),
+    ],
+    ids=["single-not", "repeated-not"],
+)
+def test_not_with_several_conditions_excludes_only_points_matching_all_of_them(filters, expected):
+    client = QdrantClient(":memory:")
+    client.create_collection("docs", vectors_config=models.VectorParams(size=2, distance=models.Distance.COSINE))
+    rows = [("eng", 2024), ("eng", 2023), ("ops", 2024), ("ops", 2023)]
+    client.upsert(
+        "docs",
+        [
+            models.PointStruct(id=i, vector=[0.1, 0.2], payload={"metadata": {"team": team, "year": year}})
+            for i, (team, year) in enumerate(rows)
+        ],
+    )
+
+    points, _ = client.scroll("docs", scroll_filter=convert_filters_to_qdrant(filters))
+
+    assert sorted(point.id for point in points) == expected

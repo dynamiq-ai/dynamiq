@@ -4,7 +4,7 @@ from typing import Any, ClassVar, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, model_validator
 
-from dynamiq.connections import ApacheAGE, AWSNeptune, Neo4j
+from dynamiq.connections import ApacheAGE, AWSNeptune, HydraDB, Neo4j
 from dynamiq.connections.managers import ConnectionManager
 from dynamiq.nodes import ErrorHandling, NodeGroup
 from dynamiq.nodes.agents.exceptions import ToolExecutionException
@@ -13,6 +13,7 @@ from dynamiq.nodes.types import ActionType
 from dynamiq.runnables import RunnableConfig
 from dynamiq.storages.graph.age import ApacheAgeGraphStore
 from dynamiq.storages.graph.base import BaseGraphStore
+from dynamiq.storages.graph.hydradb import HydraDBGraphStore
 from dynamiq.storages.graph.neo4j import Neo4jGraphStore
 from dynamiq.storages.graph.neptune import NeptuneGraphStore
 from dynamiq.types.cancellation import check_cancellation
@@ -77,6 +78,21 @@ Neptune notes:
 - Supports openCypher over the Neptune HTTP endpoint.
 - graph_return_enabled is not supported for Neptune backends.
  - Configure host/port on the Neptune connection; the /openCypher path is derived automatically.
+"""
+
+HYDRADB_BACKEND_NOTES = """
+HydraDB notes:
+- The database defaults to "default". Do not pass "neo4j"; that name is rejected with DatabaseNotFound.
+  The database input overrides the connection database.
+- Node ids are caller-supplied non-negative integers. MERGE matches on id.
+- ON CREATE and ON MATCH are rejected. A MERGE cannot be followed by SET in the same statement.
+  Set node properties with UNWIND $rows AS row MERGE (n {id: row.id}) SET n:Label, n.prop = row.prop,
+  or with a separate MATCH ... SET. An edge can be MERGE (a {id: $src})-[:TYPE]->(b {id: $dst}).
+- There is no db.labels(), db.relationshipTypes(), or db.schema procedure. Use mode=introspect first.
+  It reports graph_labels and graph_relationship_types when they are set and scans the graph when they are not.
+  The legacy engine rejects that scan.
+- graph_return_enabled is not supported. RETURN n is a map of properties, not a graph object.
+- One statement per request.
 """
 
 
@@ -184,10 +200,11 @@ class BackendName(str, Enum):
     AGE = "age"
     NEPTUNE = "neptune"
     NEO4J = "neo4j"
+    HYDRADB = "hydradb"
 
 
 class CypherExecutor(ConnectionNode):
-    """Tool for executing Cypher queries against Neo4j, Apache AGE, or Neptune."""
+    """Tool for executing Cypher queries against Neo4j, Apache AGE, Neptune, or HydraDB."""
 
     input_schema: ClassVar[type[CypherInputSchema]] = CypherInputSchema
 
@@ -196,9 +213,37 @@ class CypherExecutor(ConnectionNode):
     name: str = "cypher-executor"
     description: str = BASE_CYPHER_DESCRIPTION
     error_handling: ErrorHandling = Field(default_factory=lambda: ErrorHandling(timeout_seconds=600))
-    connection: Neo4j | ApacheAGE | AWSNeptune
+    connection: Neo4j | ApacheAGE | AWSNeptune | HydraDB
     graph_name: str | None = None
     create_graph_if_not_exists: bool = False
+    graph_labels: list[str] | None = Field(
+        default=None,
+        description=(
+            "Labels HydraDB introspection may use. When unset, introspection scans the graph for them. "
+            "The legacy engine rejects that scan, so set them there."
+        ),
+    )
+    graph_relationship_types: list[str] | None = Field(
+        default=None,
+        description=(
+            "Relationship types HydraDB introspection may use. When unset, introspection scans the graph for "
+            "them. The legacy engine rejects that scan, so set them there."
+        ),
+    )
+    graph_node_properties: dict[str, list[str]] | None = Field(
+        default=None,
+        description=(
+            "Property names to report for each HydraDB node label when the engine rejects properties(). "
+            "Otherwise the names are sampled from the graph."
+        ),
+    )
+    graph_relationship_properties: dict[str, list[str]] | None = Field(
+        default=None,
+        description=(
+            "Property names to report for each HydraDB relationship type when the engine rejects properties(). "
+            "Otherwise the names are sampled from the graph."
+        ),
+    )
     _graph_store: BaseGraphStore | None = PrivateAttr(default=None)
     _backend_name: BackendName | None = PrivateAttr(default=None)
 
@@ -226,6 +271,16 @@ class CypherExecutor(ConnectionNode):
                 verify_ssl=self.connection.verify_ssl,
                 timeout=self.connection.timeout,
             )
+        elif isinstance(self.connection, HydraDB):
+            self._backend_name = BackendName.HYDRADB
+            self._graph_store = HydraDBGraphStore(
+                connection=self.connection,
+                client=self.client,
+                labels=self.graph_labels,
+                relationship_types=self.graph_relationship_types,
+                node_properties=self.graph_node_properties,
+                relationship_properties=self.graph_relationship_properties,
+            )
         else:
             self._backend_name = BackendName.NEO4J
             self._graph_store = Neo4jGraphStore(connection=self.connection, client=self.client)
@@ -249,6 +304,8 @@ class CypherExecutor(ConnectionNode):
             return BASE_CYPHER_DESCRIPTION + NEPTUNE_BACKEND_NOTES
         if self._backend_name == BackendName.NEO4J:
             return BASE_CYPHER_DESCRIPTION + NEO4J_BACKEND_NOTES
+        if self._backend_name == BackendName.HYDRADB:
+            return BASE_CYPHER_DESCRIPTION + HYDRADB_BACKEND_NOTES
         return BASE_CYPHER_DESCRIPTION
 
     def execute(self, input_data: CypherInputSchema, config: RunnableConfig = None, **kwargs) -> dict[str, Any]:
@@ -456,12 +513,16 @@ class CypherExecutor(ConnectionNode):
                 props = entry.get("properties") or []
                 if props:
                     rel_samples.append(f"{entry.get('type')}.{props[0].get('property')}:{props[0].get('type')}")
-        return (
+        content = (
             f"Labels: {labels}. "
             f"Relationship types: {rels}. "
             f"Node properties entries: {len(node_props)} (samples: {node_samples}). "
             f"Relationship properties entries: {len(rel_props)} (samples: {rel_samples})."
         )
+        note = payload.get("note")
+        if note:
+            content = f"{content} Note: {note}"
+        return content
 
     @staticmethod
     def _build_batch_content(results: list[dict[str, Any]], is_graph: bool) -> str:

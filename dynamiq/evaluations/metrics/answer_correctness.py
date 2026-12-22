@@ -257,8 +257,11 @@ class AnswerCorrectnessEvaluator(BaseEvaluator):
         results = self._statement_extractor.run(questions=questions, texts=texts)
         all_stmts = []
         for res in results["results"]:
-            stmts = res.get("statements", [])
-            if not isinstance(stmts, list):
+            stmts = res.get("statements")
+            if stmts is None:
+                # A judge that finds no statements may answer null instead of an empty list.
+                stmts = []
+            elif not isinstance(stmts, list):
                 stmts = [stmts]
             all_stmts.append(self._get_unique_candidates(stmts))
         return all_stmts
