@@ -42,7 +42,7 @@ class RecursiveJsonSplitterComponent(BaseModel):
         logger.debug(f"RecursiveJsonSplitter: split {len(documents)} documents into {len(results)} chunks.")
         return {"documents": results}
 
-    def split_json(self, data: Any) -> list[dict[str, Any] | list[Any]]:
+    def split_json(self, data: Any) -> list[Any]:
         if self.convert_lists:
             data = self._list_to_dict_preprocessing(data)
         chunks: list[Any] = []
@@ -69,7 +69,7 @@ class RecursiveJsonSplitterComponent(BaseModel):
                     if partial:
                         chunks.append(partial)
                         partial = {}
-                    self._split(value, chunks, current_path + [key])
+                    self._split_dict_value(key, value, chunks, current_path)
                 else:
                     partial[key] = value
             if partial:
@@ -90,8 +90,60 @@ class RecursiveJsonSplitterComponent(BaseModel):
                     partial.append(item)
             if partial:
                 chunks.append(partial)
+        elif isinstance(data, str):
+            chunks.extend(self._split_string(data, self.max_chunk_size))
         else:
             chunks.append(data)
+
+    def _split_dict_value(self, key: str, value: Any, chunks: list[Any], current_path: list[str]) -> None:
+        if isinstance(value, str):
+            wrapper_size = self._json_size({key: ""}) - self._json_size("")
+            value_limit = self.max_chunk_size - wrapper_size
+            if value_limit > self._json_size(""):
+                for piece in self._split_string(value, value_limit):
+                    chunks.append({key: piece})
+                return
+        self._split(value, chunks, current_path + [key])
+
+    def _split_string(self, data: str, limit: int) -> list[str]:
+        budget = limit - self._json_size("")
+        if not data or budget <= 0:
+            return [data]
+        encoded = json.dumps(data, ensure_ascii=False)[1:-1]
+        pieces: list[str] = []
+        start = 0
+        orig_pos = 0
+        used = 0
+        pos = 0
+        length = len(encoded)
+        while pos < length:
+            escape = encoded.find("\\", pos)
+            run_end = length if escape == -1 else escape
+            run_len = run_end - pos
+            while run_len > 0:
+                space = budget - used
+                if space <= 0:
+                    pieces.append(data[start:orig_pos])
+                    start = orig_pos
+                    used = 0
+                    space = budget
+                take = min(run_len, space)
+                run_len -= take
+                orig_pos += take
+                used += take
+            if escape == -1:
+                break
+            escape_len = 6 if escape + 1 < length and encoded[escape + 1] == "u" else 2
+            if used and used + escape_len > budget:
+                pieces.append(data[start:orig_pos])
+                start = orig_pos
+                used = 0
+            orig_pos += 1
+            used += escape_len
+            pos = escape + escape_len
+        if orig_pos > start:
+            pieces.append(data[start:orig_pos])
+        return pieces
 
     @staticmethod
     def _json_size(data: Any) -> int:
