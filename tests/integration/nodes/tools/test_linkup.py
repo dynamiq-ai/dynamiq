@@ -175,6 +175,18 @@ def test_linkup_search_agent_optimized(mock_requests, mock_linkup_response):
         assert result_data["content"] in content
 
 
+def test_linkup_agent_output_lists_requested_images(mock_requests):
+    """Images requested with include_images are shown to the agent, apart from the text sources."""
+    linkup_tool = LinkupTool(connection=Linkup(api_key="test_key"), include_images=True, is_optimized_for_agents=True)
+
+    result = linkup_tool.run({"query": "artificial intelligence"}, None)
+
+    assert result.status == RunnableStatus.SUCCESS
+    assert mock_requests.call_args[1]["json"]["includeImages"] is True
+    assert "## Images\n\n- [Test Image](https://example.com/image.png)" in result.output["content"]
+    assert "https://example.com/image.png" not in result.output["urls"]
+
+
 def test_linkup_sourced_answer(mocker, mock_linkup_answer_response):
     """Test sourcedAnswer output type."""
     mock_requests = _mock_requests(mocker, mock_linkup_answer_response)

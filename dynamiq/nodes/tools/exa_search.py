@@ -474,6 +474,22 @@ class ExaTool(ConnectionNode):
                 if snippet:
                     formatted_results.append(f"- Snippet: {snippet}")
 
+            extras = result.get("extras")
+            if isinstance(extras, dict):
+                links = [link.strip() for link in (extras.get("links") or []) if isinstance(link, str) and link.strip()]
+                if links:
+                    formatted_results.append("- Links:")
+                    formatted_results.extend([f"  * {link}" for link in links])
+
+                image_links = [
+                    link.strip()
+                    for link in (extras.get("imageLinks") or extras.get("image_links") or [])
+                    if isinstance(link, str) and link.strip()
+                ]
+                if image_links:
+                    formatted_results.append("- Image Links:")
+                    formatted_results.extend([f"  * {link}" for link in image_links])
+
             formatted_results.append("")
 
         return "\n".join(formatted_results).strip()
@@ -607,16 +623,18 @@ class ExaTool(ConnectionNode):
                 result_parts.extend(["## Context", formatted_context])
             result = "\n\n".join(result_parts)
 
-            sources = [
-                {
+            sources = []
+            for r in results:
+                source = {
                     "url": r.get("url") or "",
                     "title": r.get("title") or "",
                     "summary": r.get("summary") or "",
                     "highlights": r.get("highlights") or [],
                     "text": r.get("text") or "",
                 }
-                for r in results
-            ]
+                if isinstance(r.get("extras"), dict) and r["extras"]:
+                    source["extras"] = r["extras"]
+                sources.append(source)
 
             output = {"content": result, "urls": urls, "sources": sources}
         else:

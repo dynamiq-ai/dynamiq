@@ -57,6 +57,9 @@ def convert_filters_to_qdrant(
 
         if operator in LOGICAL_OPERATORS:
             current_filter = convert_filters_to_qdrant(item.get("conditions", []), is_parent_call=False) or []
+            # Qdrant excludes a point that matches any "must_not" entry, so NOT of several conditions is one entry.
+            if operator == "NOT" and len(current_filter) > 1:
+                current_filter = [models.Filter(must=current_filter)]
             clause_groups[operator].append(current_filter)
 
         elif operator in COMPARISON_OPERATORS:

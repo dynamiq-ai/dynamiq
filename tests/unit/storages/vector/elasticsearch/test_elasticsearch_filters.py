@@ -152,3 +152,67 @@ def test_in_a_mixed_list_compares_strings_whole_and_other_values_as_they_are():
             }
         ]
     }
+
+
+def test_not_with_multiple_conditions_negates_their_conjunction():
+    filters = {
+        "operator": "NOT",
+        "conditions": [
+            {"field": "color", "operator": "==", "value": "red"},
+            {"field": "year", "operator": "==", "value": 2020},
+        ],
+    }
+
+    assert _normalize_filters(filters) == {
+        "must_not": [
+            {
+                "bool": {
+                    "must": [
+                        {"match": {"color": "red"}},
+                        {"match": {"year": 2020}},
+                    ]
+                }
+            }
+        ]
+    }
+
+
+def test_not_with_multiple_conditions_inside_and():
+    filters = {
+        "operator": "AND",
+        "conditions": [
+            {
+                "operator": "NOT",
+                "conditions": [
+                    {"field": "color", "operator": "==", "value": "red"},
+                    {"field": "year", "operator": "==", "value": 2020},
+                ],
+            },
+            {
+                "operator": "AND",
+                "conditions": [
+                    {"field": "active", "operator": "==", "value": True},
+                ],
+            },
+        ],
+    }
+
+    assert _normalize_filters(filters) == {
+        "must": [
+            {
+                "bool": {
+                    "must_not": [
+                        {
+                            "bool": {
+                                "must": [
+                                    {"match": {"color": "red"}},
+                                    {"match": {"year": 2020}},
+                                ]
+                            }
+                        }
+                    ]
+                }
+            },
+            {"bool": {"must": [{"match": {"active": True}}]}},
+        ]
+    }
