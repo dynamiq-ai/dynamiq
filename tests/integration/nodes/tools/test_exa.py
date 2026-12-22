@@ -8,7 +8,7 @@ from dynamiq.callbacks import TracingCallbackHandler
 from dynamiq.callbacks.tracing import RunStatus
 from dynamiq.connections import Exa
 from dynamiq.flows import Flow
-from dynamiq.nodes.tools.exa_search import ExaTool, QueryType
+from dynamiq.nodes.tools.exa_search import ContentsExtrasOptions, ContentsRequest, ExaTool, QueryType
 from dynamiq.runnables import RunnableConfig, RunnableResult, RunnableStatus
 from dynamiq.utils import JsonWorkflowEncoder
 
@@ -237,3 +237,31 @@ def test_exa_agent_output_includes_notices(mock_requests, mock_exa_response):
 
     assert result.status == RunnableStatus.SUCCESS
     assert notice in result.output["content"]
+
+
+def test_exa_contents_extras_included_in_agent_and_standard_output(mock_requests, mock_exa_response):
+    extras = {
+        "links": ["https://example.com/related-1", "https://example.com/related-2"],
+        "imageLinks": ["https://example.com/diagram.png"],
+    }
+    mock_exa_response["results"][0]["extras"] = extras
+    contents = ContentsRequest(extras=ContentsExtrasOptions(links=2, image_links=1))
+
+    agent_tool = ExaTool(connection=Exa(api_key="test_key"), is_optimized_for_agents=True)
+    agent_result = agent_tool.run({"query": "transformer architectures", "contents": contents})
+
+    assert agent_result.status == RunnableStatus.SUCCESS
+    assert mock_requests.call_args.kwargs["json"]["contents"]["extras"] == {"links": 2, "imageLinks": 1}
+    assert "https://example.com/related-1" in agent_result.output["content"]
+    assert "https://example.com/related-2" in agent_result.output["content"]
+    assert "https://example.com/diagram.png" in agent_result.output["content"]
+    assert agent_result.output["sources"][0]["extras"] == extras
+    assert "extras" not in agent_result.output["sources"][1]
+
+    standard_tool = ExaTool(connection=Exa(api_key="test_key"), is_optimized_for_agents=False)
+    standard_result = standard_tool.run({"query": "transformer architectures", "contents": contents})
+
+    assert standard_result.status == RunnableStatus.SUCCESS
+    formatted = standard_result.output["content"]["result"]
+    assert "https://example.com/related-1" in formatted
+    assert "https://example.com/diagram.png" in formatted

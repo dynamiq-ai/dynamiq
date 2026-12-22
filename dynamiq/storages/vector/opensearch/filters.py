@@ -113,6 +113,10 @@ def _parse_logical_condition(condition: dict[str, Any], initial: bool = True) ->
 
     conditions = [_parse_comparison_condition(c) for c in conditions]
 
+    if operator == "NOT" and len(conditions) > 1:
+        # `must_not: [A, B]` excludes documents matching A or B (NOR); wrap in `must` to negate A AND B.
+        return {"must_not": [{"bool": {"must": conditions}}]}
+
     if operator in LOGICAL_OPERATORS:
         return {LOGICAL_OPERATORS[operator]: conditions}
 
