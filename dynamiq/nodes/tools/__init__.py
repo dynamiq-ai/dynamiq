@@ -10,6 +10,7 @@ if TYPE_CHECKING:
     from .bedrock_agentcore_web_search import BedrockAgentCoreWebSearchTool
     from .boxd_sandbox import BoxdInterpreterTool
     from .composio import Composio
+    from .context_search import ContextSearchTool
     from .cua_desktop import CuaDesktopTool
     from .cypher_executor import CypherExecutor
     from .daytona_sandbox import DaytonaInterpreterTool
@@ -51,6 +52,7 @@ _LAZY_EXPORTS = {
     "BedrockAgentCoreWebSearchTool": ".bedrock_agentcore_web_search",
     "BoxdInterpreterTool": ".boxd_sandbox",
     "Composio": ".composio",
+    "ContextSearchTool": ".context_search",
     "CuaDesktopTool": ".cua_desktop",
     "CypherExecutor": ".cypher_executor",
     "DaytonaInterpreterTool": ".daytona_sandbox",
@@ -110,6 +112,7 @@ __all__ = [
     "BedrockAgentCoreWebSearchTool",
     "BoxdInterpreterTool",
     "Composio",
+    "ContextSearchTool",
     "CuaDesktopTool",
     "CypherExecutor",
     "DaytonaInterpreterTool",
