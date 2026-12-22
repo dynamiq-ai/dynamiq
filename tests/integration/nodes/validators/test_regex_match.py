@@ -35,3 +35,24 @@ def test_workflow_with_regex_match(content, regex):
         input=input_data,
         output=expected_output,
     )
+
+
+def test_workflow_with_regex_match_none_match_type():
+    wf_regex_match = Workflow(
+        flow=Flow(nodes=[RegexMatch(regex=r"^[a-z]+\d+$", match_type=None)]),
+    )
+    input_data = {"content": "abc123"}
+    response = wf_regex_match.run(input_data=input_data)
+
+    expected_result = RunnableResult(
+        status=RunnableStatus.SUCCESS,
+        input=input_data,
+        output={"valid": True, **input_data},
+    ).to_dict()
+
+    expected_output = {wf_regex_match.flow.nodes[0].id: expected_result}
+    assert response == RunnableResult(
+        status=RunnableStatus.SUCCESS,
+        input=input_data,
+        output=expected_output,
+    )

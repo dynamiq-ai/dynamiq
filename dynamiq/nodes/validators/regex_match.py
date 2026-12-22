@@ -32,7 +32,8 @@ class RegexMatch(BaseValidator):
             ValueError: If the provided value does not match the given pattern.
         """
         compiled_pattern = re.compile(self.regex)
-        match_method = getattr(compiled_pattern, self.match_type)
+        match_type = self.match_type or MatchType.FULL_MATCH
+        match_method = getattr(compiled_pattern, match_type)
         if not match_method(content):
             raise ValueError(
                 f"Value does not match the valid pattern. Value: '{content}'. Pattern: '{self.regex}'",
