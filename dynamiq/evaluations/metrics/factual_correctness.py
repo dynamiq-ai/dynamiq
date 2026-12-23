@@ -342,6 +342,8 @@ class FactualCorrectnessEvaluator(BaseEvaluator):
     @staticmethod
     def _fbeta_from_rates(precision: float, recall: float, beta: float) -> float:
         """F-beta from precision (share of answer claims supported) and recall (share of context claims covered)."""
+        if beta == 0:
+            return precision
         if (precision + recall) == 0:
             return 0.0
         score = (1 + beta**2) * precision * recall / (beta**2 * precision + recall + 1e-8)
@@ -447,7 +449,7 @@ class FactualCorrectnessEvaluator(BaseEvaluator):
             FactualCorrectnessRunResult: The computed factual correctness score and detailed reasoning.
         """
         evaluation_mode = parse_factual_correctness_mode(self.mode if mode is None else mode)
-        beta_value = beta or self.beta
+        beta_value = self.beta if beta is None else beta
 
         answer_claims_list = self.decompose_claims([answer])
         if not answer_claims_list or answer_claims_list[0] is None:
@@ -565,7 +567,7 @@ class FactualCorrectnessEvaluator(BaseEvaluator):
         """
         run_input = RunInput(answers=answers, contexts=contexts, mode=mode, beta=beta, verbose=verbose)
         evaluation_mode = self.mode if run_input.mode is None else run_input.mode
-        beta_value = run_input.beta or self.beta
+        beta_value = self.beta if run_input.beta is None else run_input.beta
 
         results_output = []
         for index in range(len(run_input.answers)):

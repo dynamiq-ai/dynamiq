@@ -25,7 +25,7 @@ class ContextPrecisionInput(BaseModel):
     @field_validator("contexts_list", mode="before")
     def normalize_contexts_list(cls, value):
         if isinstance(value, list):
-            if all(isinstance(item, str) for item in value):
+            if value and all(isinstance(item, str) for item in value):
                 return [value]
             if all(isinstance(item, list) and all(isinstance(x, str) for x in item) for item in value):
                 return value
