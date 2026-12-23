@@ -10,9 +10,10 @@ from dynamiq.nodes.splitters.base import BaseSplitterNode
 class CodeSplitter(BaseSplitterNode):
     """Code-aware splitter node.
 
-    Uses language-specific separator presets for fast regex-based splitting; an
-    optional ``parser="tree_sitter"`` mode falls back to AST-aware boundaries when
-    the ``tree-sitter-languages`` package is installed.
+    Uses language-specific separator presets for fast regex-based splitting. The
+    optional ``parser="tree_sitter"`` mode splits on AST boundaries and needs the
+    ``tree-sitter-languages`` package with ``tree-sitter<0.22``; if the parser cannot
+    be loaded, the separator presets are used and a warning is logged.
     """
 
     component_cls: ClassVar[type] = CodeSplitterComponent
