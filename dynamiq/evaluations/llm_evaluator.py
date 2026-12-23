@@ -79,7 +79,7 @@ class LLMEvaluator:
                 Each input dict should have keys "name" and "type", where "name" is the
                 input name and "type" is its type. Defaults to None.
             raise_on_failure (bool): If True, the component will raise an exception on an
-                unsuccessful API call.
+                unsuccessful API call or an unusable reply. If False, the result for that input is None.
             llm (Node): The LLM node to use for evaluation.
             strings_to_omit_from_llm_output (Tuple[str]): A tuple of strings to omit from the LLM output.
         """
@@ -209,7 +209,7 @@ class LLMEvaluator:
                 continue
 
             expected_output_keys = [outp["name"] for outp in self.outputs]
-            content = self._cleanup_output_content(result["content"])
+            content = self._cleanup_output_content(result["content"] or "")
 
             parsed_result = self._parse_and_validate_json_output(expected_keys=expected_output_keys, content=content)
             if parsed_result is not None:
@@ -359,7 +359,10 @@ class LLMEvaluator:
 
     def _parse_and_validate_json_output(self, expected_keys: list[str], content: str) -> dict[str, Any]:
         """
-        Parses the LLM output content as JSON and validates that it contains the expected keys.
+        Parses the LLM output content as a JSON object and validates that it contains the expected keys.
+
+        A bare JSON array of strings is also accepted when the only expected output is a `list[str]`, since
+        instructions that ask for a list are often answered with the list itself.
 
         Args:
             expected_keys (List[str]): Expected output keys.
@@ -373,8 +376,18 @@ class LLMEvaluator:
         """
         try:
             parsed_output = parse_llm_json_output(content)
-        except json.JSONDecodeError:
+        except ValueError:
             msg = f"Response from LLM evaluator is not a valid JSON: {content}."
+            if self.raise_on_failure:
+                raise ValueError(msg)
+            warn(msg)
+            return None
+
+        if self._is_bare_string_list(content, parsed_output):
+            parsed_output = {expected_keys[0]: parsed_output}
+
+        if not isinstance(parsed_output, dict):
+            msg = f"Response from LLM evaluator is not a JSON object with keys {expected_keys}: {content}."
             if self.raise_on_failure:
                 raise ValueError(msg)
             warn(msg)
@@ -391,6 +404,20 @@ class LLMEvaluator:
             return None
 
         return parsed_output
+
+    def _is_bare_string_list(self, content: str, parsed_output: Any) -> bool:
+        """
+        Tells whether the whole reply is the value of the only output, a `list[str]`, without its key.
+
+        An array quoted inside other text, or one with other items, may be part of an error message.
+        """
+        return (
+            [outp["type"] for outp in self.outputs] == [list[str]]
+            and content.startswith("[")
+            and content.endswith("]")
+            and isinstance(parsed_output, list)
+            and all(isinstance(item, str) for item in parsed_output)
+        )
 
     def _cleanup_output_content(self, content: str) -> str:
         """

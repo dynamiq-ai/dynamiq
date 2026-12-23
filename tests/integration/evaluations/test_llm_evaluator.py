@@ -1,6 +1,10 @@
 from unittest.mock import MagicMock
 
+import pytest
+from litellm import ModelResponse
+
 from dynamiq.evaluations.llm_evaluator import LLMEvaluator
+from dynamiq.evaluations.metrics import AnswerCorrectnessEvaluator, FaithfulnessEvaluator
 from dynamiq.nodes.llms import BaseLLM
 
 
@@ -207,3 +211,108 @@ def test_llm_evaluator_with_placeholders_no_inputs_without_examples():
     expected_results = {"results": [{"quote": "Believe in yourself and all that you are."}]}
 
     assert results == expected_results
+
+
+@pytest.fixture
+def judge_replies(mocker):
+    """Script the judge with raw reply texts, so a reply that is not JSON reaches the evaluator as it is."""
+
+    def script(*texts):
+        responses = []
+        for text in texts:
+            response = ModelResponse()
+            response["choices"][0]["message"]["content"] = text
+            responses.append(response)
+        return mocker.patch("dynamiq.nodes.llms.base.BaseLLM._completion", side_effect=responses)
+
+    return script
+
+
+def _score_evaluator(llm, **kwargs):
+    return LLMEvaluator(
+        instructions="Score the answer.",
+        inputs=[{"name": "answer", "type": str}],
+        outputs=[{"name": "score", "type": int}],
+        llm=llm,
+        **kwargs,
+    )
+
+
+UNUSABLE_REPLIES = [
+    pytest.param("I cannot score this answer.", id="prose"),
+    pytest.param("", id="empty"),
+    pytest.param(None, id="no-content"),
+    pytest.param('"The score is missing"', id="string-naming-the-key"),
+    pytest.param('["score", 1]', id="array-naming-the-key"),
+    pytest.param('[{"score": 1}]', id="array-of-objects"),
+    pytest.param("1", id="number"),
+    pytest.param("null", id="null"),
+    pytest.param('{"rating": 1}', id="object-without-the-key"),
+]
+
+
+@pytest.mark.parametrize("reply", UNUSABLE_REPLIES)
+def test_unusable_reply_raises_value_error(openai_node, judge_replies, reply):
+    judge_replies(reply)
+
+    with pytest.raises(ValueError, match="LLM evaluator"):
+        _score_evaluator(openai_node).run(answer=["A"])
+
+
+@pytest.mark.parametrize("reply", UNUSABLE_REPLIES)
+def test_unusable_reply_is_none_and_keeps_the_other_results(openai_node, judge_replies, reply):
+    completion = judge_replies('{"score": 0}', reply, '{"score": 1}')
+
+    with pytest.warns(UserWarning, match="failed for 1 out of 3 inputs"):
+        results = _score_evaluator(openai_node, raise_on_failure=False).run(answer=["A", "B", "C"])
+
+    assert results == {"results": [{"score": 0}, None, {"score": 1}]}
+    assert completion.call_count == 3
+
+
+@pytest.mark.parametrize("reply", ['{"score": 1}', '```json\n{"score": 1}\n```', 'Here it is: {"score": 1}'])
+def test_object_reply_is_the_result(openai_node, judge_replies, reply):
+    judge_replies(reply)
+
+    assert _score_evaluator(openai_node).run(answer=["A"]) == {"results": [{"score": 1}]}
+
+
+def test_answer_correctness_scores_statements_sent_as_the_requested_array(openai_node, judge_replies):
+    # The first question is answered with bare arrays, which the extraction instructions ask for.
+    match, mismatch = '{"match": true, "reasoning": ""}', '{"match": false, "reasoning": ""}'
+    judge_replies(
+        '["Paris is the capital.", "Paris is in Spain."]',
+        '```json\n["Paris is the capital."]\n```',
+        *(match, mismatch, match),
+        '{"statements": ["Rome is the capital."]}',
+        '{"statements": ["Oslo is the capital."]}',
+        *(mismatch, mismatch),
+    )
+
+    output = AnswerCorrectnessEvaluator(llm=openai_node).run(
+        questions=["Capital of France?", "Capital of Norway?"],
+        answers=["Paris, in Spain.", "Rome."],
+        ground_truth_answers=["Paris.", "Oslo."],
+    )
+
+    # First question: precision 1/2, recall 1/1, so F1 is 2 * 0.5 * 1 / 1.5. Second: nothing matches.
+    assert [result.score for result in output.results] == [0.67, 0.0]
+
+
+@pytest.mark.parametrize(
+    "reply",
+    ['Invalid input: ["texts"]', '["texts"] is not valid', '["A.", 1]', '[{"statements": ["A."]}]'],
+)
+def test_other_arrays_are_not_read_as_a_list_of_strings(openai_node, judge_replies, reply):
+    judge_replies(reply)
+
+    with pytest.raises(ValueError, match="not a JSON object"):
+        AnswerCorrectnessEvaluator(llm=openai_node).extract_statements(["Q"], ["A."])
+
+
+def test_array_is_not_read_as_a_verdict_list(openai_node, judge_replies):
+    # As a list of verdicts, this error would count both statements as unfaithful and score 0.
+    judge_replies('{"statements": ["A.", "B."]}', '["The context is missing"]')
+
+    with pytest.raises(ValueError, match="not a JSON object"):
+        FaithfulnessEvaluator(llm=openai_node).run(questions=["Q"], answers=["A. B."], contexts=["C."])
