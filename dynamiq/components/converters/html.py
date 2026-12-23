@@ -254,6 +254,7 @@ class MarkdownConverter:
             "pre": self.handle_preformatted,
             "ul": self.handle_unordered_list,
             "ol": self.handle_ordered_list,
+            "menu": self.handle_unordered_list,
             "li": self.handle_list_item,
             "br": self.handle_linebreak,
             "hr": self.handle_horizontal_rule,
@@ -345,10 +346,7 @@ class MarkdownConverter:
         content = element.text or ""
 
         for child in element:
-            if child.tag in self.tag_handlers:
-                content += self.tag_handlers[child.tag](child)
-            else:
-                content += self.process_children(child)
+            content += self.convert_element(child)
 
             if child.tail:
                 content += child.tail
@@ -433,11 +431,18 @@ class MarkdownConverter:
 
     def handle_list_item(self, element: lxml_html.HtmlElement) -> str:
         """Handle list item elements"""
-        if self.list_state and self.list_state[-1]["type"] == "ol":
+        if not self.list_state:
+            # Browsers show an <li> outside a list as a bullet, so it is converted as a list of one item.
+            self.list_state.append({"type": "ul", "index": 0})
+            content = self.handle_list_item(element)
+            self.list_state.pop()
+            return f"\n{content}\n"
+
+        if self.list_state[-1]["type"] == "ol":
             self.list_state[-1]["index"] += 1
 
         indent = "  " * (len(self.list_state) - 1)
-        if self.list_state and self.list_state[-1]["type"] == "ul":
+        if self.list_state[-1]["type"] == "ul":
             bullet = "*"
         else:
             bullet = f"{self.list_state[-1]['index']}."
@@ -445,10 +450,7 @@ class MarkdownConverter:
         content = element.text or ""
 
         for child in element:
-            if child.tag in self.tag_handlers:
-                content += self.tag_handlers[child.tag](child)
-            else:
-                content += self.process_children(child)
+            content += self.convert_element(child)
 
             if child.tail:
                 content += child.tail
