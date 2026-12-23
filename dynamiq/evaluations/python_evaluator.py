@@ -1,4 +1,7 @@
+import ast
+import io
 import re
+import tokenize
 from typing import Any
 
 import pydantic_monty
@@ -89,10 +92,10 @@ class PythonEvaluator(BaseEvaluator):
     """
     Evaluator that runs custom user-defined code in the Monty interpreter.
 
-    The user code must define a function named "evaluate" with any parameters.
-    This evaluator uses regex to extract the function parameters and then calls it
-    with input values passed as keyword arguments. It validates that the provided
-    input contains all required keys, and does not include unexpected keys.
+    The user code must define a function named "evaluate". Its parameters may have annotations and
+    defaults, but not be positional-only, because the input values are passed as keyword arguments.
+    The provided input must contain every parameter without a default, and may contain other keys only
+    if the function takes **kwargs.
 
     Each call runs in a fresh Monty worker subprocess, which has no access to the host's environment
     variables, files or network, and is stopped once it exceeds timeout_seconds or max_memory_bytes.
@@ -134,9 +137,10 @@ class PythonEvaluator(BaseEvaluator):
         if defines_evaluate is not True:
             raise ValueError("User code must define a callable function 'evaluate'.")
 
-        (required_params, all_params) = self._extract_function_parameters(self.code)
+        (required_params, all_params, accepts_extra_keys) = self._extract_function_parameters(self.code)
         self._required_params: set[str] = set(required_params)
         self._all_params: set[str] = set(all_params)
+        self._accepts_extra_keys: bool = accepts_extra_keys
         logger.debug(f"Extracted required parameters: {self._required_params}")
         logger.debug(f"Extracted all parameters: {self._all_params}")
 
@@ -149,47 +153,72 @@ class PythonEvaluator(BaseEvaluator):
             # print() output is dropped rather than written to the host's stdout.
             return session.feed_run(code, inputs=inputs, print_callback=pydantic_monty.CollectString())
 
-    @staticmethod
-    def _extract_function_parameters(code_str: str) -> tuple[list[str], list[str]]:
+    @classmethod
+    def _extract_function_parameters(cls, code_str: str) -> tuple[list[str], list[str], bool]:
         """
         Extract parameter names from a function named "evaluate" in the given code string.
 
         Returns a tuple:
-            (required_params, all_params)
+            (required_params, all_params, accepts_extra_keys)
         where 'required_params' is a list of parameter names without default values,
-        and 'all_params' is a list of all parameter names declared in the function.
+        'all_params' is a list of all parameter names declared in the function,
+        and 'accepts_extra_keys' tells whether the function takes **kwargs.
 
-        Uses a regex pattern to locate the function signature.
+        Raises:
+            ValueError: If the code does not define exactly one "evaluate", or a parameter is positional-only.
         """
         function_pattern = re.compile(
-            r"^\s*def\s+evaluate\s*\((.*?)\)\s*(?:->\s*.*?)?\s*:",
+            r"^\s*def\s+evaluate\s*(\(.*?\))\s*(?:->\s*.*?)?\s*:",
             re.MULTILINE | re.DOTALL,
         )
-        matches = function_pattern.findall(code_str)
+        matches = list(function_pattern.finditer(code_str))
         if not matches:
             raise ValueError("No function named 'evaluate' found in the code.")
         if len(matches) > 1:
             raise ValueError("Multiple definitions of function 'evaluate' were found.")
 
-        params_section = matches[0].strip()
-        if not params_section:
-            return ([], [])
+        arguments = cls._parse_arguments(code_str[matches[0].start(1) :])
+        if arguments.posonlyargs:
+            names = [arg.arg for arg in arguments.posonlyargs]
+            raise ValueError(f"Parameters of 'evaluate' must not be positional-only: {names}")
 
-        raw_params = [param.strip() for param in params_section.split(",") if param.strip()]
-        required_params: list[str] = []
-        all_params: list[str] = []
-        for param in raw_params:
-            has_default = "=" in param
-            param_name = re.split(r"[:=]", param, maxsplit=1)[0].strip()
-            if param_name:
-                all_params.append(param_name)
-                if not has_default:
-                    required_params.append(param_name)
-        return (required_params, all_params)
+        positional = [arg.arg for arg in arguments.args]
+        keyword_only = [arg.arg for arg in arguments.kwonlyargs]
+        required_params = positional[: len(positional) - len(arguments.defaults)]
+        required_params += [name for name, default in zip(keyword_only, arguments.kw_defaults) if default is None]
+        return required_params, positional + keyword_only, arguments.kwarg is not None
+
+    @staticmethod
+    def _parse_arguments(source: str) -> ast.arguments:
+        """
+        Parse the parenthesized parameter list that `source` starts with.
+
+        Only the parameter list is parsed, not the whole code: Monty accepts syntax that the host's Python may
+        not, such as an f-string that reuses its own quotes, which Python 3.11 rejects.
+        """
+        lines = list(io.StringIO(source))
+        depth = 0
+        try:
+            # Tokens, unlike characters, leave out the brackets inside strings and comments.
+            for token in tokenize.generate_tokens(iter(lines).__next__):
+                if token.type != tokenize.OP:
+                    continue
+                if token.string in "([{":
+                    depth += 1
+                elif token.string in ")]}":
+                    depth -= 1
+                if depth == 0:
+                    row, column = token.end
+                    parameters = "".join(lines[: row - 1]) + lines[row - 1][:column]
+                    return ast.parse(f"def evaluate{parameters}: pass").body[0].args
+        except (tokenize.TokenError, SyntaxError, ValueError, RecursionError, MemoryError) as error:
+            raise ValueError(f"Could not read the parameters of function 'evaluate': {error}") from error
+        raise ValueError("Could not read the parameters of function 'evaluate'.")
 
     def _validate_input_keys(self, provided_keys: set[str]) -> None:
         """
-        Validate that provided_keys contains all required keys and no unexpected keys.
+        Validate that provided_keys contains all required keys, and no unexpected keys unless the function
+        takes **kwargs.
 
         Args:
             provided_keys (Set[str]): Keys present in the user input.
@@ -201,7 +230,7 @@ class PythonEvaluator(BaseEvaluator):
         if missing_keys:
             raise ValueError(f"Missing required keys: {sorted(missing_keys)}")
         extra_keys = provided_keys - self._all_params
-        if extra_keys:
+        if extra_keys and not self._accepts_extra_keys:
             raise ValueError(f"Unexpected keys provided: {sorted(extra_keys)}")
 
     def run_single(self, input_data: dict[str, Any]) -> float:
