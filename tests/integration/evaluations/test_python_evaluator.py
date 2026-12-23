@@ -205,3 +205,105 @@ def test_python_evaluator_concurrent_runs_from_threads():
     with ThreadPoolExecutor(max_workers=8) as executor:
         scores = list(executor.map(lambda pair: evaluator.run_single({"a": pair[0], "b": pair[1]}), pairs))
     assert scores == [float(a * b) for a, b in pairs]
+
+
+@pytest.mark.parametrize(
+    ("signature", "body", "right", "wrong"),
+    [
+        pytest.param(
+            "answer: str, scores: dict[str, float]",
+            "scores[answer]",
+            {"answer": "Paris", "scores": {"Paris": 1.0, "Rome": 0.0}},
+            {"answer": "Rome", "scores": {"Paris": 1.0, "Rome": 0.0}},
+            id="annotation-with-a-comma",
+        ),
+        pytest.param(
+            "answer, bounds=(0, 10)",
+            "1.0 if bounds[0] <= answer <= bounds[1] else 0.0",
+            {"answer": 10},
+            {"answer": 11},
+            id="tuple-default",
+        ),
+        pytest.param(
+            "answer, allowed=['yes', 'no']",
+            "1.0 if answer in allowed else 0.0",
+            {"answer": "no"},
+            {"answer": "maybe"},
+            id="list-default",
+        ),
+        pytest.param(
+            "answer, closing='), '",
+            "1.0 if answer.endswith(closing) else 0.0",
+            {"answer": "(a), "},
+            {"answer": "(a)"},
+            id="string-default-with-a-parenthesis",
+        ),
+        pytest.param(
+            "answer, *, expected, ignore_case=True",
+            "1.0 if (answer.lower() == expected.lower() if ignore_case else answer == expected) else 0.0",
+            {"answer": "paris", "expected": "Paris"},
+            {"answer": "paris", "expected": "Paris", "ignore_case": False},
+            id="keyword-only",
+        ),
+        pytest.param(
+            "\n    answer,  # the reply (as text), stripped\n    expected,  # a label = the right answer\n",
+            "1.0 if answer == expected else 0.0",
+            {"answer": "Paris", "expected": "Paris"},
+            {"answer": "Rome", "expected": "Paris"},
+            id="comments",
+        ),
+    ],
+)
+def test_python_evaluator_reads_the_signature(signature, body, right, wrong):
+    evaluator = PythonEvaluator(code=f"def evaluate({signature}) -> float:\n    return {body}\n")
+
+    assert evaluator.run([right, wrong]) == [1.0, 0.0]
+
+
+def test_python_evaluator_passes_other_keys_to_kwargs():
+    user_code = """
+def evaluate(answer, **others):
+    return 1.0 if answer == others["expected"] else 0.0
+"""
+    evaluator = PythonEvaluator(code=user_code)
+    inputs = [{"answer": "Paris", "expected": "Paris"}, {"answer": "Rome", "expected": "Paris", "topic": "cities"}]
+    assert evaluator.run(inputs) == [1.0, 0.0]
+    with pytest.raises(ValueError, match=r"Missing required keys: \['answer'\]"):
+        evaluator.run_single({"expected": "Paris"})
+
+
+def test_python_evaluator_names_the_missing_and_unexpected_keys_of_an_annotated_signature():
+    user_code = """
+def evaluate(answer: str, scores: dict[str, float], *, limit: int, bounds: tuple[int, int] = (0, 10)):
+    return scores[answer]
+"""
+    evaluator = PythonEvaluator(code=user_code)
+    with pytest.raises(ValueError, match=r"Missing required keys: \['limit', 'scores'\]"):
+        evaluator.run_single({"answer": "Paris"})
+    with pytest.raises(ValueError, match=r"Unexpected keys provided: \['float'\]"):
+        evaluator.run_single({"answer": "Paris", "scores": {"Paris": 1.0}, "limit": 1, "float": 1.0})
+
+
+def test_python_evaluator_requires_a_parameter_whose_annotation_contains_an_equals_sign():
+    user_code = """
+from typing import Literal
+def evaluate(answer: Literal["a=1", "b=2"]):
+    return 1.0
+"""
+    evaluator = PythonEvaluator(code=user_code)
+    with pytest.raises(ValueError, match=r"Missing required keys: \['answer'\]"):
+        evaluator.run_single({})
+
+
+def test_python_evaluator_rejects_positional_only_parameters():
+    with pytest.raises(ValueError, match=r"must not be positional-only: \['answer'\]"):
+        PythonEvaluator(code="def evaluate(answer, /, expected):\n    return 1.0\n")
+
+
+def test_python_evaluator_runs_syntax_that_only_newer_pythons_parse():
+    # Monty accepts an f-string that reuses its own quotes; Python 3.11, which may host it, does not.
+    user_code = """
+def evaluate(scores: dict[str, float]):
+    return float(f'{scores['Paris']}')
+"""
+    assert PythonEvaluator(code=user_code).run_single({"scores": {"Paris": 0.5}}) == 0.5
