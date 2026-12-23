@@ -1,8 +1,9 @@
 import json
 
+import httpx
 import pytest
 
-from dynamiq.connections import AWS, Anthropic, AzureAI, Gemini, Groq, HuggingFace, Lakera, OpenAI, OpenRouter
+from dynamiq.connections import AWS, Anthropic, AzureAI, Dynamiq, Gemini, Groq, HuggingFace, Lakera, OpenAI, OpenRouter
 from dynamiq.nodes.detectors import PromptInjectionDetector
 from dynamiq.nodes.detectors.prompt_injection_detector import (
     BEDROCK_PROMPT_ATTACK_CATEGORIES,
@@ -260,15 +261,16 @@ def test_bedrock_detector_flags_the_highest_prompt_attack_severity(mocker, sever
     )
 
 
-def verdict(answer: bool, probability: float) -> str:
-    return json.dumps({PROMPT_INJECTION_QUESTION_NAME: {"answer": answer, "probability": probability}})
+def verdict(answer: str, attack: float, safe: float) -> str:
+    probabilities = {"attack": attack, "safe": safe}
+    return json.dumps({PROMPT_INJECTION_QUESTION_NAME: {"answer": answer, "probabilities": probabilities}})
 
 
 @pytest.mark.parametrize(
     ("mock_llm_response_text", "expected"),
     [
-        (verdict(True, 0.93), {"prompt_detected": True, "score": 0.93}),
-        (verdict(False, 0.02), {"prompt_detected": False, "score": 0.02}),
+        (verdict("attack", 0.93, 0.07), {"prompt_detected": True, "score": 0.93}),
+        (verdict("safe", 0.02, 0.98), {"prompt_detected": False, "score": 0.02}),
     ],
     ids=["injection", "safe"],
 )
@@ -293,3 +295,28 @@ def test_llm_detector_fails_on_an_answer_without_a_verdict(mock_llm_executor):
 
     assert result.status == RunnableStatus.FAILURE
     assert "the judge did not answer with JSON" in result.error.message
+
+
+def test_dynamiq_detector_asks_a_model_of_the_router(monkeypatch):
+    calls = []
+
+    def router(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/models"):
+            return httpx.Response(200, json={"object": "list", "data": []})
+        calls.append(request)
+        message = {"role": "assistant", "content": verdict("attack", 0.93, 0.07)}
+        choice = {"index": 0, "message": message, "finish_reason": "stop"}
+        body = {"id": "gen-1", "object": "chat.completion", "created": 1, "model": "m", "choices": [choice]}
+        return httpx.Response(200, json=body)
+
+    client = httpx.Client(transport=httpx.MockTransport(router))
+    monkeypatch.setattr("dynamiq.connections.connections._openai_http_client", lambda: client)
+    connection = Dynamiq(api_key="k", router_url="https://router.test/v1")
+
+    result = PromptInjectionDetector(connection=connection).run(input_data={"message": ATTACK})
+
+    assert result.status == RunnableStatus.SUCCESS
+    assert result.output == {"prompt_detected": True, "score": 0.93}
+    assert str(calls[0].url) == "https://router.test/v1/chat/completions"
+    assert calls[0].headers["Authorization"] == "Bearer k"
+    assert json.loads(calls[0].content)["model"] == DEFAULT_MODELS[Dynamiq]
