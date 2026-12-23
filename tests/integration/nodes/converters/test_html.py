@@ -541,6 +541,32 @@ def test_html_converter_keeps_word_boundaries_between_elements(content, expected
     assert _convert_html(content, "words.html") == expected
 
 
+@pytest.mark.parametrize(
+    ("content", "expected"),
+    [
+        (b"<menu><li>Copy</li><li>Paste</li></menu>", "* Copy\n* Paste"),
+        (b"<nav><li>Home</li><li>About</li></nav>", "* Home\n\n* About"),
+        (b"<div><li>Plans<ul><li>Gold</li></ul></li>Contact us</div>", "* Plans\n  * Gold\n\nContact us"),
+        (b"<ol><li>Open<menu><li>File</li></menu></li><li>Save</li></ol>", "1. Open\n  * File\n\n2. Save"),
+    ],
+    ids=["menu", "nav", "nested", "menu_in_ol"],
+)
+def test_html_converter_converts_list_items_outside_ul_and_ol(content, expected):
+    assert _convert_html(content, "items.html") == expected
+
+
+@pytest.mark.parametrize(
+    ("content", "expected"),
+    [
+        (b"<p>Hello<!-- draft --> world<script>track('x')</script><style>p {}</style></p>", "Hello world"),
+        (b"<ul><li>Gold<!-- draft --> plan<script>track('x')</script></li></ul>", "* Gold plan"),
+    ],
+    ids=["paragraph", "list_item"],
+)
+def test_html_converter_drops_comments_scripts_and_styles_inside_text(content, expected):
+    assert _convert_html(content, "hidden.html") == expected
+
+
 def test_html_converter_keeps_table_cell_boundaries_and_columns():
     content = (
         b"<table><tr><th>Plan</th><th>Coverage</th><th>Notes</th></tr>"
