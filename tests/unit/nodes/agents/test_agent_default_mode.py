@@ -229,6 +229,14 @@ def test_action_input_with_a_raw_newline_in_a_string_is_parsed():
     assert TOOL_CALLS == [("search", {"query": "line one\nline two", "mode": "slow"})]
 
 
+def test_code_fences_inside_an_action_input_reach_the_tool():
+    action = 'Thought: Search.\nAction: search\nAction Input: {"query": "```bash\\npip install acme\\n```"}'
+
+    run_default([action, "Thought: Done.\nAnswer: ok"])
+
+    assert TOOL_CALLS == [("search", {"query": "```bash\npip install acme\n```", "mode": "slow"})]
+
+
 def test_an_observation_the_model_wrote_itself_is_never_streamed():
     agent = build_agent(
         tools=[SearchTool()],
