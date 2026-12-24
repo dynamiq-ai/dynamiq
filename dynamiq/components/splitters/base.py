@@ -1,5 +1,6 @@
 import enum
 import hashlib
+import re
 from copy import deepcopy
 from functools import lru_cache
 from typing import Any, Callable, ClassVar
@@ -129,11 +130,8 @@ class SplitterComponentBase(BaseModel):
             if self.add_chunk_index:
                 metadata["chunk_index"] = index
             if self.add_start_index:
-                start_index = source_text.find(chunk, cursor)
-                if start_index < 0:
-                    start_index = source_text.find(chunk)
-                if start_index < 0:
-                    start_index = cursor
+                span = self._chunk_span(source_text, chunk, cursor) or self._chunk_span(source_text, chunk, 0)
+                start_index = span[0] if span else cursor
                 metadata["start_index"] = start_index
                 cursor = max(cursor, start_index + 1)
             chunk_id = self._build_chunk_id(doc_id, index, chunk)
@@ -142,6 +140,23 @@ class SplitterComponentBase(BaseModel):
             else:
                 built.append(Document(id=chunk_id, content=chunk, metadata=metadata))
         return built
+
+    @staticmethod
+    def _chunk_span(source_text: str, chunk: str, cursor: int) -> tuple[int, int] | None:
+        """Find the start and end of a chunk in the source text, searching from ``cursor``.
+
+        Pieces are merged with a single separator, so where the source has a run of blank lines or spaces the chunk
+        holds only one and is not a substring of the source. Such a chunk is matched word by word, with any run of
+        whitespace allowed between two words.
+        """
+        start = source_text.find(chunk, cursor)
+        if start >= 0:
+            return start, start + len(chunk)
+        words = chunk.split()
+        if not words:
+            return None
+        match = re.compile(r"\s+".join(re.escape(word) for word in words)).search(source_text, cursor)
+        return match.span() if match else None
 
     def _build_chunk_id(self, parent_id: str | None, index: int, content: str) -> str | None:
         if self.id_strategy == IdStrategy.DETERMINISTIC:
@@ -199,18 +214,18 @@ class SplitterComponentBase(BaseModel):
             base_metadata=self._parent_metadata(source),
             doc_id=self._parent_id_seed(source),
         )
+        # A parent covers more of the source than its length when it was merged over a run of separators.
+        parent_spans = [
+            self._chunk_span(source.content, p.content, p.metadata["start_index"])
+            or (p.metadata["start_index"], p.metadata["start_index"] + len(p.content))
+            for p in parent_chunks
+        ]
         for child in child_chunks:
             if not child.metadata or "start_index" not in child.metadata:
                 continue
             start_index = child.metadata["start_index"]
             owner = next(
-                (
-                    p
-                    for p in parent_chunks
-                    if "start_index" in (p.metadata or {})
-                    and start_index >= p.metadata["start_index"]
-                    and start_index < p.metadata["start_index"] + len(p.content)
-                ),
+                (p for p, (start, end) in zip(parent_chunks, parent_spans) if start <= start_index < end),
                 None,
             )
             if owner is not None:
