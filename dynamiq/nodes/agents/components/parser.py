@@ -13,6 +13,9 @@ _ACTION_INPUT_LABEL_RE = re.compile(r"^[ \t]*Action Input:", re.MULTILINE)
 # ("**Answer:**", "### Answer:"): reasoning quoting a labelled line writes it that way.
 _ANSWER_LABEL_RE = re.compile(r"(?<![*_#])(?<!#[ \t])(?<!Final )(?:Final )?Answer:")
 _OBSERVATION_LABEL_RE = re.compile(r"^[ \t]*Observation:", re.MULTILINE)
+# A code fence, or a JSON string. Matching whole strings too keeps the fences inside them, which are the tool's input
+# (a README, a Markdown message). The closing quote is optional so that a cut-off string is scanned only once.
+_JSON_STRING_OR_FENCE_RE = re.compile(r'("(?:\\.|[^"\\])*+"?)|```(?:json|JSON)?', re.DOTALL)
 _LABELS = ("Thought", "Action Input", "Action", "Final Answer", "Answer", "Output Files", "Observation")
 _BODY_LABELS = ("Action Input", "Final Answer", "Answer")
 # A label written as a heading alone on its line ("### Action"), or in bold or italics ("**Action:**",
@@ -194,10 +197,9 @@ def parse_default_action(output: str) -> tuple[str | None, str | None, dict | li
             action_match = all_actions[-1]
             action_name = _action_name(action_match.group(1))
 
-            json_str_candidate = output[input_match.end() :].strip()
-
-            for marker in ["```json", "```JSON", "```"]:
-                json_str_candidate = json_str_candidate.replace(marker, "").strip()
+            json_str_candidate = _JSON_STRING_OR_FENCE_RE.sub(
+                lambda match: match.group(1) or "", output[input_match.end() :]
+            ).strip()
 
             # Manual JSON extraction with brace counting to handle nested structures
             brace_count = 0

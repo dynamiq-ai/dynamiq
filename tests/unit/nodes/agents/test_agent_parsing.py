@@ -1,3 +1,4 @@
+import json
 from typing import Any, ClassVar, Literal
 
 import pytest
@@ -67,6 +68,33 @@ Action Input: ```json
     assert thought == "thinking"
     assert action == "Tool"
     assert action_input == {"key": "value"}
+
+
+@pytest.mark.parametrize(
+    "template",
+    [
+        "{}",
+        "```json\n{}\n```",
+        "```JSON\n{}\n```",
+        "```\n{}\n```",
+        "\n```json\r\n{}\r\n```\r\n",
+        "```json\n{}\n```\nI will wait for the result.",
+    ],
+    ids=["bare", "json", "JSON", "unlabelled", "next_line_crlf", "text_after"],
+)
+def test_parse_default_action_keeps_code_fences_inside_json_strings(template):
+    """Only a fence around the input is markup; a fence inside a string is the tool's input."""
+    content = '# Usage\n\n```bash\necho "}"\n```\n\n```json\n{"debug": true\n```\n'
+    action_input = {"content": content, "path": "README.md"}
+    output = "Thought: t\nAction: Tool\nAction Input: " + template.replace("{}", json.dumps(action_input))
+
+    assert parser.parse_default_action(output) == ("t", "Tool", action_input)
+
+
+def test_parse_default_action_ignores_a_code_fence_between_json_tokens():
+    output = 'Thought: t\nAction: Tool\nAction Input: {"params": ```json\n{"key": "value"}\n```\n}'
+
+    assert parser.parse_default_action(output) == ("t", "Tool", {"params": {"key": "value"}})
 
 
 def test_parse_default_action_nested_json():
