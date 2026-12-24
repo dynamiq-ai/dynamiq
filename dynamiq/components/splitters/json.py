@@ -7,9 +7,15 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 from dynamiq.types import Document
 from dynamiq.utils.logger import logger
 
+# Stands for the list around an item in the path to a value, where a dict has a key.
+_LIST_ITEM = object()
+
 
 class RecursiveJsonSplitterComponent(BaseModel):
-    """Recursively splits JSON-like structures so each chunk's serialized size <= ``max_chunk_size``."""
+    """Recursively splits JSON-like structures so each chunk's serialized size <= ``max_chunk_size``.
+
+    A part of a nested value keeps the keys that lead to it, e.g. ``{"employees": {"Alice": {"salary": 5200}}}``.
+    """
 
     model_config = ConfigDict(arbitrary_types_allowed=True)
 
@@ -45,65 +51,75 @@ class RecursiveJsonSplitterComponent(BaseModel):
     def split_json(self, data: Any) -> list[Any]:
         if self.convert_lists:
             data = self._list_to_dict_preprocessing(data)
-        chunks: list[Any] = []
-        self._split(data, chunks)
-        return chunks
+        return self._split(data, [])
 
     def split_text(self, data: Any) -> list[str]:
         return [json.dumps(chunk, ensure_ascii=False) for chunk in self.split_json(data)]
 
-    def _split(self, data: Any, chunks: list[Any], current_path: list[str] | None = None) -> None:
-        current_path = current_path or []
-        size = self._json_size(data)
-        if size <= self.max_chunk_size:
-            chunks.append(data)
-            return
+    def _split(self, data: Any, path: list[Any]) -> list[Any]:
+        """Split ``data`` into chunks, each wrapped in the keys of ``path``, which leads to ``data``."""
+        path = self._path_that_fits(data, path)
+        limit = self.max_chunk_size - self._path_size(path)
+        if self._json_size(data) <= limit:
+            return [self._wrap(data, path)]
+        chunks: list[Any] = []
         if isinstance(data, dict):
             partial: dict[str, Any] = {}
             for key, value in data.items():
-                projected = self._json_size({**partial, key: value})
-                if projected > self.max_chunk_size and partial:
-                    chunks.append(partial)
+                if partial and self._json_size({**partial, key: value}) > limit:
+                    chunks.append(self._wrap(partial, path))
                     partial = {}
-                if self._json_size({key: value}) > self.max_chunk_size:
-                    if partial:
-                        chunks.append(partial)
-                        partial = {}
-                    self._split_dict_value(key, value, chunks, current_path)
+                if self._json_size({key: value}) > limit:
+                    chunks.extend(self._split(value, [*path, key]))
                 else:
                     partial[key] = value
             if partial:
-                chunks.append(partial)
+                chunks.append(self._wrap(partial, path))
         elif isinstance(data, list):
             partial: list[Any] = []
             for item in data:
-                projected = self._json_size(partial + [item])
-                if projected > self.max_chunk_size and partial:
-                    chunks.append(partial)
+                if partial and self._json_size(partial + [item]) > limit:
+                    chunks.append(self._wrap(partial, path))
                     partial = []
-                if self._json_size([item]) > self.max_chunk_size:
-                    if partial:
-                        chunks.append(partial)
-                        partial = []
-                    self._split(item, chunks, current_path)
+                if self._json_size([item]) > limit:
+                    chunks.extend(self._split(item, [*path, _LIST_ITEM]))
                 else:
                     partial.append(item)
             if partial:
-                chunks.append(partial)
+                chunks.append(self._wrap(partial, path))
         elif isinstance(data, str):
-            chunks.extend(self._split_string(data, self.max_chunk_size))
+            chunks.extend(self._wrap(piece, path) for piece in self._split_string(data, limit))
         else:
-            chunks.append(data)
+            chunks.append(self._wrap(data, path))
+        return chunks
 
-    def _split_dict_value(self, key: str, value: Any, chunks: list[Any], current_path: list[str]) -> None:
-        if isinstance(value, str):
-            wrapper_size = self._json_size({key: ""}) - self._json_size("")
-            value_limit = self.max_chunk_size - wrapper_size
-            if value_limit > self._json_size(""):
-                for piece in self._split_string(value, value_limit):
-                    chunks.append({key: piece})
-                return
-        self._split(value, chunks, current_path + [key])
+    def _path_that_fits(self, data: Any, path: list[Any]) -> list[Any]:
+        """Drop the outermost keys of ``path`` until ``data``, or a part of it that is worth a chunk, fits below them.
+
+        The keys may take half of ``max_chunk_size``. Only the key of a string may take more, as long as some text fits.
+        """
+        size = self._json_size(data)
+        while path:
+            if isinstance(data, str) and len(path) == 1:
+                room = min(size, self._json_size("") + 1)
+            elif isinstance(data, (dict, list, str)):
+                room = min(size, self.max_chunk_size // 2)
+            else:
+                room = size
+            # Without a key above it, a list around a single part says nothing.
+            if path[0] is not _LIST_ITEM and self._path_size(path) + room <= self.max_chunk_size:
+                break
+            path = path[1:]
+        return path
+
+    def _path_size(self, path: list[Any]) -> int:
+        return self._json_size(self._wrap("", path)) - self._json_size("")
+
+    @staticmethod
+    def _wrap(data: Any, path: list[Any]) -> Any:
+        for key in reversed(path):
+            data = [data] if key is _LIST_ITEM else {key: data}
+        return data
 
     def _split_string(self, data: str, limit: int) -> list[str]:
         budget = limit - self._json_size("")
