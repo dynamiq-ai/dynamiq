@@ -104,6 +104,36 @@ def test_recursive_character_parent_chunks_are_positionally_matched():
         assert parent_start <= child_start < parent_start + len(parent.content)
 
 
+def test_recursive_character_start_index_and_parent_with_runs_of_blank_lines():
+    # Paragraphs set apart by several blank lines are merged back with one, so a chunk is not a substring of the text.
+    text = (
+        "Alpha one.\n\n\n\nBeta two.\n\nGamma three.\n\n\n\nDelta four.\n\n"
+        "Epsilon five.\n\n\n\nZeta six.\n\nEta seven."
+    )
+    splitter = RecursiveCharacterSplitter(chunk_size=25, chunk_overlap=0, parent_chunk_size=60, parent_chunk_overlap=0)
+    splitter.init_components()
+
+    chunks = splitter.execute(splitter.input_schema(documents=[Document(content=text)]))["documents"]
+
+    parents_by_id = {chunk.id: chunk for chunk in chunks if chunk.metadata.get("is_parent")}
+    child_chunks = [chunk for chunk in chunks if not chunk.metadata.get("is_parent")]
+    assert [chunk.content for chunk in child_chunks] == [
+        "Alpha one.\n\nBeta two.",
+        "Gamma three.\n\nDelta four.",
+        "Epsilon five.\n\nZeta six.",
+        "Eta seven.",
+    ]
+    assert [chunk.metadata["start_index"] for chunk in child_chunks] == [
+        text.index("Alpha"),
+        text.index("Gamma"),
+        text.index("Epsilon"),
+        text.index("Eta"),
+    ]
+    assert [chunk.metadata["start_index"] for chunk in parents_by_id.values()] == [0, text.index("Epsilon")]
+    for child in child_chunks:
+        assert child.content in parents_by_id[child.metadata["parent_chunk_id"]].content
+
+
 def test_regex_separator_is_not_joined_literally():
     splitter = RecursiveCharacterSplitter(
         chunk_size=40,
