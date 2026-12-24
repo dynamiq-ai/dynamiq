@@ -96,7 +96,7 @@ def test_a_run_replayed_from_the_node_cache_still_traces_every_finding(cache):
         assert result.status == RunnableStatus.SUCCESS
         node_runs.append(next(run for run in tracing.runs.values() if run.type == RunType.NODE))
 
-    assert [run.metadata["is_output_from_cache"] for run in node_runs] == [False, True]
+    assert [run.metadata.get("is_output_from_cache", False) for run in node_runs] == [False, True]
     assert [len(run.output["findings"]) for run in node_runs] == [RULE_COUNT, RULE_COUNT]
     assert node_runs[1].output["findings"] == node_runs[0].output["findings"]
 

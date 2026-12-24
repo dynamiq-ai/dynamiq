@@ -41,6 +41,7 @@ OPTIONAL_DEPENDENCIES: dict[str, tuple[str, str]] = {
     "requests_aws4auth": ("requests-aws4auth", "vectorstores"),
     "turbopuffer": ("turbopuffer", "vectorstores"),
     "weaviate": ("weaviate-client", "vectorstores"),
+    "clickhouse_connect": ("clickhouse-connect", "sql"),
     "databricks": ("databricks-sql-connector", "sql"),
     "mysql": ("mysql-connector-python", "sql"),
     "snowflake": ("snowflake-connector-python", "sql"),
@@ -63,6 +64,7 @@ OPTIONAL_DEPENDENCIES: dict[str, tuple[str, str]] = {
     "rapidfuzz": ("rapidfuzz", "evals"),
     "rouge_score": ("rouge-score", "evals"),
     "sacrebleu": ("sacrebleu", "evals"),
+    "boxd": ("boxd", "boxd"),
     "computer": ("cua-computer", "cua"),
     "pydantic_monty": ("pydantic-monty", "monty"),
 }

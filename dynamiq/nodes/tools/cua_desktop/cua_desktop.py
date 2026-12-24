@@ -41,7 +41,7 @@ from dynamiq.nodes.tools.cua_desktop.types import (
     CuaTypeTextSchema,
     CuaWaitSchema,
 )
-from dynamiq.nodes.tools.utils import sanitize_filename
+from dynamiq.nodes.tools.utils import refuse_missing_files, sanitize_filename
 from dynamiq.runnables import RunnableConfig
 from dynamiq.types.cancellation import check_cancellation
 from dynamiq.utils import is_coroutine_function
@@ -295,23 +295,18 @@ class CuaDesktopToolInputSchema(BaseModel):
     """,
     )
 
-    files: str | list[str] | io.BytesIO | list[io.BytesIO] | bytes | list[bytes] | None = Field(
+    files: list[io.BytesIO | bytes] | None = Field(
         default=None,
-        description="Files to upload to /home/ubuntu/. Accepts names (str or list[str]) mapped from storage, "
-        "or bytes/BytesIO object(s). Make sure to specify what filenames of files need "
-        "to be uploaded otherwise all files from file system will be uploaded.",
-        json_schema_extra={"map_from_storage": True},
+        description="Names of the stored files to upload to /home/ubuntu/. Only the files named are uploaded.",
+        json_schema_extra={"map_from_storage": True, "named_files_only": True},
     )
 
     @field_validator("files", mode="before")
     @classmethod
     def files_validator(cls, input_data: Any):
-        """Validate and process files."""
-        if isinstance(input_data, str) or isinstance(input_data, list[str]):
-            raise ToolExecutionException(
-                "File path provided for upload action. Please provide a file to upload.", recoverable=True
-            )
-        return input_data
+        """One file or many, as a list; a name no stored file has is refused."""
+        files = refuse_missing_files(input_data)
+        return [files] if isinstance(files, (io.BytesIO, bytes)) else files
 
 
 class CuaDesktopTool(ConnectionNode):
@@ -673,6 +668,8 @@ class CuaDesktopTool(ConnectionNode):
             )
             fobj = io.BytesIO(img_bytes)
             fobj.name = "screenshot.png"
+            # It shows the screen as it is now, so where the agent keeps files it replaces the one before.
+            fobj.overwrite_allowed = True
             files = [fobj]
             result = "Screenshot captured."
         elif action_enum == CuaAction.GET_SCREEN_SIZE:
@@ -788,6 +785,8 @@ class CuaDesktopTool(ConnectionNode):
             logger.info(f"CuaDesktopTool screenshot captured, size={len(img_bytes)} bytes")
             fobj = io.BytesIO(img_bytes)
             fobj.name = "screenshot.png"
+            # It shows the screen as it is now, so where the agent keeps files it replaces the one before.
+            fobj.overwrite_allowed = True
             return (files or []) + [fobj]
         except Exception as e:
             if strict:

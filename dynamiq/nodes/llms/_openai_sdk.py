@@ -391,7 +391,10 @@ class _Assembly:
         self._refusal: list[str] = []
         self._reasoning: list[str] = []
         self._reasoning_details: dict[int, dict[str, Any]] = {}
-        self._tool_calls: dict[int, dict[str, Any]] = {}
+        # Keyed by (index, n): a server that reuses one index for several calls gets one slot per call id.
+        self._tool_calls: dict[tuple[int, int], dict[str, Any]] = {}
+        # Keyed by (index, id): a server that reuses one id across indexes still sends separate calls.
+        self._tool_calls_by_id: dict[tuple[int, str], dict[str, Any]] = {}
         self._finish_reason = None
         self._usage: dict | None = None
 
@@ -420,14 +423,35 @@ class _Assembly:
                     elif value is not None:
                         merged[key] = copy.deepcopy(value)
             for tool_call in delta.get("tool_calls") or ():
-                call = self._tool_calls.setdefault(
-                    tool_call["index"], {"id": None, "type": "function", "function": {"name": None, "arguments": ""}}
-                )
-                call["id"] = tool_call["id"] or call["id"]
+                call_id = tool_call["id"]
+                call = self._tool_call_slot(tool_call["index"], call_id)
+                if call_id:
+                    call["id"] = call_id
+                    self._tool_calls_by_id[(tool_call["index"], call_id)] = call
                 if function := tool_call["function"]:
                     call["function"]["name"] = function["name"] or call["function"]["name"]
                     call["function"]["arguments"] += function["arguments"] or ""
             self._finish_reason = choice["finish_reason"] or self._finish_reason
+
+    def _tool_call_slot(self, index: int, call_id: str | None) -> dict[str, Any]:
+        """Return the tool call a delta belongs to.
+
+        An identified delta can return to an earlier call with its index even when multiple calls share
+        that index. Calls on different indexes stay apart even if they share an id.
+        Without an id, the delta goes to the last slot opened for that index. If the server interleaves
+        id-less fragments across calls with the same index, their intended destinations are ambiguous.
+        """
+        if call_id and (index, call_id) in self._tool_calls_by_id:
+            return self._tool_calls_by_id[(index, call_id)]
+
+        n = max((slot for idx, slot in self._tool_calls if idx == index), default=None)
+        if n is None:
+            n = 0
+        elif call_id and self._tool_calls[(index, n)]["id"] not in (None, call_id):
+            n += 1
+        return self._tool_calls.setdefault(
+            (index, n), {"id": None, "type": "function", "function": {"name": None, "arguments": ""}}
+        )
 
     def response(self, messages: list[dict], model: str) -> ChatCompletion:
         message: dict[str, Any] = {
@@ -441,7 +465,7 @@ class _Assembly:
         if self._reasoning_details:
             message["reasoning_details"] = [self._reasoning_details[index] for index in sorted(self._reasoning_details)]
         if self._tool_calls:
-            message["tool_calls"] = [self._tool_calls[index] for index in sorted(self._tool_calls)]
+            message["tool_calls"] = [self._tool_calls[slot] for slot in sorted(self._tool_calls)]
 
         usage_data = self._usage
         if usage_data is None:

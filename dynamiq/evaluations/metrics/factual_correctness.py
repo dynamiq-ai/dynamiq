@@ -1,10 +1,38 @@
+from enum import Enum
 from typing import Any
 
 from pydantic import BaseModel, PrivateAttr, field_validator, model_validator
+
 from dynamiq.evaluations import BaseEvaluator
 from dynamiq.evaluations.llm_evaluator import LLMEvaluator
+from dynamiq.evaluations.metrics.utils import parse_binary_verdict
 from dynamiq.nodes.llms import BaseLLM
 from dynamiq.utils.logger import logger
+
+
+class FactualCorrectnessMode(str, Enum):
+    """
+    Score that FactualCorrectnessEvaluator reports.
+    """
+
+    PRECISION = "precision"
+    RECALL = "recall"
+    F1 = "f1"
+
+
+def parse_factual_correctness_mode(value: Any) -> FactualCorrectnessMode:
+    """
+    Read an evaluation mode in any letter case, such as "precision", "PRECISION" or "F1".
+
+    Raises:
+        ValueError: If the value names no mode, so a misspelled mode cannot silently score as F1.
+    """
+    normalized = value.strip().lower() if isinstance(value, str) else value
+    try:
+        return FactualCorrectnessMode(normalized)
+    except ValueError:
+        allowed = ", ".join(repr(mode.value) for mode in FactualCorrectnessMode)
+        raise ValueError(f"Unknown factual correctness mode {value!r}; expected one of {allowed}.") from None
 
 
 class DecomposeClaimsInput(BaseModel):
@@ -129,20 +157,25 @@ class FactualCorrectnessEvaluator(BaseEvaluator):
 
     Attributes:
         llm (BaseLLM): The language model to use for evaluation.
-        mode (str): Evaluation mode ('precision', 'recall', or 'f1').
+        mode (FactualCorrectnessMode): Evaluation mode ('precision', 'recall', or 'f1'), in any letter case.
         beta (float): Beta value for F-beta score.
         atomicity (str): Level of atomicity ('low' or 'high').
         coverage (str): Level of coverage ('low' or 'high').
     """
     name: str = "FactualCorrectness"
     llm: BaseLLM
-    mode: str = "f1"
+    mode: FactualCorrectnessMode = FactualCorrectnessMode.F1
     beta: float = 1.0
     atomicity: str = "low"
     coverage: str = "low"
 
     _claim_decomposer: LLMEvaluator = PrivateAttr()
     _nli_evaluator: LLMEvaluator = PrivateAttr()
+
+    @field_validator("mode", mode="before")
+    @classmethod
+    def parse_mode(cls, value):
+        return parse_factual_correctness_mode(value)
 
     def __init__(self, **data):
         super().__init__(**data)
@@ -250,7 +283,10 @@ class FactualCorrectnessEvaluator(BaseEvaluator):
         claims_list = []
         for result in results["results"]:
             claims = result.get("claims")
-            if isinstance(claims, list):
+            if claims is None:
+                # A judge that finds no claims may answer null instead of an empty list.
+                claims_list.append([])
+            elif isinstance(claims, list):
                 claims_list.append(claims)
             else:
                 claims_list.append([claims])
@@ -275,10 +311,12 @@ class FactualCorrectnessEvaluator(BaseEvaluator):
         )
         verdicts_list = []
         for result in results["results"]:
-            verdicts_raw = result["results"]
+            # A null verdict list reads as an empty one, so every claim in it counts as unsupported.
+            verdicts_raw = result["results"] or []
             verdicts = []
             for item in verdicts_raw:
-                verdict = int(item["verdict"])
+                # A malformed item counts as unsupported instead of failing every sample of the run.
+                verdict = int(parse_binary_verdict(item.get("verdict") if isinstance(item, dict) else None))
                 verdicts.append(verdict)
             verdicts_list.append(verdicts)
         output_data = VerifyClaimsOutput(verdicts_list=verdicts_list)
@@ -299,6 +337,11 @@ class FactualCorrectnessEvaluator(BaseEvaluator):
         """
         precision = tp / (tp + fp + 1e-8) if (tp + fp) > 0 else 0.0
         recall = tp / (tp + fn + 1e-8) if (tp + fn) > 0 else 0.0
+        return self._fbeta_from_rates(precision, recall, beta)
+
+    @staticmethod
+    def _fbeta_from_rates(precision: float, recall: float, beta: float) -> float:
+        """F-beta from precision (share of answer claims supported) and recall (share of context claims covered)."""
         if (precision + recall) == 0:
             return 0.0
         score = (1 + beta**2) * precision * recall / (beta**2 * precision + recall + 1e-8)
@@ -313,6 +356,8 @@ class FactualCorrectnessEvaluator(BaseEvaluator):
         tp: int,
         fp: int,
         fn: int,
+        precision: float,
+        recall: float,
         score: float,
         mode: str,
         beta: float,
@@ -333,6 +378,8 @@ class FactualCorrectnessEvaluator(BaseEvaluator):
             tp (int): True positive count.
             fp (int): False positive count.
             fn (int): False negative count.
+            precision (float): Share of answer claims supported by the context.
+            recall (float): Share of context claims covered by the answer.
             score (float): Computed score.
             mode (str): Evaluation mode.
             beta (float): Beta value.
@@ -369,18 +416,14 @@ class FactualCorrectnessEvaluator(BaseEvaluator):
             )
         lines.append("")
         if mode == "precision":
-            precision = tp / (tp + fp + 1e-8)
             lines.extend([f"Precision = TP/(TP+FP) = {precision:.2f}"])
         elif mode == "recall":
-            recall = tp / (tp + fn + 1e-8)
-            lines.extend([f"Recall = TP/(TP+FN) = {recall:.2f}"])
+            lines.extend([f"Recall = covered context claims/context claims = {recall:.2f}"])
         else:
-            precision = tp / (tp + fp + 1e-8)
-            recall = tp / (tp + fn + 1e-8) if (tp + fn) > 0 else 0.0
             lines.extend(
                 [
                     f"Precision = TP/(TP+FP) = {precision:.2f}",
-                    f"Recall = TP/(TP+FN) = {recall:.2f}",
+                    f"Recall = covered context claims/context claims = {recall:.2f}",
                     f"F-beta Score (beta={beta:.2f}) = {score:.2f}",
                 ]
             )
@@ -403,7 +446,7 @@ class FactualCorrectnessEvaluator(BaseEvaluator):
         Returns:
             FactualCorrectnessRunResult: The computed factual correctness score and detailed reasoning.
         """
-        evaluation_mode = mode or self.mode
+        evaluation_mode = parse_factual_correctness_mode(self.mode if mode is None else mode)
         beta_value = beta or self.beta
 
         answer_claims_list = self.decompose_claims([answer])
@@ -430,11 +473,13 @@ class FactualCorrectnessEvaluator(BaseEvaluator):
             context_verdicts = []
         else:
             context_verdicts = context_verdicts_list[0]
+        # Verdicts follow the order of the claims; a claim the judge returned no verdict for counts as unsupported.
+        context_verdicts = context_verdicts[: len(answer_claims)]
         tp = sum(context_verdicts)
-        fp = len(context_verdicts) - tp
+        fp = len(answer_claims) - tp
 
         # For recall or F1, verify context claims against answer.
-        if evaluation_mode not in ("precision", "PRECISION"):
+        if evaluation_mode != FactualCorrectnessMode.PRECISION:
             answer_verdicts_list = self.verify_claims(premises=[answer], claims_list=[context_claims])
             if not answer_verdicts_list or answer_verdicts_list[0] is None:
                 if verbose:
@@ -442,20 +487,24 @@ class FactualCorrectnessEvaluator(BaseEvaluator):
                         f"No verdicts returned when verifying context claims against answer for answer: {answer}"
                     )
                 answer_verdicts = []
-                fn = 0
             else:
-                answer_verdicts = answer_verdicts_list[0]
-                fn = sum(1 - v for v in answer_verdicts)
+                answer_verdicts = answer_verdicts_list[0][: len(context_claims)]
+            # A context claim the judge returned no verdict for counts as not covered.
+            fn = len(context_claims) - sum(answer_verdicts)
         else:
             answer_verdicts = []
             fn = 0
 
-        if evaluation_mode == "precision":
-            computed_score = tp / (tp + fp + 1e-8)
-        elif evaluation_mode == "recall":
-            computed_score = tp / (tp + fn + 1e-8)
+        precision = tp / (tp + fp + 1e-8) if (tp + fp) > 0 else 0.0
+        # Recall is over the context claims: an answer that repeats one fact in several claims must not
+        # inflate how much of the context it covers.
+        recall = sum(answer_verdicts) / len(context_claims) if context_claims else 0.0
+        if evaluation_mode == FactualCorrectnessMode.PRECISION:
+            computed_score = precision
+        elif evaluation_mode == FactualCorrectnessMode.RECALL:
+            computed_score = recall
         else:
-            computed_score = self.fbeta_score(tp, fp, fn, beta_value)
+            computed_score = self._fbeta_from_rates(precision, recall, beta_value)
 
         reasoning_text = self._build_reasoning(
             answer_claims=answer_claims,
@@ -465,6 +514,8 @@ class FactualCorrectnessEvaluator(BaseEvaluator):
             tp=tp,
             fp=fp,
             fn=fn,
+            precision=precision,
+            recall=recall,
             score=computed_score,
             mode=evaluation_mode,
             beta=beta_value,
@@ -513,7 +564,7 @@ class FactualCorrectnessEvaluator(BaseEvaluator):
             RunOutput: Contains a list of FactualCorrectnessRunResult.
         """
         run_input = RunInput(answers=answers, contexts=contexts, mode=mode, beta=beta, verbose=verbose)
-        evaluation_mode = run_input.mode or self.mode
+        evaluation_mode = self.mode if run_input.mode is None else run_input.mode
         beta_value = run_input.beta or self.beta
 
         results_output = []

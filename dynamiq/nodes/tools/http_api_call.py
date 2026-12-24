@@ -12,10 +12,12 @@ from dynamiq.nodes import NodeGroup
 from dynamiq.nodes.agents.exceptions import ActionParsingException, ToolExecutionException
 from dynamiq.nodes.agents.utils import FileMappedInput
 from dynamiq.nodes.node import ConnectionNode, ensure_config
-from dynamiq.nodes.tools.utils import sanitize_filename
+from dynamiq.nodes.tools.utils import refuse_missing_files, sanitize_filename
 from dynamiq.runnables import RunnableConfig
 from dynamiq.storages.file.base import FileInfo
 from dynamiq.types.cancellation import check_cancellation
+from dynamiq.types.egress import EgressPolicy, get_default_egress_policy
+from dynamiq.utils import egress
 from dynamiq.utils.logger import logger
 
 DESCRIPTION_HTTP = """Makes HTTP API requests with support for all methods and configurable parameters.
@@ -49,6 +51,10 @@ Examples:
 # again, and so is a payment the server took under a success code the node does not expect.
 RETRYABLE_STATUS_CODES = frozenset({404, 408, 409, 425, 429})
 
+# How much of a response body an error message quotes when an egress policy applies, which keeps a large error page out
+# of the run's output and traces.
+EGRESS_ERROR_BODY_CHARS = 2000
+
 
 class ResponseType(str, enum.Enum):
     TEXT = "text"
@@ -61,26 +67,32 @@ class RequestPayloadType(str, enum.Enum):
     JSON = "json"
 
 
-def handle_file_upload(input_data: dict[str, str | bytes] | FileMappedInput) -> dict[str, io.BytesIO]:
+def handle_file_upload(input_data: dict[str, str | bytes] | FileMappedInput | None) -> dict[str, io.BytesIO]:
     """
     Handles file uploading and converts all inputs to BytesIO objects.
 
     Args:
         input_data: Dictionary mapping parameter names to file objects to upload or FileMappedInput object.
+            None uploads no file.
 
     Returns:
         dict[str, io.BytesIO]: Dictionary mapping parameter names to BytesIO objects.
 
     Raises:
+        ToolExecutionException: If a name is left that no stored file has.
         ValueError: If invalid file data type is provided.
     """
     files_data = {}
     if isinstance(input_data, FileMappedInput):
         files = input_data.input
         files_map = {getattr(f, "name", f"file_{id(f)}"): f for f in input_data.files}
-    else:
-        files = input_data
+    elif input_data is None or isinstance(input_data, dict):
+        files = input_data or {}
+        # The agent puts each stored file the model names in place of its name, so a name left has no stored file.
+        refuse_missing_files(list(files.values()))
         files_map = {}
+    else:
+        raise ValueError('Map each form field to the file it uploads, e.g. {"file": "report.csv"}.')
 
     for param_name, file in files.items():
         if isinstance(file, bytes):
@@ -130,7 +142,7 @@ class HttpApiCallInputSchema(BaseModel):
         default={},
         description="Parameter to provide files to the request. Maps parameter names to file paths for file uploads. "
         "Provide strings for file IDs from files.",
-        map_from_storage=True,
+        json_schema_extra={"map_from_storage": True, "named_files_only": True},
     )
 
     model_config = ConfigDict(arbitrary_types_allowed=True)
@@ -150,7 +162,7 @@ class HttpApiCallInputSchema(BaseModel):
 
     @field_validator("files", mode="before")
     @classmethod
-    def files_validator(cls, input_data: dict[str, str | bytes] | FileMappedInput):
+    def files_validator(cls, input_data: dict[str, str | bytes] | FileMappedInput | None):
         """Validate and process files."""
         return handle_file_upload(input_data)
 
@@ -192,6 +204,10 @@ class HttpApiCall(ConnectionNode):
     input_schema: ClassVar[type[HttpApiCallInputSchema]] = HttpApiCallInputSchema
 
     @property
+    def to_dict_exclude_tracing_params(self) -> dict[str, bool]:
+        return super().to_dict_exclude_tracing_params | {"headers": True}
+
+    @property
     def to_dict_exclude_params(self):
         """Leave out a ``response_type`` of None, with which dynamiq 0.73.0 and earlier fail every request.
 
@@ -202,7 +218,9 @@ class HttpApiCall(ConnectionNode):
             return super().to_dict_exclude_params | {"response_type": True}
         return super().to_dict_exclude_params
 
-    def _build_request_kwargs(self, input_data: HttpApiCallInputSchema) -> dict[str, Any]:
+    def _build_request_kwargs(
+        self, input_data: HttpApiCallInputSchema, policy: EgressPolicy | None = None
+    ) -> dict[str, Any]:
         """Build the kwargs dict passed to the underlying request call.
 
         ``files`` is only included when at least one upload is present. When files are
@@ -233,6 +251,8 @@ class HttpApiCall(ConnectionNode):
         try:
             prepared.prepare_url(url, params)
         except requests.exceptions.RequestException as e:
+            if policy is not None:
+                raise self._refused(egress.invalid_url_error()) from e
             logger.error(f"Tool {self.name} - {self.id}: failed to get results. Error: {str(e)}")
             error = ToolExecutionException(
                 f"Request failed with error: {str(e)}. Please analyze the error and take appropriate action.",
@@ -259,12 +279,13 @@ class HttpApiCall(ConnectionNode):
             kwargs["json"] = data
         return kwargs
 
-    def _parse_response(self, response: Any) -> dict[str, Any]:
+    def _parse_response(self, response: Any, policy: EgressPolicy | None = None) -> dict[str, Any]:
         """Validate status and shape the response per response_type."""
         if response.status_code not in self.success_codes:
             logger.error(f"Tool {self.name} - {self.id}: failed to get results.")
             error = ToolExecutionException(
-                f"Request failed with unexpected status code: {response.status_code} and response: {response.text}. "
+                f"Request failed with unexpected status code: {response.status_code} and response: "
+                f"{self._error_body(response, policy)}. "
                 f"Please analyze the error and take appropriate action.",
                 recoverable=True,
             )
@@ -295,7 +316,8 @@ class HttpApiCall(ConnectionNode):
                 logger.error(f"Tool {self.name} - {self.id}: failed to read the response as JSON. Error: {str(e)}")
                 error = ToolExecutionException(
                     f"Request succeeded with status code {response.status_code}, but the response is not valid JSON: "
-                    f"{str(e)}. Response: {response.text}. Please analyze the error and take appropriate action.",
+                    f"{str(e)}. Response: {self._error_body(response, policy)}. Please analyze the error and take "
+                    "appropriate action.",
                     recoverable=True,
                 )
                 # The server took the request, so sending it again could repeat what it did, such as a payment.
@@ -307,6 +329,20 @@ class HttpApiCall(ConnectionNode):
                 f"Response type must be one of the following: {', '.join(allowed_types)}"
             )
         return {"content": content, "status_code": response.status_code}
+
+    @staticmethod
+    def _error_body(response: Any, policy: EgressPolicy | None) -> str:
+        if policy is None:
+            return response.text
+        return response.text[:EGRESS_ERROR_BODY_CHARS]
+
+    def _refused(self, error: egress.EgressError) -> ToolExecutionException:
+        logger.error(f"Tool {self.name} - {self.id}: request stopped by the egress policy. Error: {error}")
+        refused = ToolExecutionException(
+            f"Request refused: {error} Please analyze the error and take appropriate action.", recoverable=True
+        )
+        refused.retryable = isinstance(error, egress.EgressBusyError)
+        return refused
 
     def execute(self, input_data: HttpApiCallInputSchema, config: RunnableConfig = None, **kwargs):
         """Execute the API call.
@@ -328,10 +364,16 @@ class HttpApiCall(ConnectionNode):
         check_cancellation(config)
         self.run_on_node_execute_run(config.callbacks, **kwargs)
 
-        request_kwargs = self._build_request_kwargs(input_data)
+        policy = config.egress or get_default_egress_policy()
+        request_kwargs = self._build_request_kwargs(input_data, policy)
 
         try:
-            response = self.client.request(**request_kwargs)
+            if policy is None:
+                response = self.client.request(**request_kwargs)
+            else:
+                response = egress.send(policy, **request_kwargs)
+        except egress.EgressError as e:
+            raise self._refused(e) from e
         except Exception as e:
             logger.error(f"Tool {self.name} - {self.id}: failed to get results. Error: {str(e)}")
             raise ToolExecutionException(
@@ -339,18 +381,24 @@ class HttpApiCall(ConnectionNode):
                 recoverable=True,
             )
 
-        return self._parse_response(response)
+        return self._parse_response(response, policy)
 
     async def execute_async(self, input_data: HttpApiCallInputSchema, config: RunnableConfig = None, **kwargs):
         """Native async execution path mirroring ``execute``."""
         config = ensure_config(config)
         self.run_on_node_execute_run(config.callbacks, **kwargs)
 
-        request_kwargs = self._build_request_kwargs(input_data)
-        client = await self.get_async_client()
+        policy = config.egress or get_default_egress_policy()
+        request_kwargs = self._build_request_kwargs(input_data, policy)
+        client = await self.get_async_client() if policy is None else None
 
         try:
-            response = await client.request(**request_kwargs)
+            if client is not None:
+                response = await client.request(**request_kwargs)
+            else:
+                response = await egress.send_async(policy, **request_kwargs)
+        except egress.EgressError as e:
+            raise self._refused(e) from e
         except Exception as e:
             logger.error(f"Tool {self.name} - {self.id}: failed to get results. Error: {str(e)}")
             raise ToolExecutionException(
@@ -358,4 +406,4 @@ class HttpApiCall(ConnectionNode):
                 recoverable=True,
             )
 
-        return self._parse_response(response)
+        return self._parse_response(response, policy)

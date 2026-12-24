@@ -18,19 +18,20 @@ TYPE_MAPPING = {
     dict: "object",
 }
 
-# Kept as a short note: Bedrock's content filter blocks Claude Opus 5.x replies when a prompt
-# demands detailed reasoning before the action.
+# The function-calling thought is a label for the activity log, not an explanation. Claude 5-family models refuse to
+# reply (stop reason `refusal`, `content_filter` through OpenAI-compatible APIs) to a request that reads as extracting
+# their reasoning, and earlier tool calls that explain why they were made read that way once a long tool result
+# follows them and the model's thinking is not sent back with them. The thought of the other inference modes is part
+# of the reply rather than a tool input, and was not refused with its explanation wording in the same runs.
 THOUGHT_DESCRIPTION_TOOL_CALL = (
-    "A short first-person note (one or two sentences) on why you are calling this tool and what "
-    "you expect back, not a restatement of the original task."
+    'A few words for the activity log on what this call does, such as "Searching for the latest exchange rate".'
 )
 THOUGHT_DESCRIPTION_FINAL_ANSWER = (
-    "A short first-person note (one or two sentences) on why you can answer now: which findings "
-    "or tool results support the answer, not a restatement of the original task."
+    'A few words for the activity log on what the answer covers, such as "Comparing the three quotes".'
 )
 THOUGHT_DESCRIPTION_PLAN_NEXT_ACTION = (
-    "A short first-person note (one or two sentences): if picking a tool, why this tool and what "
-    "you expect back; if finishing, which findings or tool results support the answer."
+    "One or two sentences explaining the action: for a tool, why you are calling it and what you expect back; "
+    "for finish, which findings or tool results support the answer."
 )
 
 FINAL_ANSWER_FUNCTION_SCHEMA = {
@@ -91,7 +92,10 @@ def build_final_answer_function_schema(response_format: dict | type[BaseModel] |
     if response_format is None:
         return FINAL_ANSWER_FUNCTION_SCHEMA
 
-    answer_schema = unwrap_response_format(response_format)
+    answer_schema = dict(unwrap_response_format(response_format))
+    # References such as "#/$defs/Item" resolve from the document root, which is no longer the answer schema once it
+    # is nested under "answer": its definitions move to the root of the parameters.
+    definitions = {key: answer_schema.pop(key) for key in ("$defs", "definitions") if key in answer_schema}
 
     parameters = {
         "type": "object",
@@ -108,6 +112,7 @@ def build_final_answer_function_schema(response_format: dict | type[BaseModel] |
         },
         "required": ["thought", "answer"],
         "additionalProperties": False,
+        **definitions,
     }
 
     return {

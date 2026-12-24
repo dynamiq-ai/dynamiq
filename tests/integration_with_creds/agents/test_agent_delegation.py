@@ -15,7 +15,7 @@ def llm_instance():
     connection = OpenAIConnection()
     llm = OpenAI(
         connection=connection,
-        model="gpt-5-mini",
+        model="gpt-5.4-mini",
         max_tokens=2000,
         temperature=0,
     )

@@ -145,7 +145,7 @@ class TimeWeightedDocumentRanker(Node):
             # days will be the number of days since 01 January, 2022
         """
         date_object = datetime.strptime(date_string, date_format)
-        current_date = datetime.now()
+        current_date = datetime.now(date_object.tzinfo)
         return (current_date - date_object).days
 
     @staticmethod
@@ -210,7 +210,7 @@ class TimeWeightedDocumentRanker(Node):
             date_format (str): The format of the date string (default: "%d %B, %Y").
 
         Returns:
-            list[Document]: List of candidates with adjusted scores, sorted by the new scores.
+            list[Document]: Copies of the candidates with adjusted scores, sorted by the new scores.
 
         Example:
 
@@ -223,8 +223,21 @@ class TimeWeightedDocumentRanker(Node):
 
             # adjusted_candidates will be sorted by adjusted scores
         """
+        # An unscored document, as every converter produces, has no similarity to weigh. When no
+        # document has a score, recency decides alone, so the base is neutral (1.0). When some do,
+        # an unscored document cannot be compared with them: it ranks after every scored one, and
+        # unscored ones are ordered among themselves by recency.
+        any_scored = any(candidate.score is not None for candidate in candidates)
+        recency: dict[int, float] = {}
+        # Copies, so the caller's documents keep their own scores; model_copy is shallow, so metadata is copied too.
+        candidates = [
+            candidate.model_copy(
+                update={"metadata": None if candidate.metadata is None else dict(candidate.metadata)}
+            )
+            for candidate in candidates
+        ]
         for candidate in candidates:
-            if date := candidate.metadata.get(date_field):
+            if candidate.metadata and (date := candidate.metadata.get(date_field)):
                 days = TimeWeightedDocumentRanker.date_to_days(
                     date,
                     date_format=date_format,
@@ -232,13 +245,20 @@ class TimeWeightedDocumentRanker(Node):
                 coefficient = TimeWeightedDocumentRanker.days_to_coefficient(
                     days, max_days=max_days, min_coefficient=min_coefficient
                 )
-                candidate.score = candidate.score * coefficient
+                if candidate.score is not None:
+                    candidate.score = candidate.score * coefficient
+                elif not any_scored:
+                    candidate.score = coefficient
+                else:
+                    recency[id(candidate)] = coefficient
 
-        documents = [
-            {"score": candidate.score, "document": candidate}
-            for candidate in candidates
-        ]
+        def _rank_key(candidate: Document) -> tuple[int, float]:
+            if candidate.score is not None:
+                return 0, -candidate.score
+            if id(candidate) in recency:
+                return 1, -recency[id(candidate)]
+            # Neither a score nor a date: nothing to rank on, so last, in input order.
+            return 2, 0.0
 
-        sorted_documents = sorted(documents, key=lambda x: x["score"], reverse=True)
-
-        return [document["document"] for document in sorted_documents]
+        # sorted is stable, so equal keys keep their input order.
+        return sorted(candidates, key=_rank_key)

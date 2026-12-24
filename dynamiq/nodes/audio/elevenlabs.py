@@ -21,10 +21,11 @@ class Voices(str, enum.Enum):
     Domi = "AZnzlk1XvdvUeBnXmlld"
     Dave = "CYw3kZ02Hs0563khs1Fj"
     Fin = "D38z5RcWu1voky8WS1ja"
-    Sarah = "EXAVITQu4vr4xnSDxMaL"
+    # ElevenLabs removes the original Sarah and Charlie on 2026-12-31; these are its suggested replacements.
+    Sarah = "OZ0L6eISlOejga3XjDFt"
     Antoni = "ErXwobaYiN019PkySvjV"
     Thomas = "GBv7mTt0atIp3Br8iCZE"
-    Charlie = "IKne3meq5aSn9XLyUdCD"
+    Charlie = "jSuBIjxMKhqIfb0wCK1F"
     Emily = "LcfcDJNUP1GQjkzn1xUU"
 
 
@@ -40,13 +41,13 @@ def format_url(method: str, url: str, voice_id: str) -> str:
         str: The modified URL.
     """
     if url.rstrip("/").endswith("v1"):
-        url = urljoin(url, method)
+        url = urljoin(url.rstrip("/") + "/", method)
     if "{voice_id}" in url:
         url = url.format(voice_id=voice_id)
     elif url.rstrip("/").endswith("text-to-speech") or url.rstrip("/").endswith(
         "speech-to-speech"
     ):
-        url = urljoin(url, voice_id)
+        url = urljoin(url.rstrip("/") + "/", voice_id)
     return url
 
 

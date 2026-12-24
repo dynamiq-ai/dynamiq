@@ -234,8 +234,8 @@ class TestBuildRequest:
             ("gpt-5.1-codex", {}, BASE_URL, True),
             ("responses/gpt-5.5", {}, BASE_URL, True),
             ("gpt-5.5", {"tools": TOOLS, "reasoning_effort": "low"}, BASE_URL, True),
-            # OpenAI's API reasons by default; LiteLLM assumes a compatible server does not.
-            ("gpt-5.5", {"tools": TOOLS}, OPENAI_URL, True),
+            # LiteLLM keeps tools on Chat Completions when no reasoning effort is set, even on OpenAI's API.
+            ("gpt-5.5", {"tools": TOOLS}, OPENAI_URL, False),
             ("gpt-5.5", {"tools": TOOLS}, BASE_URL, False),
             ("gpt-5.5", {"tools": TOOLS, "reasoning_effort": "none"}, OPENAI_URL, False),
             ("gpt-5-mini", {"tools": TOOLS, "reasoning_effort": "low"}, OPENAI_URL, False),
@@ -306,6 +306,98 @@ class TestNativeStreaming:
         # The agent's function-calling parser reads only deltas typed "function"; the API types only the first.
         streamed = [tc for c in collector.chunks for tc in c["choices"][0]["delta"]["tool_calls"] or []]
         assert len(streamed) == 4 and {tc["type"] for tc in streamed} == {"function"}
+
+    @pytest.mark.asyncio
+    async def test_parallel_tool_calls_sharing_one_index_stay_separate(self, async_sdk_client):
+        # Some OpenAI-compatible servers repeat the same index for every parallel call.
+        chunks = [
+            _chunk(
+                {"tool_calls": [{"index": 0, "id": "call_1", "function": {"name": "search", "arguments": '{"q": 1}'}}]}
+            ),
+            _chunk(
+                {"tool_calls": [{"index": 0, "id": "call_2", "function": {"name": "calc", "arguments": '{"n": 2}'}}]}
+            ),
+            _chunk({}, finish_reason="tool_calls"),
+        ]
+        fake = FakeOpenAI(chunks=chunks)
+        node = make_node(fake, streaming=StreamingConfig(enabled=True))
+
+        with async_sdk_client(fake):
+            result = await node.run_async(input_data={}, config=RunnableConfig(callbacks=[Collector()]))
+
+        assert result.status == RunnableStatus.SUCCESS, result.error
+        assert [(c["id"], c["function"]["name"], c["function"]["arguments"]) for c in result.output["tool_calls"]] == [
+            ("call_1", "search", {"q": 1}),
+            ("call_2", "calc", {"n": 2}),
+        ]
+
+    @pytest.mark.asyncio
+    async def test_interleaved_tool_call_fragments_share_one_index(self, async_sdk_client):
+        chunks = [
+            _chunk(
+                {"tool_calls": [{"index": 0, "id": "call_1", "function": {"name": "search", "arguments": '{"q":'}}]}
+            ),
+            _chunk(
+                {"tool_calls": [{"index": 0, "id": "call_2", "function": {"name": "calc", "arguments": '{"n": 2}'}}]}
+            ),
+            _chunk({"tool_calls": [{"index": 0, "id": "call_1", "function": {"arguments": "1}"}}]}),
+            _chunk({}, finish_reason="tool_calls"),
+        ]
+        fake = FakeOpenAI(chunks=chunks)
+        node = make_node(fake, streaming=StreamingConfig(enabled=True))
+
+        with async_sdk_client(fake):
+            result = await node.run_async(input_data={}, config=RunnableConfig(callbacks=[Collector()]))
+
+        assert result.status == RunnableStatus.SUCCESS, result.error
+        assert [(c["id"], c["function"]["name"], c["function"]["arguments"]) for c in result.output["tool_calls"]] == [
+            ("call_1", "search", {"q": 1}),
+            ("call_2", "calc", {"n": 2}),
+        ]
+
+    @pytest.mark.asyncio
+    async def test_parallel_tool_calls_sharing_one_id_on_different_indexes_stay_separate(self, async_sdk_client):
+        # Some servers number ids per response position, or give every call the same id.
+        chunks = [
+            _chunk({"tool_calls": [{"index": 0, "id": "call_0", "function": {"name": "search", "arguments": "{}"}}]}),
+            _chunk({"tool_calls": [{"index": 1, "id": "call_0", "function": {"name": "calc", "arguments": "{}"}}]}),
+            _chunk({}, finish_reason="tool_calls"),
+        ]
+        fake = FakeOpenAI(chunks=chunks)
+        node = make_node(fake, streaming=StreamingConfig(enabled=True))
+
+        with async_sdk_client(fake):
+            result = await node.run_async(input_data={}, config=RunnableConfig(callbacks=[Collector()]))
+
+        assert result.status == RunnableStatus.SUCCESS, result.error
+        assert [(c["id"], c["function"]["name"], c["function"]["arguments"]) for c in result.output["tool_calls"]] == [
+            ("call_0", "search", {}),
+            ("call_0", "calc", {}),
+        ]
+
+    @pytest.mark.asyncio
+    async def test_parallel_tool_calls_without_an_index_stay_separate(self, async_sdk_client):
+        # OpenAI-compatible servers such as Gemini's omit the index on streamed tool calls.
+        chunks = [
+            _chunk(
+                {"tool_calls": [{"id": "call_1", "function": {"name": "search", "arguments": '{"q": 1}'}}]}
+            ),
+            _chunk(
+                {"tool_calls": [{"id": "call_2", "function": {"name": "calc", "arguments": '{"n": 2}'}}]}
+            ),
+            _chunk({}, finish_reason="tool_calls"),
+        ]
+        fake = FakeOpenAI(chunks=chunks)
+        node = make_node(fake, streaming=StreamingConfig(enabled=True))
+
+        with async_sdk_client(fake):
+            result = await node.run_async(input_data={}, config=RunnableConfig(callbacks=[Collector()]))
+
+        assert result.status == RunnableStatus.SUCCESS, result.error
+        assert [(c["id"], c["function"]["name"], c["function"]["arguments"]) for c in result.output["tool_calls"]] == [
+            ("call_1", "search", {"q": 1}),
+            ("call_2", "calc", {"n": 2}),
+        ]
 
     def test_sync_stream_matches_the_litellm_path(self):
         outputs, streamed = {}, {}

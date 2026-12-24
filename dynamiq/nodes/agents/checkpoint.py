@@ -16,6 +16,7 @@ from dynamiq.checkpoints.checkpoint import (
     IterativeCheckpointMixin,
 )
 from dynamiq.prompts import Prompt
+from dynamiq.sandboxes.base import TOOL_OUTPUT_FOLDER
 from dynamiq.storages.file.in_memory import InMemoryFileStore
 from dynamiq.utils.logger import logger
 
@@ -181,17 +182,21 @@ class AgentIterativeCheckpointMixin(IterativeCheckpointMixin):
         A sandbox's files survive a resume because the agent reconnects to the sandbox, but an
         in-memory store ends with the process, so its files go into the checkpoint, up to
         ``MAX_CHECKPOINT_FILE_STORE_BYTES``: the ones the agent wrote, the ones its tools returned
-        and any others. Files it got from its input are left out, since a resumed run stores them
+        and any others, and only then the outputs it kept whole, which the model reads in part and
+        can do without. Files it got from its input are left out, since a resumed run stores them
         again from its input and carrying them would store each one twice.
         """
         store = self._own_in_memory_file_store()
         if store is None or store.is_empty():
             return None
-        kept = {
-            info.path
-            for info in store.list_files(recursive=True)
-            if (info.metadata or {}).get("source") != USER_UPLOAD_SOURCE
-        }
+        kept = sorted(
+            (
+                info.path
+                for info in store.list_files(recursive=True)
+                if (info.metadata or {}).get("source") != USER_UPLOAD_SOURCE
+            ),
+            key=lambda path: path.startswith(f"{TOOL_OUTPUT_FOLDER}/"),
+        )
         if not kept:
             return None
         state = store.to_checkpoint_state(max_bytes=MAX_CHECKPOINT_FILE_STORE_BYTES, file_paths=kept)
@@ -220,6 +225,10 @@ class AgentIterativeCheckpointMixin(IterativeCheckpointMixin):
         self._empty_auto_created_file_store()
         store.from_checkpoint_state(file_store_state)
         self._file_store_restored = True
+        # The outputs the paused run kept whole are the resumed run's, so the next run drops them with its own.
+        self._kept_tool_outputs().adopt(
+            path for path in file_store_state.get("files") or {} if path.startswith(f"{TOOL_OUTPUT_FOLDER}/")
+        )
 
     def set_pending_tool_call(
         self, action: str | None, action_input: Any, thought: str | None, tool_run_id: str | None = None

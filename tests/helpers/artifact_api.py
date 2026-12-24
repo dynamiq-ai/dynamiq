@@ -21,6 +21,8 @@ TEXT_KIND_VALUES = {kind.value for kind in TEXT_KINDS}
 
 MAX_BYTES = {"html": 16 << 20, "bundle": 100 << 20}
 DEFAULT_MAX_BYTES = 25 << 20
+# The platform's limit on a JSON body, the escapes of its text included.
+MAX_JSON_BODY_BYTES = 26 << 20
 KIND_MIME_TYPES = {
     "html": "text/html",
     "markdown": "text/markdown",
@@ -123,9 +125,9 @@ class ArtifactAPISimulator:
     """In-process implementation of the platform's /v1/artifacts routes.
 
     Deliberately strict where the platform is: bearer token, known kinds, text kinds only as JSON,
-    content validated against the artifact's kind, a MIME type and bundle entry page per version,
-    immutable versions, a repeated upload returning the latest version, and If-Match on the latest
-    version id.
+    a JSON body of 26 MiB at most as `requests` encodes it, content validated against the artifact's
+    kind, a MIME type and bundle entry page per version, immutable versions listed newest first a page
+    at a time, a repeated upload returning the latest version, and If-Match on the latest version id.
     """
 
     def __init__(self):
@@ -140,6 +142,9 @@ class ArtifactAPISimulator:
 
         if not headers.get("Authorization"):
             return _error(401, "unauthorized", "The request requires authentication.")
+        # `requests` escapes every non-ASCII character of a JSON body, as `json.dumps` does by default.
+        if json is not None and len(json_lib.dumps(json)) > MAX_JSON_BODY_BYTES:
+            return _error(413, "payload_too_large", "The request body is too large.")
 
         parts = [p for p in path.split("/") if p]
         client = headers.get("User-Agent")
@@ -156,7 +161,7 @@ class ArtifactAPISimulator:
         if verb == "POST" and len(parts) == 3 and parts[1:] == ["versions", "upload"]:
             return self._add(parts[0], self._upload_body(data, files), headers.get("If-Match"), client, upload=True)
         if verb == "GET" and len(parts) == 2 and parts[1] == "versions":
-            return self._versions(parts[0])
+            return self._versions(parts[0], params)
         if verb == "GET" and len(parts) == 4 and parts[1] == "versions" and parts[3] == "download":
             return self._download(parts[0], parts[2])
         if verb in ("POST", "DELETE") and len(parts) == 2 and parts[1] == "share":
@@ -247,12 +252,15 @@ class ArtifactAPISimulator:
             return _error(404, "not_found", "The requested resource was not found.")
         return _Response(200, {"data": self._as_json(artifact_id)})
 
-    def _versions(self, artifact_id):
+    def _versions(self, artifact_id, params):
+        """One page of the versions, newest first: `page_size` of them, 25 unless asked, 10 to 500."""
         artifact = self.artifacts.get(artifact_id)
         if artifact is None:
             return _error(404, "not_found", "The requested resource was not found.")
+        size = min(max(int(params.get("page_size", 25)), 10), 500)
+        start = (int(params.get("page", 1)) - 1) * size
         versions = [self._version_json(artifact_id, v) for v in reversed(artifact["versions"])]
-        return _Response(200, {"data": versions})
+        return _Response(200, {"data": versions[start : start + size]})
 
     def _download(self, artifact_id, version_id):
         artifact = self.artifacts.get(artifact_id)

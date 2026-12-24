@@ -77,6 +77,10 @@ class Pipedream(ConnectionNode):
         self.description = self._generate_description()
 
     @property
+    def to_dict_exclude_tracing_params(self) -> dict[str, bool]:
+        return super().to_dict_exclude_tracing_params | {"configurable_props": True}
+
+    @property
     def to_dict_exclude_params(self):
         parent_dict = super().to_dict_exclude_params.copy()
         parent_dict.update(
@@ -187,7 +191,7 @@ class Pipedream(ConnectionNode):
         ) and status not in SUCCESS_CODES:
             error_message = f"Pipedream API request failed with status code: {status}"
             logger.error(f"Tool {self.name} - {error_message}")
-            recoverable = response.status_code in RECOVERABLE_CODES
+            recoverable = status in RECOVERABLE_CODES
             raise ToolExecutionException(
                 f"{error_message} and response: {response.json().get('exports', {}).get('debug', {}).get('data')}",
                 recoverable=recoverable,

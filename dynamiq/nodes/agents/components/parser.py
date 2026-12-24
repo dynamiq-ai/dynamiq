@@ -24,9 +24,15 @@ _DECORATED_LABEL_RE = re.compile(
 )
 
 
+# Models trained on native tool calls can write a token of that format right after a tool's name, as in
+# "Action: search</arg_value>" or "Action: search<tool_call>". No tool name contains "<", so the name ends there.
+_TOKEN_AFTER_NAME_RE = re.compile(r"(?<=[\w-])<.*", re.DOTALL)
+
+
 def _action_name(text: str) -> str:
-    """The action named by the text between an ``Action:`` label and its ``Action Input:``: its first line."""
-    return text.strip().split("\n", 1)[0].strip()
+    """The action named by the text between an ``Action:`` label and its ``Action Input:``: its first line, without
+    a chat-template token written after the name."""
+    return _TOKEN_AFTER_NAME_RE.sub("", text.strip().split("\n", 1)[0]).strip()
 
 
 def normalize_default_labels(output: str, is_tool: Callable[[str], bool]) -> str:
@@ -186,7 +192,7 @@ def parse_default_action(output: str) -> tuple[str | None, str | None, dict | li
                 continue
 
             action_match = all_actions[-1]
-            action_name = action_match.group(1).strip()
+            action_name = _action_name(action_match.group(1))
 
             json_str_candidate = output[input_match.end() :].strip()
 

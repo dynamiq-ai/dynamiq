@@ -29,7 +29,7 @@ def create_claude_llm(model):
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize("model", ["claude-sonnet-4-5", "claude-opus-4-5", "claude-opus-4-6"])
+@pytest.mark.parametrize("model", ["claude-sonnet-4-6", "claude-opus-4-5", "claude-opus-4-6"])
 def test_anthropic_llm_with_base64_pdf_file(model):
     """Test Anthropic LLM with base64 PDF file input."""
     pdf_bytes = BytesIO()
@@ -67,7 +67,7 @@ def test_anthropic_llm_with_base64_pdf_file(model):
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize("model", ["claude-sonnet-4-5", "claude-opus-4-5", "claude-opus-4-6"])
+@pytest.mark.parametrize("model", ["claude-sonnet-4-6", "claude-opus-4-5", "claude-opus-4-6"])
 def test_anthropic_llm_with_base64_pdf_image(model):
     """Test Anthropic LLM with base64 PDF file input."""
     pdf_bytes = BytesIO()
