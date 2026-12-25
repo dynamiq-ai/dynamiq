@@ -285,6 +285,39 @@ def test_elevenlabs_diarized_transcription(requests_mock):
     assert call.last_request.headers["xi-api-key"] == "xi-key"
 
 
+def test_elevenlabs_keeps_languages_without_spaces_unspaced(requests_mock):
+    # Japanese has no spacing tokens between its words; the English name in it still does.
+    tokens = [
+        ("こん", "word", "speaker_0"),
+        ("にちは。", "word", "speaker_0"),
+        ("Dynamiq", "word", "speaker_1"),
+        (" ", "spacing", "speaker_1"),
+        ("Nexus", "word", "speaker_1"),
+        ("で", "word", "speaker_1"),
+        ("す。", "word", "speaker_1"),
+        ("(笑い)", "audio_event", "speaker_1"),
+        (" ", "spacing", "speaker_1"),
+        ("はい。", "word", "speaker_1"),
+    ]
+    response = {
+        "language_code": "ja",
+        "text": "こんにちは。Dynamiq Nexusです。(笑い) はい。",
+        "words": [
+            {"text": text, "type": kind, "start": float(index), "end": index + 0.5, "speaker_id": speaker}
+            for index, (text, kind, speaker) in enumerate(tokens)
+        ],
+    }
+    requests_mock.post("https://api.elevenlabs.io/v1/speech-to-text", json=response)
+    node = SpeechToText(connection=connections.ElevenLabs(api_key="xi-key"), diarize=True, is_optimized_for_agents=True)
+
+    output = run_node(node, {"audio": b"abc"})
+
+    assert [segment["text"] for segment in output["segments"]] == ["こんにちは。", "Dynamiq Nexusです。 (笑い) はい。"]
+    assert [(segment["start"], segment["end"]) for segment in output["segments"]] == [(0.0, 1.5), (2.0, 9.5)]
+    assert output["content"] == "Speaker 0: こんにちは。\nSpeaker 1: Dynamiq Nexusです。 (笑い) はい。"
+    assert [word["word"] for word in output["words"]] == [text for text, kind, _ in tokens if kind != "spacing"]
+
+
 def test_elevenlabs_api_base_accepts_legacy_endpoint_urls():
     assert elevenlabs_api_base("https://api.elevenlabs.io/v1/") == "https://api.elevenlabs.io/v1"
     assert elevenlabs_api_base("https://api.elevenlabs.io/v1/text-to-speech/") == "https://api.elevenlabs.io/v1"
