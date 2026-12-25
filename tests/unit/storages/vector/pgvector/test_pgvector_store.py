@@ -119,6 +119,31 @@ def test_retrieval_quotes_content_and_embedding_keys(monkeypatch, retrieve):
     assert embedding_key not in sql.replace('""', "")
 
 
+@pytest.mark.parametrize("query", [None, "word"], ids=["dense", "hybrid"])
+@pytest.mark.parametrize(
+    "method, metric, expression",
+    [
+        (PGVectorIndexMethod.EXACT, PGVectorVectorFunction.L1_DISTANCE, 'l1_distance("vec", '),
+        (PGVectorIndexMethod.EXACT, PGVectorVectorFunction.L2_DISTANCE, 'l2_distance("vec", '),
+        (PGVectorIndexMethod.HNSW, PGVectorVectorFunction.L1_DISTANCE, '"vec" <+> '),
+        (PGVectorIndexMethod.HNSW, PGVectorVectorFunction.L2_DISTANCE, '"vec" <-> '),
+        (PGVectorIndexMethod.IVFFLAT, PGVectorVectorFunction.L2_DISTANCE, '"vec" <-> '),
+    ],
+)
+def test_exact_distance_search_avoids_approximate_indexes(monkeypatch, method, metric, expression, query):
+    store, cursor = _store_capturing_sql(monkeypatch, vector_function=metric, index_method=method)
+
+    PGVectorDocumentRetriever(vector_store=store).run(
+        query_embedding=[0.25, 0.5],
+        query=query,
+        embedding_key="vec",
+        filters={"field": "topic", "operator": "==", "value": "x"},
+    )
+
+    sql = cursor.execute.call_args.args[0].as_string(None)
+    assert expression + "'[0.25,0.5]'" in sql
+
+
 def test_embedding_retrieval_renders_query_embedding_as_literal(monkeypatch):
     store, cursor = _store_capturing_sql(monkeypatch)
 
