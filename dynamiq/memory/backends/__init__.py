@@ -4,6 +4,7 @@ from dynamiq.utils.lazy_imports import lazy_exports
 
 if TYPE_CHECKING:
     from .base import MemoryBackend
+    from .claude_mem import ClaudeMem
     from .dynamiq import Dynamiq
     from .dynamo_db import DynamoDB
     from .in_memory import InMemory
@@ -15,6 +16,7 @@ if TYPE_CHECKING:
 
 _LAZY_EXPORTS = {
     "MemoryBackend": ".base",
+    "ClaudeMem": ".claude_mem",
     "DynamoDB": ".dynamo_db",
     "InMemory": ".in_memory",
     "Dynamiq": ".dynamiq",
@@ -29,6 +31,7 @@ lazy_exports(__name__, _LAZY_EXPORTS, globals())
 
 __all__ = [
     "MemoryBackend",
+    "ClaudeMem",
     "DynamoDB",
     "InMemory",
     "Dynamiq",
