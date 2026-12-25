@@ -76,6 +76,14 @@ VECTOR_FUNCTION_TO_SCORE_DEFINITION = {
     PGVectorVectorFunction.L1_DISTANCE: "{embedding_key} <+> {query_embedding}",
 }
 
+# Ordering by <-> or <+> can use an approximate index created by another store.
+# The same distance functions called directly do not trigger an ANN index scan.
+_EXACT_SCORE_DEFINITIONS = {
+    **VECTOR_FUNCTION_TO_SCORE_DEFINITION,
+    PGVectorVectorFunction.L2_DISTANCE: "l2_distance({embedding_key}, {query_embedding})",
+    PGVectorVectorFunction.L1_DISTANCE: "l1_distance({embedding_key}, {query_embedding})",
+}
+
 DEFAULT_TABLE_NAME = "default"
 DEFAULT_SCHEMA_NAME = "public"
 DEFAULT_LANGUAGE = "english"
@@ -1220,10 +1228,12 @@ class PGVectorStore(BaseVectorStore, DryRunMixin):
                 raise ValueError(f"query_embedding must contain only numbers, got {type(el).__name__}")
         return SQLLiteral(f"[{','.join(repr(float(el)) for el in query_embedding)}]")
 
-    @staticmethod
-    def _score_definition(vector_function: str, embedding_key: str, query_embedding: SQLLiteral) -> SQL:
+    def _score_definition(self, vector_function: str, embedding_key: str, query_embedding: SQLLiteral) -> SQL:
         """Builds the similarity score expression with the embedding column quoted as an identifier."""
-        return SQL(VECTOR_FUNCTION_TO_SCORE_DEFINITION[vector_function]).format(
+        definitions = VECTOR_FUNCTION_TO_SCORE_DEFINITION
+        if self.index_method == PGVectorIndexMethod.EXACT:
+            definitions = _EXACT_SCORE_DEFINITIONS
+        return SQL(definitions[vector_function]).format(
             embedding_key=Identifier(embedding_key), query_embedding=query_embedding
         )
 
