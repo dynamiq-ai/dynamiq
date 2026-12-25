@@ -19,7 +19,7 @@ def speaker_label(speaker_id: str) -> str:
     return f"Speaker {raw}"
 
 
-def join_words(words: list[TranscriptWord]) -> str:
+def join_words(words: list[TranscriptWord], separator: str = " ") -> str:
     """Join word tokens into text, attaching punctuation tokens to the preceding word."""
     parts: list[str] = []
     for word in words:
@@ -27,10 +27,10 @@ def join_words(words: list[TranscriptWord]) -> str:
             parts[-1] += word.word
         else:
             parts.append(word.word)
-    return " ".join(parts).strip()
+    return separator.join(parts).strip()
 
 
-def segments_from_words(words: list[TranscriptWord]) -> list[TranscriptSegment]:
+def segments_from_words(words: list[TranscriptWord], separator: str = " ") -> list[TranscriptSegment]:
     """Rebuild segments from word-level output by grouping consecutive words of one speaker."""
     groups: list[list[TranscriptWord]] = []
     for word in words:
@@ -41,7 +41,7 @@ def segments_from_words(words: list[TranscriptWord]) -> list[TranscriptSegment]:
     return [
         TranscriptSegment(
             id=str(index),
-            text=join_words(group),
+            text=join_words(group, separator),
             start=group[0].start,
             end=group[-1].end,
             speaker=group[0].speaker,

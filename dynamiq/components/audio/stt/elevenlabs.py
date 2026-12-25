@@ -1,7 +1,7 @@
 from typing import Any
 
 from dynamiq.components.audio.stt.base import BaseSTTAdapter, STTCapabilities, TranscriptionRequest
-from dynamiq.components.audio.stt.normalize import build_transcript, optional_str
+from dynamiq.components.audio.stt.normalize import build_transcript, optional_str, segments_from_words
 from dynamiq.components.audio.utils import format_param_value, raise_for_status, resolve_http_client
 from dynamiq.types.audio import TimestampGranularity, Transcript, TranscriptWord
 
@@ -52,10 +52,17 @@ class ElevenLabsSTTAdapter(BaseSTTAdapter):
     @staticmethod
     def normalize(data: dict[str, Any], request: TranscriptionRequest) -> Transcript:
         words: list[TranscriptWord] = []
+        # The same words with the spacing that follows each one: languages such as Japanese have none.
+        spaced_words: list[TranscriptWord] = []
         for word in data.get("words") or []:
             kind = word.get("type") or "word"
             if kind == "spacing":
+                if spaced_words:
+                    spaced_words[-1].word += word.get("text") or " "
                 continue
+            next_to_event = spaced_words and "audio_event" in (kind, spaced_words[-1].type)
+            if next_to_event and not spaced_words[-1].word[-1:].isspace():
+                spaced_words[-1].word += " "
             words.append(
                 TranscriptWord(
                     word=word.get("text") or "",
@@ -65,8 +72,10 @@ class ElevenLabsSTTAdapter(BaseSTTAdapter):
                     type="audio_event" if kind == "audio_event" else "word",
                 )
             )
+            spaced_words.append(words[-1].model_copy())
         return build_transcript(
             content=data.get("text") or "",
+            segments=segments_from_words(spaced_words, separator=""),
             words=words,
             language=data.get("language_code") or request.language,
             raw=data,
