@@ -3,7 +3,7 @@ from threading import Lock
 
 import ply.yacc
 from jsonpath_ng import JSONPath
-from jsonpath_ng.exceptions import JsonPathParserError
+from jsonpath_ng.exceptions import JsonPathLexerError, JsonPathParserError
 from jsonpath_ng.lexer import JsonPathLexer
 from jsonpath_ng.parser import IteratorToTokenStream, JsonPathParser
 from jsonpath_ng.parser import logger as jsonpath_ng_logger
@@ -71,7 +71,7 @@ def is_jsonpath(path: str) -> bool:
     try:
         parse(path)
         return True
-    except JsonPathParserError:
+    except (JsonPathLexerError, JsonPathParserError):
         return False
 
 
@@ -204,7 +204,16 @@ def mapper(
             if any(_is_rooted(candidate, expression_prefixes) for candidate in candidates):
                 new_json[key] = _coalesce(json, candidates, expression_prefixes)
                 continue
-        if not is_jsonpath(path):
+        try:
+            parse(path)
+        except JsonPathLexerError as e:
+            # A character JSONPath does not know, such as an apostrophe, makes the value plain text. After a root it
+            # is a typo in a path, which must fail rather than reach the node as its input.
+            if _is_rooted(path, expression_prefixes):
+                raise ValueError(f"Error in jsonpath during parsing `{path}`: {e}")
+            new_json[key] = path
+            continue
+        except JsonPathParserError:
             new_json[key] = path
             continue
         try:
