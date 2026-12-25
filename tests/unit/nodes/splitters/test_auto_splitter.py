@@ -216,6 +216,24 @@ def test_auto_splitter_routes_json_by_extension():
         json.loads(chunk.content)
 
 
+def test_auto_splitter_keeps_parent_keys_in_json_chunks():
+    environments = {
+        name: {f"option_{i}": f"{name} value {i}" for i in range(80)} for name in ("development", "production")
+    }
+    splitter = AutoSplitter()
+    splitter.init_components()
+    document = Document(content=json.dumps({"environments": environments}), metadata={"file_path": "settings.json"})
+
+    chunks = splitter.execute(splitter.input_schema(documents=[document]))["documents"]
+
+    merged = {"development": {}, "production": {}}
+    for chunk in chunks:
+        assert len(chunk.content) <= 2000
+        [(name, options)] = json.loads(chunk.content)["environments"].items()
+        merged[name].update(options)
+    assert merged == environments
+
+
 def test_auto_splitter_routes_code_by_extension_and_infers_language():
     splitter = AutoSplitter(chunk_size=80, chunk_overlap=0)
     splitter.init_components()
