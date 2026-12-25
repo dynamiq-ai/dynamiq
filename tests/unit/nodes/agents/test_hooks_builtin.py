@@ -293,6 +293,10 @@ def test_transform_validation():
         TransformHook(input_transformer={"path": "$.a"})
     with pytest.raises(ValidationError, match="not a valid JSONPath"):
         TransformHook(output_transformer={"selector": {"c": "$.[["}})
+    with pytest.raises(ValidationError, match="not a valid JSONPath"):
+        TransformHook(output_transformer={"selector": {"c": "$.a/b"}})
+    with pytest.raises(ValidationError, match="not a valid JSONPath"):
+        TransformHook(output_transformer={"path": "$.a/b"})
 
 
 class FakeDetector(PromptInjectionHook):

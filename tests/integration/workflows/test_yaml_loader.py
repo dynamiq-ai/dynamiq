@@ -573,12 +573,13 @@ def test_apply_resolved_mixed_with_and_without_value_path():
     assert data["nodes"][NODE_1]["user_id"] == EXTERNAL_USER_ID
 
 
-def test_apply_resolved_value_path_invalid_jsonpath_raises():
+@pytest.mark.parametrize("value_path", ["$[invalid jsonpath", "$.account/id"])
+def test_apply_resolved_value_path_invalid_jsonpath_raises(value_path):
     """Verify invalid JSONPath in value_path raises WorkflowYAMLLoaderException, not ValueError."""
     data = {
         "nodes": {
             NODE_1: {
-                "field": {"$type": "requirement", "$id": REQ_1, "value_path": "$[invalid jsonpath"},
+                "field": {"$type": "requirement", "$id": REQ_1, "value_path": value_path},
             }
         }
     }
