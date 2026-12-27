@@ -9,6 +9,7 @@ from typing_extensions import Annotated
 
 from dynamiq.memory.backends.base import MemoryBackend
 from dynamiq.prompts import Message
+from dynamiq.utils.logger import logger
 
 
 class SQLiteError(Exception):
@@ -162,6 +163,21 @@ class SQLite(MemoryBackend):
         except sqlite3.Error as e:
             raise SQLiteError(f"Error adding message to database: {e}") from e
 
+    @staticmethod
+    def _parse_metadata(raw_metadata: str | None) -> dict:
+        """Parses a JSON metadata string, falling back to an empty dict on invalid data."""
+        if not raw_metadata:
+            return {}
+        try:
+            parsed = json.loads(raw_metadata)
+        except (json.JSONDecodeError, TypeError):
+            logger.warning("Failed to parse SQLite message metadata; falling back to empty dict.")
+            return {}
+        if not isinstance(parsed, dict):
+            logger.warning("SQLite message metadata is not a JSON object; falling back to empty dict.")
+            return {}
+        return parsed
+
     def get_all(self, limit: int | None = None) -> list[Message]:
         """Retrieves all messages from the SQLite database.
 
@@ -190,7 +206,7 @@ class SQLite(MemoryBackend):
             if reverse:
                 # Fetched newest-first to apply the limit; hand back oldest-first.
                 rows = rows[::-1]
-            return [Message(role=row[1], content=row[2], metadata=json.loads(row[3] or "{}")) for row in rows]
+            return [Message(role=row[1], content=row[2], metadata=self._parse_metadata(row[3])) for row in rows]
 
         except sqlite3.Error as e:
             raise SQLiteError(f"Error retrieving messages from database: {e}") from e
@@ -265,7 +281,7 @@ class SQLite(MemoryBackend):
                 cursor.execute(query_str, params)
                 rows = cursor.fetchall()
 
-            return [Message(role=row[1], content=row[2], metadata=json.loads(row[3] or "{}")) for row in rows]
+            return [Message(role=row[1], content=row[2], metadata=self._parse_metadata(row[3])) for row in rows]
 
         except sqlite3.Error as e:
             raise SQLiteError(f"Error searching in database: {e}") from e
