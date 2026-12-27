@@ -738,10 +738,14 @@ class BaseLLM(ConnectionNode):
         Returns:
             dict: A dictionary containing the generated content and tool calls if present.
         """
-        message = response.choices[0].message
+        choices = getattr(response, "choices", None)
+        if not choices:
+            raise ValueError(f"Model '{self.model}' returned a completion response with no choices.")
+        choice = choices[0]
+        message = choice.message
         content = message.content
         # A blocked reply keeps raising below, so agents stop and the fallback LLM runs.
-        if not content and response.choices[0].finish_reason != "content_filter":
+        if not content and choice.finish_reason != "content_filter":
             refusal = getattr(message, "refusal", None)
             if isinstance(refusal, str) and refusal:
                 content = refusal
@@ -751,27 +755,29 @@ class BaseLLM(ConnectionNode):
             for tc in tool_calls:
                 call = tc.model_dump()
                 raw_args = call["function"]["arguments"]
-                try:
-                    call["function"]["arguments"] = json.loads(raw_args, strict=False)
-                except json.JSONDecodeError as e:
-                    logger.warning(
-                        "Failed to parse tool_call arguments as JSON for function %s: %s. ",
-                        call["function"].get("name"), e,
-                    )
-                    call["function"]["arguments"] = raw_args
+                if isinstance(raw_args, (str, bytes, bytearray)):
+                    try:
+                        call["function"]["arguments"] = json.loads(raw_args, strict=False)
+                    except json.JSONDecodeError as e:
+                        logger.warning(
+                            "Failed to parse tool_call arguments as JSON for function %s: %s. ",
+                            call["function"].get("name"),
+                            e,
+                        )
+                        call["function"]["arguments"] = raw_args
                 tool_calls_parsed.append(call)
             result["tool_calls"] = tool_calls_parsed
 
         # Only when the reply was cut off at max_tokens, so every other output keeps its shape. A caller
         # must not act on a tool call cut short: its arguments may still parse as valid but partial JSON.
-        if response.choices[0].finish_reason == "length":
+        if choice.finish_reason == "length":
             result["finish_reason"] = "length"
 
         usage_data = self.get_usage_data(model=self.model, completion=response).model_dump()
         self.run_on_node_execute_run(callbacks=config.callbacks, usage_data=usage_data, **kwargs)
 
         # A blocked reply otherwise looks like an empty answer, which agents retry until max_loops.
-        if response.choices[0].finish_reason == "content_filter" and not content and not result.get("tool_calls"):
+        if choice.finish_reason == "content_filter" and not content and not result.get("tool_calls"):
             raise LLMContentFilteredError(
                 f"Model '{self.model}' returned no output because the provider's content filter blocked "
                 "the response. Review the system prompt and input for content the provider rejects."
