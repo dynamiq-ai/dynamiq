@@ -623,7 +623,7 @@ class JinaSearchTool(ConnectionNode):
     def _format_search_results(self, results: dict[str, Any], include_full: bool) -> str:
         """Format the search results into a readable string format."""
         formatted_results = []
-        data = results.get("data", [])
+        data = results.get("data") or []
         for idx, result in enumerate(data, start=1):
             title = result.get("title") or result.get("url") or f"Result {idx}"
             formatted_results.append(f"### Result {idx}: {title}")
@@ -651,10 +651,11 @@ class JinaSearchTool(ConnectionNode):
     def _format_search_response(
         self, search_result: dict, request_body: dict, headers: dict, include_full: bool
     ) -> dict[str, Any]:
+        data = search_result.get("data") or []
         formatted_results = self._format_search_results(search_result, include_full)
         sources_with_url = [
             f"[{result.get('title') or result.get('url')}]({result.get('url')})"
-            for result in search_result.get("data", [])
+            for result in data
             if result.get("url")
         ]
 
@@ -669,8 +670,8 @@ class JinaSearchTool(ConnectionNode):
             result = "\n".join(result_sections).strip()
         else:
             images = {}
-            for d in search_result.get("data", []):
-                images.update(d.get("images", {}))
+            for d in data:
+                images.update(d.get("images") or {})
             result = {
                 "result": formatted_results,
                 "sources_with_url": sources_with_url,
