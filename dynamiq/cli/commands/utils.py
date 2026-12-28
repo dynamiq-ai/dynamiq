@@ -18,6 +18,7 @@ from .org import org
 from .project import project
 from .resource_profiles import profile
 from .service import service
+from .site import site
 from .skill import skill
 from .trigger import trigger
 from .voice import voice
@@ -72,6 +73,8 @@ cli.add_command(app, name="app")
 cli.add_command(app, name="apps")
 cli.add_command(trigger, name="trigger")
 cli.add_command(trigger, name="triggers")
+cli.add_command(site, name="site")
+cli.add_command(site, name="sites")
 cli.add_command(config)
 cli.add_command(whoami)
 

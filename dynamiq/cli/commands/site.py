@@ -1,0 +1,503 @@
+"""`dynamiq site`: push the code of a site, publish it and watch it.
+
+Every command takes --json, which prints the API's data on stdout and nothing else there; what a
+person reads while a command waits goes to stderr. A command that fails exits with 1.
+"""
+
+import json
+import time
+import webbrowser
+from collections.abc import Callable
+from typing import Any
+from urllib.parse import urlsplit, urlunsplit
+
+import click
+import requests
+
+from dynamiq.cli.client import ApiClient, ok
+from dynamiq.cli.commands.context import with_api_and_settings
+from dynamiq.cli.commands.workflow import require_project
+from dynamiq.cli.config import Settings
+from dynamiq.cli.sites.link import MANIFEST_FILE, find_root, read_site_id, resolve_site_id, write_link
+from dynamiq.cli.sites.source import SourceError, pack
+
+site = click.Group(name="site", help="Build, publish and watch sites.")
+
+POLL_SECONDS = 2.0
+BUILD_TIMEOUT_SECONDS = 20 * 60
+PUBLISH_TIMEOUT_SECONDS = 20 * 60
+UPLOAD_TIMEOUT_SECONDS = 10 * 60
+PAGE_SIZE = 100
+# How long `logs` waits for another line before it stops, when it doesn't follow.
+LOG_IDLE_SECONDS = 3.0
+LOG_TAIL_LINES = 60
+
+VERSION_ENDED = ("ready", "failed")
+DEPLOYMENT_ENDED = ("succeeded", "failed", "canceled")
+
+site_option = click.option(
+    "--site",
+    "site_id",
+    envvar="DYNAMIQ_SITE_ID",
+    help="The site to act on. Defaults to the one this folder is linked to.",
+)
+json_option = click.option("--json", "as_json", is_flag=True, help="Print the result as JSON.")
+
+
+class ApiError(click.ClickException):
+    """A refusal of the API, with its code, so --json can print it."""
+
+    def __init__(self, response, doing: str) -> None:
+        body = _body(response)
+        error = body.get("error") if isinstance(body.get("error"), dict) else {}
+        self.code = error.get("code")
+        self.status = response.status_code
+        message = error.get("message") or response.text.strip()[:500] or f"HTTP {response.status_code}"
+        super().__init__(f"Could not {doing}: {message}")
+
+
+def _body(response) -> dict[str, Any]:
+    try:
+        body = response.json()
+    except ValueError:
+        return {}
+    return body if isinstance(body, dict) else {}
+
+
+def _data(response, doing: str) -> Any:
+    if not ok(response):
+        raise ApiError(response, doing)
+    return _body(response).get("data")
+
+
+def _say(message: str) -> None:
+    click.echo(message, err=True)
+
+
+def _print(as_json: bool, data: Any, human: Callable[[Any], None]) -> None:
+    if as_json:
+        click.echo(json.dumps(data, indent=2, ensure_ascii=False))
+    else:
+        human(data)
+
+
+def _site_id(site_id: str | None) -> str:
+    return resolve_site_id(site_id, find_root())
+
+
+def _dashboard_url(settings: Settings, path: str) -> str | None:
+    """The dashboard's address for `path`, when the API's address follows the "api." pattern."""
+    parts = urlsplit(settings.api_host or "")
+    host = parts.hostname or ""
+    if not host.startswith("api."):
+        return None
+    netloc = "app." + parts.netloc.removeprefix("api.")
+    return urlunsplit((parts.scheme, netloc, path, "", ""))
+
+
+def _wait(api: ApiClient, path: str, ended: tuple[str, ...], timeout: float, doing: str) -> dict:
+    """Polls `path` until its status is one of `ended`, saying each new status on stderr."""
+    deadline = time.monotonic() + timeout
+    last = None
+    while True:
+        data = _data(api.get(path), doing)
+        status = data.get("status")
+        if status != last:
+            _say(f"  {status}")
+            last = status
+        if status in ended:
+            return data
+        if time.monotonic() > deadline:
+            raise click.ClickException(f"Gave up waiting after {int(timeout // 60)} minutes; it is still {status}.")
+        time.sleep(POLL_SECONDS)
+
+
+def _list(api: ApiClient, path: str, params: dict | None, doing: str, limit: int) -> list[dict]:
+    items: list[dict] = []
+    page = 1
+    while len(items) < limit:
+        batch = _data(api.get(path, params={**(params or {}), "page": page, "page_size": PAGE_SIZE}), doing) or []
+        items.extend(batch)
+        if len(batch) < PAGE_SIZE:
+            break
+        page += 1
+    return items[:limit]
+
+
+def _read_log(api: ApiClient, path: str, follow: bool) -> None:
+    """Prints a log as it comes. Without `follow` it stops once no line has come for a moment,
+    since the log of something that still runs never ends."""
+    try:
+        response = api.stream(path, timeout=None if follow else LOG_IDLE_SECONDS)
+    except requests.RequestException as exc:
+        raise click.ClickException(f"Could not read the log: {exc}") from exc
+    if not ok(response):
+        raise ApiError(response, "read the log")
+    try:
+        for line in response.iter_lines(decode_unicode=True):
+            click.echo(line)
+    except requests.ConnectionError:
+        if follow:
+            raise click.ClickException("The log stopped: the connection was lost.")
+    finally:
+        response.close()
+
+
+def _log_tail(api: ApiClient, path: str) -> str:
+    try:
+        response = api.stream(path, timeout=LOG_IDLE_SECONDS)
+        if not ok(response):
+            return ""
+        lines: list[str] = []
+        try:
+            for line in response.iter_lines(decode_unicode=True):
+                lines.append(line)
+        except requests.ConnectionError:
+            pass
+        finally:
+            response.close()
+        return "\n".join(lines[-LOG_TAIL_LINES:])
+    except requests.RequestException:
+        return ""
+
+
+@site.command("list")
+@json_option
+@with_api_and_settings
+def list_sites(*, api: ApiClient, settings: Settings, as_json: bool):
+    """List the sites of the current project."""
+    sites = _data(api.get("/v1/sites", params={"project_id": require_project(settings)}), "list the sites") or []
+
+    def human(items):
+        if not items:
+            _say("The project has no sites.")
+        for s in items:
+            live = s.get("live_version") or {}
+            click.echo(f"{s['id']}  {s['name']}  {s['status']}  v{live.get('version', '-')}  {s['url']}")
+
+    _print(as_json, sites, human)
+
+
+@site.command("create")
+@click.option("--name", required=True, help="The site's name, shown in the dashboard.")
+@json_option
+@with_api_and_settings
+def create_site(*, api: ApiClient, settings: Settings, name: str, as_json: bool):
+    """Create a site in the current project and link this folder to it."""
+    root = find_root()
+    linked = read_site_id(root)
+    if linked:
+        raise click.ClickException(
+            f"This folder is linked to site {linked} already. Link it to another with `dynamiq site link`."
+        )
+    data = _data(api.post("/v1/sites", json={"project_id": require_project(settings), "name": name}), "create the site")
+    path = write_link(root, data["id"])
+
+    def human(s):
+        click.echo(f"Created site {s['name']} ({s['id']}), linked in {path}.")
+        click.echo(f"It will open at {s['url']} once you publish a version.")
+
+    _print(as_json, data, human)
+
+
+@site.command("link")
+@click.argument("site_id")
+@json_option
+@with_api_and_settings
+def link_site(*, api: ApiClient, settings: Settings, site_id: str, as_json: bool):
+    """Link this folder to a site that exists."""
+    data = _data(api.get(f"/v1/sites/{site_id}"), f"read site {site_id}")
+    path = write_link(find_root(), data["id"])
+    _print(as_json, data, lambda s: click.echo(f"Linked to site {s['name']} ({s['id']}) in {path}."))
+
+
+@site.command("push")
+@site_option
+@click.option("--no-wait", is_flag=True, help="Return once the code is uploaded, without waiting for the build.")
+@json_option
+@with_api_and_settings
+def push_site(*, api: ApiClient, settings: Settings, site_id: str | None, no_wait: bool, as_json: bool):
+    """Upload the code of this folder as a new version, and wait for it to build.
+
+    What goes in is what git would commit. .git and node_modules folders and .env files never do.
+    """
+    root = find_root()
+    site_id = resolve_site_id(site_id, root)
+    if not (root / MANIFEST_FILE).is_file():
+        raise click.ClickException(f"There is no {MANIFEST_FILE} in {root}.")
+
+    try:
+        source = pack(root)
+    except SourceError as exc:
+        raise click.ClickException(str(exc)) from exc
+    try:
+        if source.links:
+            shown = ", ".join(source.links[:5])
+            _say(f"Left out {len(source.links)} symbolic links, which a site's code can't hold: {shown}")
+        _say(f"Uploading {len(source.files)} files ({max(1, source.size >> 10)} KB) from {root}")
+        with open(source.path, "rb") as handle:
+            response = api.post(
+                f"/v1/sites/{site_id}/versions",
+                files={"source": ("site.tar.gz", handle, "application/gzip")},
+                timeout=UPLOAD_TIMEOUT_SECONDS,
+            )
+        version = _data(response, "upload the code")
+    finally:
+        source.path.unlink(missing_ok=True)
+
+    _say(f"Version {version['version']} ({version['id']})")
+    if not no_wait:
+        _say("Checking and building:")
+        version = _wait(
+            api, f"/v1/site-versions/{version['id']}", VERSION_ENDED, BUILD_TIMEOUT_SECONDS, "follow the build"
+        )
+        if version["status"] == "failed":
+            tail = _log_tail(api, f"/v1/site-versions/{version['id']}/logs")
+            if tail:
+                _say(tail)
+            if as_json:
+                click.echo(json.dumps(version, indent=2, ensure_ascii=False))
+            raise click.ClickException(f"Version {version['version']} failed: {version.get('error') or 'see the log'}")
+
+    def human(v):
+        if v["status"] == "ready":
+            click.echo(f"Version {v['version']} is ready. Publish it with `dynamiq site publish`.")
+        else:
+            click.echo(f"Version {v['version']} is {v['status']}. Follow it with `dynamiq site versions`.")
+
+    _print(as_json, version, human)
+
+
+def _find_version(api: ApiClient, site_id: str, number: int | None) -> dict:
+    versions = _list(api, f"/v1/sites/{site_id}/versions", None, "list the versions", limit=10_000)
+    if number is None:
+        ready = [v for v in versions if v.get("status") == "ready"]
+        if not ready:
+            raise click.ClickException("The site has no built version. Push one with `dynamiq site push`.")
+        return ready[0]
+    for v in versions:
+        if v.get("version") == number:
+            if v.get("status") != "ready":
+                raise click.ClickException(f"Version {number} is {v.get('status')}, so it can't be published.")
+            return v
+    raise click.ClickException(f"The site has no version {number}.")
+
+
+def _waiting_for_a_person(api: ApiClient, site_id: str) -> list[str]:
+    """What has to be done in the dashboard before the site's calls work, one line each."""
+    connectors = _data(api.get(f"/v1/sites/{site_id}/connectors"), "read the connectors") or []
+    lines = []
+    for c in connectors:
+        name = (c.get("connector") or {}).get("name") or (c.get("connector") or {}).get("slug")
+        account = c.get("account")
+        if not account:
+            lines.append(f"{name}: no account is connected.")
+        elif account.get("status") != "active":
+            lines.append(f"{name}: the account is {account.get('status')}; reconnect it.")
+        pending = [t["name"] for t in c.get("tools") or [] if not t.get("confirmed_at")]
+        if pending:
+            lines.append(f"{name}: nobody has confirmed {', '.join(pending)}.")
+    return lines
+
+
+@site.command("publish")
+@site_option
+@click.option(
+    "--version", "number", type=int, default=None, help="The version to publish. Defaults to the newest built one."
+)
+@click.option(
+    "--yes",
+    is_flag=True,
+    help="Don't ask before running SQL files that warn, or before an undo the database has moved past.",
+)
+@json_option
+@with_api_and_settings
+def publish_site(
+    *, api: ApiClient, settings: Settings, site_id: str | None, number: int | None, yes: bool, as_json: bool
+):
+    """Put a version live and wait until visitors get it.
+
+    Publishing an earlier version undoes a bad one. The database stays as it is: SQL files never
+    run backwards.
+    """
+    site_id = _site_id(site_id)
+    found = _find_version(api, site_id, number)
+    version = _data(api.get(f"/v1/site-versions/{found['id']}"), "read the version")
+
+    pending = [m for m in version.get("migrations") or [] if not m.get("applied")]
+    warned = False
+    for m in pending:
+        _say(f"Runs {m['name']}")
+        for warning in m.get("warnings") or []:
+            _say(f"  warning: {warning}")
+            warned = True
+    if warned and not yes:
+        _confirm("Publish anyway?")
+
+    response = api.post(f"/v1/site-versions/{version['id']}/publish", json={"confirm": yes})
+    refusal = None if ok(response) else ApiError(response, "publish")
+    if refusal and refusal.code == "confirmation_required":
+        _say(refusal.message.removeprefix("Could not publish: "))
+        _confirm("Publish anyway?")
+        response = api.post(f"/v1/site-versions/{version['id']}/publish", json={"confirm": True})
+    deployment = _data(response, f"publish version {version['version']}")
+
+    _say(f"Publishing version {version['version']} ({deployment['id']}):")
+    deployment = _wait(
+        api, f"/v1/site-deployments/{deployment['id']}", DEPLOYMENT_ENDED, PUBLISH_TIMEOUT_SECONDS, "follow the publish"
+    )
+    if deployment["status"] != "succeeded":
+        tail = _log_tail(api, f"/v1/site-deployments/{deployment['id']}/logs")
+        if tail:
+            _say(tail)
+        if as_json:
+            click.echo(json.dumps(deployment, indent=2, ensure_ascii=False))
+        raise click.ClickException(
+            f"Version {version['version']} was not published: {deployment.get('error') or deployment['status']}. "
+            "The live version stays as it was."
+        )
+
+    data = _data(api.get(f"/v1/sites/{site_id}"), "read the site")
+    todo = _waiting_for_a_person(api, site_id)
+
+    def human(s):
+        click.echo(f"Version {version['version']} is live at {s['url']}")
+        _print_todo(settings, site_id, todo)
+
+    _print(as_json, {"deployment": deployment, "site": data, "waiting_for_a_person": todo}, lambda d: human(d["site"]))
+
+
+def _confirm(question: str) -> None:
+    if not click.get_text_stream("stdin").isatty():
+        raise click.ClickException("This needs a yes. Run it again with --yes once you're sure.")
+    if not click.confirm(question, err=True):
+        raise click.Abort()
+
+
+def _print_todo(settings: Settings, site_id: str, todo: list[str]) -> None:
+    if not todo:
+        return
+    click.echo("Waiting for a person in the dashboard:")
+    for line in todo:
+        click.echo(f"  {line}")
+    url = _dashboard_url(settings, f"/sites/{site_id}")
+    click.echo(f"  {url}" if url else "  Open the site's page in the dashboard.")
+
+
+@site.command("status")
+@site_option
+@json_option
+@with_api_and_settings
+def site_status(*, api: ApiClient, settings: Settings, site_id: str | None, as_json: bool):
+    """Show the site's address, live version, problems and what waits for a person."""
+    site_id = _site_id(site_id)
+    data = _data(api.get(f"/v1/sites/{site_id}"), f"read site {site_id}")
+    deployments = _list(api, f"/v1/sites/{site_id}/deployments", None, "list the publishes", limit=1)
+    running = [d for d in deployments if d.get("status") not in DEPLOYMENT_ENDED]
+    todo = _waiting_for_a_person(api, site_id)
+
+    def human(s):
+        live = s.get("live_version")
+        click.echo(f"{s['name']} ({s['id']})")
+        click.echo(f"  {s['url']}")
+        click.echo(f"  {s['status']}, live version: {live['version'] if live else 'none'}")
+        for d in running:
+            click.echo(f"  Publishing version {d['site_version']['version']}: {d['status']}")
+        for p in s.get("problems") or []:
+            click.echo(f"  Problem: {p['message']}")
+        _print_todo(settings, site_id, todo)
+
+    _print(as_json, {**data, "publishing": running, "waiting_for_a_person": todo}, human)
+
+
+@site.command("versions")
+@site_option
+@click.option("--limit", type=int, default=20, show_default=True)
+@json_option
+@with_api_and_settings
+def list_versions(*, api: ApiClient, settings: Settings, site_id: str | None, limit: int, as_json: bool):
+    """List the site's versions, newest first."""
+    versions = _list(api, f"/v1/sites/{_site_id(site_id)}/versions", None, "list the versions", limit)
+
+    def human(items):
+        for v in items:
+            error = f"  {v['error']}" if v.get("error") else ""
+            click.echo(f"v{v['version']}  {v['status']}  {v['created_at']}  {v['id']}{error}")
+
+    _print(as_json, versions, human)
+
+
+@site.command("deployments")
+@site_option
+@click.option("--limit", type=int, default=20, show_default=True)
+@json_option
+@with_api_and_settings
+def list_deployments(*, api: ApiClient, settings: Settings, site_id: str | None, limit: int, as_json: bool):
+    """List the site's publishes, newest first."""
+    items = _list(api, f"/v1/sites/{_site_id(site_id)}/deployments", None, "list the publishes", limit)
+
+    def human(rows):
+        for d in rows:
+            error = f"  {d['error']}" if d.get("error") else ""
+            click.echo(f"v{d['site_version']['version']}  {d['status']}  {d['started_at']}  {d['id']}{error}")
+
+    _print(as_json, items, human)
+
+
+@site.command("logs")
+@site_option
+@click.option("--follow", "-f", is_flag=True, help="Keep printing new lines until stopped.")
+@click.option("--version", "number", type=int, default=None, help="Print the build log of this version instead.")
+@click.option("--deployment", "deployment_id", default=None, help="Print the log of this publish instead.")
+@with_api_and_settings
+def site_logs(
+    *,
+    api: ApiClient,
+    settings: Settings,
+    site_id: str | None,
+    follow: bool,
+    number: int | None,
+    deployment_id: str | None,
+):
+    """Print what the live site printed: its last 1000 lines."""
+    if number is not None and deployment_id:
+        raise click.UsageError("Pass --version or --deployment, not both.")
+    if deployment_id:
+        path = f"/v1/site-deployments/{deployment_id}/logs"
+    elif number is not None:
+        site_id = _site_id(site_id)
+        versions = _list(api, f"/v1/sites/{site_id}/versions", None, "list the versions", limit=10_000)
+        match = next((v for v in versions if v.get("version") == number), None)
+        if match is None:
+            raise click.ClickException(f"The site has no version {number}.")
+        path = f"/v1/site-versions/{match['id']}/logs"
+    else:
+        path = f"/v1/sites/{_site_id(site_id)}/logs"
+    _read_log(api, path, follow)
+
+
+@site.command("calls")
+@site_option
+@click.option("--limit", type=int, default=50, show_default=True)
+@json_option
+@with_api_and_settings
+def list_calls(*, api: ApiClient, settings: Settings, site_id: str | None, limit: int, as_json: bool):
+    """List the site's calls to connected services, newest first."""
+    calls = _list(api, f"/v1/sites/{_site_id(site_id)}/calls", None, "list the calls", limit)
+
+    def human(rows):
+        for c in rows:
+            error = f"  {c['error']}" if c.get("error") else ""
+            click.echo(f"{c['started_at']}  {c['connector_name']}/{c['tool']}  {c['status']}{error}")
+
+    _print(as_json, calls, human)
+
+
+@site.command("open")
+@site_option
+@with_api_and_settings
+def open_site(*, api: ApiClient, settings: Settings, site_id: str | None):
+    """Open the site in the browser."""
+    data = _data(api.get(f"/v1/sites/{_site_id(site_id)}"), "read the site")
+    click.echo(data["url"])
+    webbrowser.open(data["url"])
