@@ -12,10 +12,10 @@
 import { createHash, generateKeyPairSync, sign, verify } from "node:crypto";
 import { readFileSync } from "node:fs";
 import http from "node:http";
-import net from "node:net";
+import { pipeline } from "node:stream";
 
 const CONFIG_FILE = "/config/config.json";
-const SAMPLES = "/samples";
+const SAMPLES = "/project/samples";
 const SITE = { host: "site", port: 8080 };
 const TOKEN_TYPE = "site-identity+jwt";
 const IDENTITY_TTL = 60;
@@ -185,31 +185,56 @@ const edge = http.createServer((req, res) => {
   }
   const upstream = http.request({ ...SITE, method: req.method, path: req.url, headers: siteRequestHeaders(req, cfg) }, (r) => {
     res.writeHead(r.statusCode, r.statusMessage, siteResponseHeaders(r.headers));
-    r.pipe(res);
+    // Either side going away ends the other, as it does live: a stream the visitor closed stops at
+    // the site, and an answer the site broke off reaches the browser broken off.
+    pipeline(r, res, () => upstream.destroy());
   });
   upstream.on("error", () => {
     if (!res.headersSent) edgePage(res, 502, "The site is not answering. Its output above says why.");
     else res.destroy();
   });
-  req.pipe(upstream);
+  res.on("close", () => {
+    if (!res.writableFinished) upstream.destroy();
+  });
+  pipeline(req, upstream, () => {});
 });
 
+function writeHead(socket, status, message, headers) {
+  let head = `HTTP/1.1 ${status} ${message}\r\n`;
+  for (const [name, value] of Object.entries(headers)) {
+    for (const v of [].concat(value)) head += `${name}: ${v}\r\n`;
+  }
+  socket.write(head + "\r\n");
+}
+
+// A WebSocket handshake passes the same rules as any other request, both ways.
 edge.on("upgrade", (req, socket, head) => {
   const headers = siteRequestHeaders(req, config());
   headers.connection = "Upgrade";
   headers.upgrade = req.headers.upgrade;
-  const upstream = net.connect(SITE.port, SITE.host, () => {
-    upstream.write(`${req.method} ${req.url} HTTP/1.1\r\n`);
-    for (const [name, value] of Object.entries(headers)) {
-      for (const v of [].concat(value)) upstream.write(`${name}: ${v}\r\n`);
-    }
-    upstream.write("\r\n");
-    upstream.write(head);
-    upstream.pipe(socket);
-    socket.pipe(upstream);
+  const upstream = http.request({ ...SITE, method: req.method, path: req.url, headers });
+  upstream.on("upgrade", (r, siteSocket, siteHead) => {
+    writeHead(socket, 101, r.statusMessage || "Switching Protocols", siteResponseHeaders(r.headers));
+    if (siteHead.length) socket.write(siteHead);
+    if (head.length) siteSocket.write(head);
+    siteSocket.pipe(socket);
+    socket.pipe(siteSocket);
+    siteSocket.on("error", () => socket.destroy());
+    socket.on("error", () => siteSocket.destroy());
+    siteSocket.on("close", () => socket.destroy());
+    socket.on("close", () => siteSocket.destroy());
+  });
+  upstream.on("response", (r) => {
+    // The site refused the upgrade with an ordinary answer.
+    const kept = siteResponseHeaders(r.headers);
+    kept.connection = "close";
+    delete kept["transfer-encoding"];
+    writeHead(socket, r.statusCode, r.statusMessage, kept);
+    pipeline(r, socket, () => socket.destroy());
   });
   upstream.on("error", () => socket.destroy());
   socket.on("error", () => upstream.destroy());
+  upstream.end();
 });
 
 const STATUS = {
@@ -223,16 +248,32 @@ const STATUS = {
 const calls = new Map();
 const idempotent = new Map();
 
-function refuse(res, code, message, extra = {}) {
+// The codes that --fail gives before a call counts, as live finds them before it runs the call.
+const BEFORE_ADMISSION = new Set(["not_declared", "not_confirmed", "not_connected", "identity_expired", "identity_invalid"]);
+
+const FIRST_CALL = {
+  running: "The first call with this idempotency key is still running.",
+  succeeded: "The first call with this idempotency key succeeded.",
+  failed: "The first call with this idempotency key failed. Use a new key to try again.",
+  unknown: "Nobody can tell whether the first call with this idempotency key did what it should. Look it up at the service before you try again.",
+};
+
+// refuse answers as live does. status is set only for a call that ran, or for one that was made
+// before with the same idempotency key.
+function refuse(res, code, message, { url, status } = {}) {
   const headers = { "content-type": "application/json" };
   if (code === "limit_reached") headers["retry-after"] = "10";
   res.writeHead(STATUS[code] ?? 403, headers);
-  res.end(JSON.stringify({ error: { code, message, status: "refused", ...extra } }));
+  res.end(JSON.stringify({ error: { code, message, url, status } }));
 }
 
 function answer(res, data) {
   res.writeHead(200, { "content-type": "application/json" });
   res.end(JSON.stringify({ data }));
+}
+
+function forcedMessage(name, code) {
+  return `This call fails with "${code}" because dynamiq site dev was started with --fail ${name}=${code}.`;
 }
 
 function call(req, res, body) {
@@ -250,15 +291,8 @@ function call(req, res, body) {
     res.end(JSON.stringify({ error: { code: "malformed_body", message: "The body is not JSON." } }));
     return;
   }
-  const { connector_name: connector, tool } = payload;
+  const { connector_name: connector, tool } = payload ?? {};
   const name = `${connector}/${tool}`;
-  const declared = cfg.connectors?.[connector];
-  const max = declared?.tools?.[tool];
-  if (!connector || !tool || max === undefined) {
-    console.log(`gateway: ${name} refused: not declared`);
-    refuse(res, "not_declared", `The site's manifest does not declare the tool "${tool}" of "${connector}". Add it to dynamiq.site.yaml.`);
-    return;
-  }
   const identity = req.headers["dynamiq-identity"];
   if (identity) {
     const code = verifyIdentity(identity, cfg);
@@ -270,50 +304,60 @@ function call(req, res, body) {
       return;
     }
   }
-  const key = req.headers["idempotency-key"];
-  const hash = createHash("sha256").update(body).digest("hex");
-  if (key) {
-    const earlier = idempotent.get(key);
-    if (earlier && earlier.hash !== hash) {
-      console.log(`gateway: ${name} refused: duplicate_call`);
-      refuse(res, "duplicate_call", "A different call was made with this idempotency key.", { status: "unknown" });
-      return;
-    }
-    if (earlier) {
-      answer(res, earlier.data);
-      return;
-    }
+  const max = cfg.connectors?.[connector]?.tools?.[tool];
+  if (!connector || !tool || max === undefined) {
+    console.log(`gateway: ${name} refused: not_declared`);
+    refuse(res, "not_declared", `The site's manifest does not declare the tool "${tool}" of "${connector}". Add it to dynamiq.site.yaml.`);
+    return;
   }
   const forced = cfg.failures?.[name];
-  if (forced) {
+  if (forced && BEFORE_ADMISSION.has(forced)) {
     console.log(`gateway: ${name} refused: ${forced} (--fail)`);
-    refuse(res, forced, `This call fails with "${forced}" because dynamiq site dev was started with --fail ${name}=${forced}.`,
-      { url: forced === "not_confirmed" || forced === "not_connected" ? (cfg.dashboard_url ?? undefined) : undefined });
+    const fixable = forced === "not_confirmed" || forced === "not_connected";
+    refuse(res, forced, forcedMessage(name, forced), { url: fixable ? (cfg.dashboard_url ?? undefined) : undefined });
     return;
   }
   const now = Date.now();
   const recent = (calls.get(name) ?? []).filter((t) => now - t < 60_000);
-  if (recent.length >= max) {
-    console.log(`gateway: ${name} refused: limit_reached (${max} a minute)`);
-    refuse(res, "limit_reached", `The site called "${tool}" ${max} times in the last minute, its limit.`);
+  if (recent.length >= max || forced === "limit_reached") {
+    console.log(`gateway: ${name} refused: limit_reached (${forced ? "--fail" : `${max} a minute`})`);
+    refuse(res, "limit_reached", forced ? forcedMessage(name, forced) : `The site called "${tool}" ${max} times in the last minute, its limit.`);
+    return;
+  }
+  const key = req.headers["idempotency-key"];
+  const hash = createHash("sha256").update(body).digest("hex");
+  const first = key ? idempotent.get(key) : undefined;
+  if (first) {
+    // Live never answers a call twice: the second learns only what became of the first.
+    console.log(`gateway: ${name} refused: duplicate_call`);
+    refuse(res, "duplicate_call", first.hash === hash ? FIRST_CALL[first.status] : "The idempotency key was used for a different call.",
+      { status: first.status });
     return;
   }
   calls.set(name, [...recent, now]);
+  const record = { hash, status: "running" };
+  if (key) idempotent.set(key, record);
+  const fail = (code, message, status) => {
+    record.status = status;
+    console.log(`gateway: ${name} failed: ${message}`);
+    refuse(res, code, message, { status });
+  };
+  if (forced) {
+    fail(forced, forcedMessage(name, forced), "failed");
+    return;
+  }
   let data;
   try {
     data = JSON.parse(readFileSync(`${SAMPLES}/${connector}/${tool}.json`, "utf8"));
   } catch (err) {
-    const missing = err.code === "ENOENT";
-    console.log(`gateway: ${name} failed: ${missing ? "no sample" : "unreadable sample"}`);
-    refuse(res, "provider_error", missing
+    fail("provider_error", err.code === "ENOENT"
       ? `There is no sample answer for ${name}. Add samples/${connector}/${tool}.json with {"content": ..., "structured_content": ...}.`
-      : `samples/${connector}/${tool}.json is not valid JSON.`, { status: "failed" });
+      : `samples/${connector}/${tool}.json is not valid JSON.`, "failed");
     return;
   }
-  data = { content: data.content ?? null, structured_content: data.structured_content ?? null };
-  if (key) idempotent.set(key, { hash, data });
+  record.status = "succeeded";
   console.log(`gateway: ${name} answered from samples/${connector}/${tool}.json`);
-  answer(res, data);
+  answer(res, { content: data?.content ?? null, structured_content: data?.structured_content ?? null });
 }
 
 const gateway = http.createServer((req, res) => {

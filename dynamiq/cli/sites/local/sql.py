@@ -1,0 +1,230 @@
+"""What a publish refuses in an SQL file because Dynamiq runs all new files in one transaction.
+
+A port of the check in Dynamiq's server, so that `dynamiq site dev` refuses the same files. It
+reads statements by their words, the way Postgres splits them: a semicolon in a string, a quoted
+name, a comment, parentheses or the body of a function ends nothing.
+"""
+
+from dataclasses import dataclass, field
+
+
+@dataclass
+class Statement:
+    line: int = 0
+    words: list[str] = field(default_factory=list)
+    meta: bool = False
+    unclosed: bool = False
+
+    def starts(self, *words: str) -> bool:
+        return self.words[: len(words)] == list(words)
+
+
+def problems(sql: str) -> list[tuple[int, str]]:
+    """The line and the reason of every statement that cannot run in the shared transaction."""
+    out = []
+    for statement in split(sql):
+        reason = _refusal(statement)
+        if reason:
+            out.append((statement.line, reason))
+    return out
+
+
+def _refusal(s: Statement) -> str:
+    w = s.words
+    if s.meta:
+        return '"\\" commands work only in psql'
+    if s.unclosed:
+        return "a quote or a comment is not closed"
+    if s.starts("BEGIN") or s.starts("START", "TRANSACTION"):
+        return f"remove {w[0]}, Dynamiq starts the transaction"
+    if any(s.starts(*x) for x in (("COMMIT",), ("END",), ("ROLLBACK",), ("ABORT",), ("PREPARE", "TRANSACTION"))):
+        return f"remove {w[0]}, Dynamiq ends the transaction"
+    if s.starts("SAVEPOINT") or s.starts("RELEASE"):
+        return f"remove {w[0]}, all files share one transaction"
+    if (
+        s.starts("CREATE", "INDEX", "CONCURRENTLY")
+        or s.starts("CREATE", "UNIQUE", "INDEX", "CONCURRENTLY")
+        or s.starts("DROP", "INDEX", "CONCURRENTLY")
+        or ((s.starts("REINDEX") or s.starts("ALTER", "TABLE")) and "CONCURRENTLY" in w)
+    ):
+        return "remove CONCURRENTLY, it cannot run in a transaction"
+    outside = (
+        ("VACUUM",),
+        ("CREATE", "DATABASE"),
+        ("DROP", "DATABASE"),
+        ("CREATE", "TABLESPACE"),
+        ("DROP", "TABLESPACE"),
+        ("ALTER", "SYSTEM"),
+        ("REINDEX", "DATABASE"),
+        ("REINDEX", "SYSTEM"),
+        ("DISCARD", "ALL"),
+    )
+    if any(s.starts(*x) for x in outside):
+        return f"{w[0]} cannot run in a transaction"
+    if s.starts("COPY") and "STDIN" in w:
+        return "use INSERT, as COPY ... FROM STDIN needs psql"
+    return ""
+
+
+def _word_start(c: str) -> bool:
+    return c == "_" or ord(c) >= 0x80 or c.isascii() and c.isalpha()
+
+
+def _word_part(c: str) -> bool:
+    return _word_start(c) or c == "$" or c.isascii() and c.isdigit()
+
+
+class _Lexer:
+    def __init__(self, sql: str) -> None:
+        self.sql = sql
+        self.pos = 0
+        self.line = 1
+        self.statements: list[Statement] = []
+        self._reset()
+
+    def _reset(self) -> None:
+        self.current = Statement()
+        self.started = False
+        self.parens = 0
+        # How many END are missing in a function body of the form BEGIN ATOMIC ... END, whose
+        # semicolons do not end the statement.
+        self.body = 0
+
+    def run(self) -> list[Statement]:
+        sql = self.sql
+        while self.pos < len(sql):
+            c = sql[self.pos]
+            rest = sql[self.pos :]
+            if c in " \t\r\n\f\v":
+                self.skip(1)
+            elif rest.startswith("--"):
+                i = rest.find("\n")
+                self.skip(i + 1 if i >= 0 else len(rest))
+            elif rest.startswith("/*"):
+                self.comment()
+            elif c in "'\"":
+                self.quoted(c, escapes=False)
+            elif c in "eE" and rest[1:2] == "'":
+                self.start()
+                self.skip(1)
+                self.quoted("'", escapes=True)
+            elif c == "$":
+                self.dollar(rest)
+            elif c == ";":
+                self.skip(1)
+                if self.parens == 0 and self.body == 0:
+                    self.end()
+            elif c == "\\":
+                self.start()
+                self.current.meta = True
+                i = rest.find("\n")
+                self.skip(i if i >= 0 else len(rest))
+                self.end()
+            elif _word_start(c):
+                self.word()
+            else:
+                self.sign(c)
+        self.end()
+        return self.statements
+
+    def sign(self, c: str) -> None:
+        self.start()
+        if c in "([":
+            self.parens += 1
+        elif c in ")]":
+            self.parens = max(0, self.parens - 1)
+        elif c == ",":
+            self.add(",")
+        self.skip(1)
+
+    def word(self) -> None:
+        self.start()
+        n = 1
+        while self.pos + n < len(self.sql) and _word_part(self.sql[self.pos + n]):
+            n += 1
+        word = self.sql[self.pos : self.pos + n].upper()
+        self.skip(n)
+        if self.body > 0:
+            if word == "CASE":
+                self.body += 1
+            elif word == "END":
+                self.body -= 1
+            return
+        self.add(word)
+        if word == "ATOMIC" and self.current.starts("CREATE") and self.parens == 0:
+            self.body = 1
+
+    def add(self, word: str) -> None:
+        # What a WITH does stands in its parentheses, so there they count too.
+        if self.parens == 0 or self.current.starts("WITH"):
+            self.current.words.append(word)
+
+    def comment(self) -> None:
+        depth = 0
+        i = self.pos
+        while i + 1 < len(self.sql):
+            pair = self.sql[i : i + 2]
+            if pair == "/*":
+                depth += 1
+                i += 2
+            elif pair == "*/":
+                depth -= 1
+                i += 2
+                if depth == 0:
+                    self.skip(i - self.pos)
+                    return
+            else:
+                i += 1
+        self.unclosed()
+
+    def quoted(self, quote: str, escapes: bool) -> None:
+        self.start()
+        i = self.pos + 1
+        while i < len(self.sql):
+            if escapes and self.sql[i] == "\\":
+                i += 1
+            elif self.sql[i] == quote and i + 1 < len(self.sql) and self.sql[i + 1] == quote:
+                i += 1
+            elif self.sql[i] == quote:
+                self.skip(i + 1 - self.pos)
+                return
+            i += 1
+        self.unclosed()
+
+    def dollar(self, rest: str) -> None:
+        self.start()
+        n = 1
+        while n < len(rest) and _word_part(rest[n]) and rest[n] != "$":
+            n += 1
+        if n == len(rest) or rest[n] != "$" or (n > 1 and not _word_start(rest[1])):
+            self.skip(n)
+            return
+        tag = rest[: n + 1]
+        i = rest.find(tag, len(tag))
+        if i < 0:
+            self.unclosed()
+            return
+        self.skip(i + len(tag))
+
+    def unclosed(self) -> None:
+        self.start()
+        self.current.unclosed = True
+        self.skip(len(self.sql) - self.pos)
+
+    def start(self) -> None:
+        if not self.started:
+            self.started = True
+            self.current.line = self.line
+
+    def end(self) -> None:
+        if self.started:
+            self.statements.append(self.current)
+        self._reset()
+
+    def skip(self, n: int) -> None:
+        self.line += self.sql.count("\n", self.pos, self.pos + n)
+        self.pos += n
+
+
+def split(sql: str) -> list[Statement]:
+    return _Lexer(sql).run()

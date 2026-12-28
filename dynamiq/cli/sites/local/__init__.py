@@ -8,6 +8,7 @@ services. Only the edge is reachable, on localhost.
 
 import hashlib
 import json
+import os
 import re
 import secrets
 import shutil
@@ -22,6 +23,7 @@ from typing import Any
 import yaml
 
 from dynamiq.cli.sites.link import MANIFEST_FILE
+from dynamiq.cli.sites.local import sql
 from dynamiq.cli.sites.source import list_files, pack
 
 POSTGRES_IMAGE = "postgres:18"
@@ -41,9 +43,6 @@ SITE_LOGIN = "site"
 SITE_PASSWORD = "site"  # nosec B105
 
 _MIGRATION_NAME = re.compile(r"^([0-9]{1,20})[_-][A-Za-z0-9._-]{1,150}\.sql$")
-_TRANSACTION = re.compile(
-    r"^\s*(BEGIN|COMMIT|END|ROLLBACK|ABORT|SAVEPOINT|RELEASE|START\s+TRANSACTION)\b", re.IGNORECASE | re.MULTILINE
-)
 
 
 class DevError(Exception):
@@ -54,8 +53,13 @@ class DevError(Exception):
 class Visitor:
     email: str
     name: str
-    user_id: str = "local-user"
     org_id: str = "local-org"
+    user_id: str = ""
+
+    def __post_init__(self) -> None:
+        # A user ID of its own for every address, as the site may keep data by it.
+        if not self.user_id:
+            self.user_id = "local-" + hashlib.sha256(self.email.lower().encode()).hexdigest()[:16]
 
 
 @dataclass
@@ -78,53 +82,86 @@ def read_manifest(root: Path) -> Manifest:
         data = yaml.safe_load((root / MANIFEST_FILE).read_text(encoding="utf-8")) or {}
     except (OSError, yaml.YAMLError) as exc:
         raise DevError(f"Could not read {MANIFEST_FILE}: {exc}") from exc
-    health = (data.get("runtime") or {}).get("health")
+    try:
+        health = (data.get("runtime") or {}).get("health")
+        database = data.get("database")
+        migrations = database.get("migrations") if isinstance(database, dict) else None
+        connectors = {}
+        for connector in data.get("connectors") or []:
+            tools = {t["name"]: int(t.get("max_per_minute", 0)) for t in connector.get("tools") or []}
+            connectors[connector["name"]] = {"slug": connector.get("connector_slug"), "tools": tools}
+    except (AttributeError, KeyError, TypeError, ValueError) as exc:
+        raise DevError(f"{MANIFEST_FILE} is not valid: {exc!r}. A push shows what is wrong in it.") from exc
     if not isinstance(health, str) or not health.startswith("/"):
         raise DevError(f'{MANIFEST_FILE} needs "runtime.health", a path such as "/healthz".')
-    database = data.get("database")
-    connectors = {}
-    for connector in data.get("connectors") or []:
-        tools = {t["name"]: int(t.get("max_per_minute", 0)) for t in connector.get("tools") or []}
-        connectors[connector["name"]] = {"slug": connector.get("connector_slug"), "tools": tools}
-    return Manifest(
-        health=health,
-        migrations=(database or {}).get("migrations") if isinstance(database, dict) else None,
-        connectors=connectors,
-    )
+    if migrations is not None and not isinstance(migrations, str):
+        raise DevError(f'"database.migrations" in {MANIFEST_FILE} must be the name of a folder.')
+    return Manifest(health=health, migrations=migrations, connectors=connectors)
 
 
 def plan_migrations(root: Path, folder: str, applied: dict[str, str]) -> list[Migration]:
-    """The SQL files to run, in order: those not run yet. Raises DevError for what a publish would
-    refuse too, such as a changed file that already ran."""
+    """The SQL files to run, in order: those not run yet. Raises DevError for what a push or a
+    publish would refuse too, such as a changed file that already ran or a new one out of order."""
     directory = root / folder
-    files = sorted(p for p in directory.glob("*.sql")) if directory.is_dir() else []
+    if not directory.is_dir():
+        return []
+    for nested in directory.rglob("*.sql"):
+        if nested.parent != directory:
+            raise DevError(f'Put "{nested.relative_to(root)}" directly in {folder}: folders in it are not read.')
     digits = None
-    pending = []
-    for path in files:
-        match = _MIGRATION_NAME.match(path.name)
+    numbers: dict[str, str] = {}
+    problems = []
+    files = []
+    for path in sorted(directory.glob("*.sql")):
+        name = path.name
+        if name.endswith(".down.sql"):
+            raise DevError(
+                f'Remove "{name}": an SQL file runs once and is never undone. '
+                "Write a new file that changes the tables back."
+            )
+        match = _MIGRATION_NAME.match(name)
         if not match:
-            raise DevError(f'Name "{path.name}" with a number and a description, such as "0001_create_contacts.sql".')
+            raise DevError(f'Name "{name}" with a number and a description, such as "0001_create_contacts.sql".')
+        number = match.group(1)
         if digits is None:
-            digits = len(match.group(1))
-        elif len(match.group(1)) != digits:
+            digits = len(number)
+        elif len(number) != digits:
             raise DevError(
-                f'Give the numbers of all SQL files as many digits: "{path.name}" has {len(match.group(1))}.'
+                f'Give the numbers of all SQL files as many digits: "{name}" has {len(number)} and others have {digits}.'
             )
+        if number in numbers:
+            raise DevError(f'"{numbers[number]}" and "{name}" have the same number.')
+        numbers[number] = name
         content = path.read_bytes()
-        checksum = hashlib.sha256(content).hexdigest()
-        if path.name in applied:
-            if applied[path.name] != checksum:
+        try:
+            text = content.decode("utf-8")
+        except UnicodeDecodeError:
+            text = None
+        if text is None or "\0" in text:
+            raise DevError(f'"{name}" is not UTF-8 text.')
+        problems += [f"{name}, line {line}: {reason}" for line, reason in sql.problems(text)]
+        files.append(Migration(name=name, checksum=hashlib.sha256(content).hexdigest()))
+    if problems:
+        raise DevError(
+            "Dynamiq runs all new SQL files in one transaction, which some of them would break:\n" + "\n".join(problems)
+        )
+
+    last = max(applied, default="")
+    pending = []
+    for m in files:
+        if m.name in applied:
+            if applied[m.name] != m.checksum:
                 raise DevError(
-                    f"{folder}/{path.name} changed after it ran. Write a new SQL file instead, "
-                    "or start the database over with --reset."
+                    f'"{m.name}" already ran on the database and has changed since. An SQL file runs only once, '
+                    "so put it back as it was and write the change in a new file, or start the database over with --reset."
                 )
-            continue
-        statement = _TRANSACTION.search(content.decode("utf-8", errors="replace"))
-        if statement:
+        elif m.name < last:
             raise DevError(
-                f"{folder}/{path.name}: remove {statement.group(1).upper()}, Dynamiq runs the files in one transaction."
+                f'"{m.name}" is new, but "{last}" already ran and SQL files run in the order of their names. '
+                "Rename the new file so that its number is higher."
             )
-        pending.append(Migration(name=path.name, checksum=checksum))
+        else:
+            pending.append(m)
     return pending
 
 
@@ -239,6 +276,27 @@ class Run:
         self.image = prefix + "-site"
         self.config_dir = Path(tempfile.mkdtemp(prefix="dynamiq-site-dev-"))
         self.manifest = read_manifest(self.root)
+        self._lock: Any = None
+
+    def lock(self) -> None:
+        """Makes sure no other run uses this folder, whose containers it would replace. Raises
+        DevError when one does. The lock ends with the process."""
+        path = Path(tempfile.gettempdir()) / f"{self.prefix}.lock"
+        handle = open(path, "a+b")  # noqa: SIM115 - held until the process ends
+        try:
+            if os.name == "nt":
+                import msvcrt
+
+                msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            handle.close()
+            shutil.rmtree(self.config_dir, ignore_errors=True)
+            raise DevError(f"dynamiq site dev already runs for {self.root}. Stop it first, or use that one.") from exc
+        self._lock = handle
 
     def reset(self) -> None:
         self.docker.run("rm", "-f", self.db, check=False)
@@ -252,6 +310,19 @@ class Run:
         if self.manifest.migrations is not None:
             self.start_database()
         self.start_edge()
+
+    def update(self, manifest: Manifest) -> list[str]:
+        """Builds the site, runs its new SQL files and starts it with the manifest given, then
+        returns the names of the files. When a step fails, the running site and its database stay
+        as they were, except that SQL files that ran before a later step failed stay applied."""
+        self.build()
+        if manifest.migrations is not None and not self.running(self.db):
+            self.start_database()
+        ran = self.migrate(manifest)
+        self.manifest = manifest
+        self.write_config()
+        self.start_site()
+        return ran
 
     def write_config(self) -> None:
         config = {
@@ -279,7 +350,7 @@ class Run:
         while "accepting" not in self.docker.run(
             "exec", self.db, "pg_isready", "-U", "postgres", "-d", DATABASE, check=False
         ):
-            if time.monotonic() > deadline:
+            if time.monotonic() > deadline or not self.running(self.db):
                 raise DevError(
                     "Postgres did not start within a minute:\n" + self.docker.run("logs", self.db, check=False)
                 )
@@ -289,19 +360,23 @@ class Run:
         while "accepting" not in self.docker.run(
             "exec", self.db, "pg_isready", "-U", "postgres", "-d", DATABASE, check=False
         ):
+            if time.monotonic() > deadline or not self.running(self.db):
+                raise DevError(
+                    "Postgres did not start within a minute:\n" + self.docker.run("logs", self.db, check=False)
+                )
             time.sleep(0.5)
 
-    def migrate(self) -> list[str]:
+    def migrate(self, manifest: Manifest) -> list[str]:
         """Runs the SQL files not run yet and returns their names."""
-        if self.manifest.migrations is None:
+        if manifest.migrations is None:
             return []
         applied = self.applied()
-        pending = plan_migrations(self.root, self.manifest.migrations, applied)
+        pending = plan_migrations(self.root, manifest.migrations, applied)
         folder = "/migrations"
         self.docker.run("exec", self.db, "rm", "-rf", folder)
         self.docker.run("exec", self.db, "mkdir", "-p", folder)
         for m in pending:
-            self.docker.run("cp", str(self.root / self.manifest.migrations / m.name), f"{self.db}:{folder}/{m.name}")
+            self.docker.run("cp", str(self.root / manifest.migrations / m.name), f"{self.db}:{folder}/{m.name}")
         script = migration_script(folder, pending)
         result = subprocess.run(  # nosec B603
             [self.docker.path, "exec", "-i", self.db, "psql", "-q", "-U", "postgres", "-d", DATABASE],
@@ -327,14 +402,14 @@ class Run:
             edge_dir = self.config_dir / "edge"
             edge_dir.mkdir(exist_ok=True)
             shutil.copyfile(script, edge_dir / "edge.mjs")
-        samples = self.root / "samples"
-        mounts = ["-v", f"{edge_dir}:/edge:ro", "-v", f"{self.config_dir}:/config:ro"]
-        if samples.is_dir():
-            mounts += ["-v", f"{samples.resolve()}:/samples:ro"]
+        # The whole folder, so that samples/ added while the run goes on is seen too.
+        mounts = [
+            "-v", f"{edge_dir}:/edge:ro", "-v", f"{self.config_dir}:/config:ro", "-v", f"{self.root.resolve()}:/project:ro",
+        ]  # fmt: skip
         self.docker.run(
             "run", "-d", "--name", self.edge, "--network", self.public,
             "-p", f"127.0.0.1:{self.port}:8080", *mounts,
-            "--read-only", "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--user", "1000:1000",
+            "--read-only", "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--user", host_user(),
             EDGE_IMAGE, "node", "/edge/edge.mjs",
         )  # fmt: skip
         self.docker.run("network", "connect", "--alias", "dynamiq", self.internal, self.edge)
@@ -391,6 +466,14 @@ class Run:
             self.docker.run("network", "rm", network, check=False)
         if not keep_config:
             shutil.rmtree(self.config_dir, ignore_errors=True)
+
+
+def host_user() -> str:
+    """The user to run the edge as, so that it can read the files of this run, which only their
+    owner may read, and the folder of the site. Docker Desktop maps any user to the owner."""
+    if hasattr(os, "getuid"):
+        return f"{os.getuid()}:{os.getgid()}"
+    return "1000:1000"
 
 
 def snapshot(root: Path) -> dict[str, float]:

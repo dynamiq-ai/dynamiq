@@ -221,6 +221,7 @@ def dev_site(port: int, as_email: str | None, failures: tuple[str, ...], reset: 
         if as_email:
             visitor = local.Visitor(email=as_email, name=as_email.split("@")[0])
         run = local.Run(root=root, port=port, visitor=visitor, failures=local.parse_failures(failures))
+        run.lock()
     except local.DevError as exc:
         raise click.ClickException(str(exc)) from exc
 
@@ -235,20 +236,22 @@ def dev_site(port: int, as_email: str | None, failures: tuple[str, ...], reset: 
         _say("Starting the database and the edge")
         run.start()
         streams.append(_follow(run, run.edge, "dynamiq"))
-        _start_site(run, streams)
+        _start_site(run, streams, run.manifest)
         _say(f"\nThe site is at http://localhost:{port}, seen by {visitor.email}. Press Ctrl+C to stop.\n")
         known = local.snapshot(root) if watch else {}
         while True:
             time.sleep(1)
+            if not run.running(run.edge):
+                raise click.ClickException("The edge stopped. Its output above says why.")
+            if run.manifest.migrations is not None and not run.running(run.db):
+                raise click.ClickException("The database stopped. Run with --reset to start it over.")
             if watch:
                 now = local.snapshot(root)
                 if now != known:
                     known = now
                     _say("\nA file changed: building again")
                     try:
-                        run.manifest = local.read_manifest(root)
-                        run.write_config()
-                        _start_site(run, streams)
+                        _start_site(run, streams, local.read_manifest(root))
                         _say(f"The site is at http://localhost:{port} again.")
                     except (local.DevError, SourceError) as exc:
                         _say(str(exc))
@@ -282,12 +285,10 @@ def _ignore_stop_signals() -> None:
         signal.signal(number, signal.SIG_IGN)
 
 
-def _start_site(run, streams: list) -> None:
-    for name in run.migrate():
-        _say(f"Ran {name}")
+def _start_site(run, streams: list, manifest) -> None:
     _say("Building the site for linux/amd64")
-    run.build()
-    run.start_site()
+    for name in run.update(manifest):
+        _say(f"Ran {name}")
     streams.append(_follow(run, run.site, "site"))
     deadline = time.monotonic() + 120
     while not run.healthy():

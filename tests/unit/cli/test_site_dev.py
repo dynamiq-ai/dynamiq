@@ -63,9 +63,16 @@ def test_plan_runs_new_files_in_order(tmp_path):
 @pytest.mark.parametrize(
     ("files", "applied", "message"),
     [
-        ({"0001_a.sql": "SELECT 1;"}, {"0001_a.sql": "other"}, "changed after it ran"),
-        ({"0001_a.sql": "BEGIN;\nSELECT 1;"}, {}, "remove BEGIN"),
+        ({"0001_a.sql": "SELECT 1;"}, {"0001_a.sql": "other"}, "has changed since"),
+        ({"0001_a.sql": "SELECT 1;"}, {"0002_b.sql": "x"}, '"0001_a.sql" is new, but "0002_b.sql" already ran'),
+        ({"0001_a.sql": "BEGIN;\nSELECT 1;"}, {}, "0001_a.sql, line 1: remove BEGIN"),
+        ({"0001_a.sql": "SELECT 1;\ncommit;"}, {}, "line 2: remove COMMIT"),
+        ({"0001_a.sql": "CREATE INDEX CONCURRENTLY i ON t (a);"}, {}, "remove CONCURRENTLY"),
+        ({"0001_a.sql": "\\i other.sql"}, {}, "work only in psql"),
+        ({"0001_a.sql": "SELECT 'x;"}, {}, "not closed"),
         ({"0001_a.sql": "x", "02_b.sql": "y"}, {}, "as many digits"),
+        ({"0001_a.sql": "x", "0001_b.sql": "y"}, {}, "have the same number"),
+        ({"0002_a.down.sql": "x"}, {}, "never undone"),
         ({"first.sql": "x"}, {}, "with a number"),
     ],
 )
@@ -76,6 +83,94 @@ def test_plan_refuses_what_a_publish_refuses(tmp_path, files, applied, message):
 
     with pytest.raises(DevError, match=message):
         plan_migrations(tmp_path, "migrations", applied)
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "CREATE FUNCTION f() RETURNS int AS $$ BEGIN RETURN 1; END $$ LANGUAGE plpgsql;",
+        "CREATE FUNCTION f() RETURNS int AS $body$\nBEGIN\n  COMMIT;\nEND\n$body$ LANGUAGE plpgsql;",
+        "CREATE FUNCTION f() RETURNS int LANGUAGE sql BEGIN ATOMIC SELECT 1; SELECT CASE WHEN true THEN 1 END; END;",
+        "DO $$ BEGIN PERFORM 1; END $$;",
+        "INSERT INTO t VALUES ('BEGIN; COMMIT;'); -- COMMIT;\n/* BEGIN; /* nested */ COMMIT; */ SELECT 1;",
+        "SELECT E'it\\'s; BEGIN';",
+    ],
+)
+def test_plan_allows_transaction_words_that_start_no_statement(tmp_path, sql):
+    manifest(tmp_path)
+    (tmp_path / "migrations" / "0001_a.sql").write_text(sql)
+
+    assert [m.name for m in plan_migrations(tmp_path, "migrations", {})] == ["0001_a.sql"]
+
+
+def test_plan_refuses_files_in_folders(tmp_path):
+    manifest(tmp_path)
+    (tmp_path / "migrations" / "old").mkdir()
+    (tmp_path / "migrations" / "old" / "0001_a.sql").write_text("SELECT 1;")
+
+    with pytest.raises(DevError, match="directly in migrations"):
+        plan_migrations(tmp_path, "migrations", {})
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "- a\n",
+        "version: 1\nruntime: up\n",
+        "version: 1\nruntime:\n  health: /up\nconnectors:\n  - name: crm\n    tools:\n      - name: a\n"
+        "        max_per_minute: many\n",
+        "version: 1\nruntime:\n  health: /up\nconnectors:\n  - tools: []\n",
+        "version: 1\nruntime:\n  health: /up\ndatabase:\n  migrations: [a]\n",
+    ],
+)
+def test_read_manifest_refuses_a_broken_manifest_with_a_dev_error(tmp_path, text):
+    (tmp_path / "dynamiq.site.yaml").write_text(text)
+
+    with pytest.raises(DevError):
+        local.read_manifest(tmp_path)
+
+
+def test_every_address_is_a_user_of_its_own():
+    a = Visitor(email="a@example.com", name="A")
+
+    assert a.user_id == Visitor(email="A@example.com", name="Other").user_id
+    assert a.user_id != Visitor(email="b@example.com", name="A").user_id
+
+
+def test_a_second_run_from_the_same_folder_is_refused(tmp_path):
+    manifest(tmp_path)
+    visitor = Visitor(email="a@example.com", name="A")
+    first = Run(root=tmp_path, port=8080, visitor=visitor, failures={}, docker=FakeDocker())
+    second = Run(root=tmp_path, port=8081, visitor=visitor, failures={}, docker=FakeDocker())
+    first.lock()
+    try:
+        with pytest.raises(DevError, match="already runs"):
+            second.lock()
+    finally:
+        first._lock.close()
+        first.stop()
+
+
+def test_a_failed_build_changes_neither_the_database_nor_the_config(tmp_path, monkeypatch):
+    manifest(tmp_path)
+    run = Run(
+        root=tmp_path, port=8080, visitor=Visitor(email="a@example.com", name="A"), failures={}, docker=FakeDocker()
+    )
+    changed = []
+
+    def fail():
+        raise DevError("The build failed")
+
+    monkeypatch.setattr(run, "build", fail)
+    monkeypatch.setattr(run, "migrate", lambda m: changed.append("migrate"))
+    monkeypatch.setattr(run, "write_config", lambda: changed.append("config"))
+    monkeypatch.setattr(run, "start_site", lambda: changed.append("site"))
+
+    with pytest.raises(DevError, match="build failed"):
+        run.update(local.read_manifest(tmp_path))
+
+    assert changed == []
+    run.stop()
 
 
 def test_the_script_runs_every_file_in_one_transaction():
@@ -119,5 +214,6 @@ def test_only_the_edge_is_published_and_only_on_localhost(tmp_path):
 
     edge = next(c for c in docker.calls if c[0] == "run")
     assert edge[edge.index("-p") + 1] == "127.0.0.1:9000:8080"
+    assert f"{tmp_path.resolve()}:/project:ro" in edge
     assert ("network", "connect", "--alias", "dynamiq", run.internal, run.edge) in docker.calls
     run.stop()
