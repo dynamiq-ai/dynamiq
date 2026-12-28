@@ -49,7 +49,7 @@ app.onError((err, c) => {
 });
 
 const port = Number(process.env.PORT ?? 8080);
-const server = serve({ fetch: app.fetch, port });
+const server = serve({ fetch: app.fetch, port }, () => console.log(`Listening on port ${port}`));
 
 // Dynamiq stops the old version only after visitors moved to the new one, then sends SIGTERM.
 process.on("SIGTERM", () => {

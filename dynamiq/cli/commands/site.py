@@ -453,6 +453,8 @@ def list_versions(*, api: ApiClient, settings: Settings, site_id: str | None, li
     versions = _list(api, f"/v1/sites/{_site_id(site_id)}/versions", None, "list the versions", limit)
 
     def human(items):
+        if not items:
+            _say("The site has no versions. Push one with `dynamiq site push`.")
         for v in items:
             error = f"  {v['error']}" if v.get("error") else ""
             click.echo(f"v{v['version']}  {v['status']}  {v['created_at']}  {v['id']}{error}")
@@ -470,6 +472,8 @@ def list_deployments(*, api: ApiClient, settings: Settings, site_id: str | None,
     items = _list(api, f"/v1/sites/{_site_id(site_id)}/deployments", None, "list the publishes", limit)
 
     def human(rows):
+        if not rows:
+            _say("The site has never been published.")
         for d in rows:
             error = f"  {d['error']}" if d.get("error") else ""
             click.echo(f"v{d['site_version']['version']}  {d['status']}  {d['started_at']}  {d['id']}{error}")
@@ -520,6 +524,8 @@ def list_calls(*, api: ApiClient, settings: Settings, site_id: str | None, limit
     calls = _list(api, f"/v1/sites/{_site_id(site_id)}/calls", None, "list the calls", limit)
 
     def human(rows):
+        if not rows:
+            _say("The site has made no calls yet.")
         for c in rows:
             error = f"  {c['error']}" if c.get("error") else ""
             click.echo(f"{c['started_at']}  {c['connector_name']}/{c['tool']}  {c['status']}{error}")
