@@ -7,6 +7,7 @@ asked to.
 """
 
 import json
+import queue
 import shlex
 import signal
 import threading
@@ -38,6 +39,10 @@ UPLOAD_TIMEOUT_SECONDS = 10 * 60
 PAGE_SIZE = 100
 # How long `logs` waits for another line before it stops, when it doesn't follow.
 LOG_IDLE_SECONDS = 3.0
+# Without --follow, how long to wait for a log's first line, and how long to read it at most: the
+# log of a site that keeps printing never pauses.
+LOG_FIRST_SECONDS = 15.0
+LOG_READ_SECONDS = 10.0
 LOG_TAIL_LINES = 60
 
 VERSION_ENDED = ("ready", "failed")
@@ -134,15 +139,17 @@ def _list(api: ApiClient, path: str, params: dict | None, doing: str, limit: int
 
 
 def _log_lines(api: ApiClient, path: str, follow: bool):
-    """Yields a log's lines as they come. Without `follow` it stops once no line has come for a
-    moment, since the log of something that still runs never ends. The server sends no charset,
-    so the lines are decoded as UTF-8 here rather than as requests would guess.
+    """Yields a log's lines as they come. The server sends no charset, so the lines are decoded as
+    UTF-8 here rather than as requests would guess.
+
+    Without `follow` it stops once no line has come for a moment or after LOG_READ_SECONDS, since
+    the log of something that still runs never ends. An empty log gives no lines.
     """
-    try:
-        response = api.stream(path, timeout=None if follow else LOG_IDLE_SECONDS)
-    except requests.ReadTimeout:
-        # The server answers with the first line, so a log that stays empty times out here.
+    if not follow:
+        yield from _log_snapshot(api, path)
         return
+    try:
+        response = api.stream(path, timeout=None)
     except requests.RequestException as exc:
         raise click.ClickException(f"Could not read the log: {exc}") from exc
     try:
@@ -151,10 +158,59 @@ def _log_lines(api: ApiClient, path: str, follow: bool):
         for line in response.iter_lines():
             yield line.decode("utf-8", errors="replace")
     except (requests.ConnectionError, requests.exceptions.ChunkedEncodingError) as exc:
-        if follow:
-            raise click.ClickException("The log stopped: the connection was lost.") from exc
+        raise click.ClickException("The log stopped: the connection was lost.") from exc
     finally:
         response.close()
+
+
+_END = object()
+
+
+def _log_snapshot(api: ApiClient, path: str):
+    # The log is read in a thread, so that its pauses can be timed whether the server has answered
+    # yet or not: it answers with the first line.
+    lines: queue.Queue = queue.Queue()
+    opened: dict = {}
+
+    def read() -> None:
+        try:
+            response = api.stream(path, timeout=None)
+            opened["response"] = response
+            if not ok(response):
+                lines.put(ApiError(response, "read the log"))
+                return
+            for line in response.iter_lines():
+                lines.put(line)
+        except requests.RequestException as exc:
+            lines.put(exc)
+        finally:
+            lines.put(_END)
+
+    threading.Thread(target=read, daemon=True).start()
+    wait, deadline, started = LOG_FIRST_SECONDS, None, False
+    try:
+        while wait > 0:
+            try:
+                item = lines.get(timeout=wait)
+            except queue.Empty:
+                return
+            if item is _END:
+                return
+            if isinstance(item, ApiError):
+                raise item
+            if isinstance(item, Exception):
+                if started:
+                    return
+                raise click.ClickException(f"Could not read the log: {item}") from item
+            started = True
+            yield item.decode("utf-8", errors="replace")
+            now = time.monotonic()
+            deadline = deadline or now + LOG_READ_SECONDS
+            wait = min(LOG_IDLE_SECONDS, deadline - now)
+    finally:
+        response = opened.get("response")
+        if response is not None:
+            response.close()
 
 
 def _log_tail(api: ApiClient, path: str) -> str:
@@ -300,7 +356,8 @@ def _start_site(run, streams: list, manifest) -> None:
 
 
 def _follow(run, container: str, label: str):
-    process = run.docker.stream("logs", "-f", "--since", "0s", container)
+    # From the start: the container is new, and a site that fails at once prints before this runs.
+    process = run.docker.stream("logs", "-f", container)
 
     def pump():
         for line in process.stdout:
@@ -508,11 +565,17 @@ def publish_site(
             "The live version stays as it was."
         )
 
-    data = _data(api.get(f"/v1/sites/{site_id}"), "read the site")
-    todo = _waiting_for_a_person(api, site_id)
+    # The version is live by now, so a failure to read what follows is only a warning: an exit
+    # code of 1 would have a script publish again or undo it.
+    data, todo = None, []
+    try:
+        data = _data(api.get(f"/v1/sites/{site_id}"), "read the site")
+        todo = _waiting_for_a_person(api, site_id)
+    except click.ClickException as exc:
+        _say(f"warning: {exc.message}")
 
     def human(s):
-        click.echo(f"Version {version['version']} is live at {s['url']}")
+        click.echo(f"Version {version['version']} is live" + (f" at {s['url']}" if s else "."))
         _print_todo(settings, site_id, todo)
 
     _print(as_json, {"deployment": deployment, "site": data, "waiting_for_a_person": todo}, lambda d: human(d["site"]))

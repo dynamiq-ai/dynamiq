@@ -6,8 +6,8 @@ services only through the accounts a person connected to it in the Dynamiq dashb
 
 ## Commands
 
-Run them in this order. Each exits with a non-zero code when it fails, and all but `logs` take
-`--json` for output a program can read.
+Run them in this order. Each exits with a non-zero code when it fails. `push`, `publish` and
+`status` take `--json` for output a program can read.
 
 1. `dynamiq site dev` runs the site on this computer the way Dynamiq runs it, at
    http://localhost:8080. Use it to try every change; `--watch` builds again when a file changes.

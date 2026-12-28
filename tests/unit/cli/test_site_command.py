@@ -1,10 +1,11 @@
 import io
 import json
 import tarfile
+import threading
+import time
 from types import SimpleNamespace
 
 import pytest
-import requests
 from click.testing import CliRunner
 
 from dynamiq.cli.commands import site as site_module
@@ -27,6 +28,9 @@ class LogStream:
         self.closed = False
 
     def iter_lines(self):
+        if callable(self.lines):
+            yield from (line.encode() for line in self.lines())
+            return
         for line in self.lines:
             yield line.encode()
 
@@ -63,6 +67,9 @@ class FakeApi:
         log = self.logs.get(path, [])
         if isinstance(log, Exception):
             raise log
+        if isinstance(log, tuple):
+            delay, log = log
+            time.sleep(delay)
         return LogStream(log)
 
     def paths(self, method):
@@ -278,6 +285,18 @@ def test_publish_picks_the_newest_built_version_and_lists_what_waits(folder):
     assert publish == [{"json": {"confirm": False}}]
 
 
+def test_publish_succeeds_when_reading_the_live_site_fails(folder):
+    linked(folder)
+    api = publish_api([response(201, {"data": {"id": "d-1"}})])
+    api.answers[("GET", f"/v1/sites/{SITE_ID}")] = [response(503, {"error": {"message": "unavailable"}})]
+
+    result = run(api, ["publish"])
+
+    assert result.exit_code == 0, result.output
+    assert "warning: Could not read the site" in result.output
+    assert "Version 2 is live." in result.output
+
+
 def test_publish_without_a_terminal_needs_yes_for_a_confirmation(folder):
     linked(folder)
     refusal = {"error": {"code": "confirmation_required", "message": "version 1 predates 002_drop.sql"}}
@@ -341,18 +360,64 @@ def test_status_json_prints_only_json(folder):
     assert data["waiting_for_a_person"] == []
 
 
-def test_logs_stops_when_quiet_unless_following(folder):
+@pytest.fixture
+def quick_logs(monkeypatch):
+    monkeypatch.setattr(site_module, "LOG_FIRST_SECONDS", 1.0)
+    monkeypatch.setattr(site_module, "LOG_IDLE_SECONDS", 0.1)
+    monkeypatch.setattr(site_module, "LOG_READ_SECONDS", 0.5)
+
+
+def quiet_after(*lines):
+    def iterate():
+        yield from lines
+        threading.Event().wait(5)
+
+    return iterate
+
+
+def test_logs_stops_when_quiet_unless_following(folder, quick_logs):
     linked(folder)
-    api = FakeApi(logs={f"/v1/sites/{SITE_ID}/logs": ["listening on 8080"]})
+    api = FakeApi(logs={f"/v1/sites/{SITE_ID}/logs": quiet_after("listening on 8080")})
+
+    start = time.monotonic()
+    result = run(api, ["logs"])
+
+    assert result.exit_code == 0, result.output
+    assert "listening on 8080" in result.output
+    assert time.monotonic() - start < 1
+
+    api.logs[f"/v1/sites/{SITE_ID}/logs"] = ["listening on 8080"]
+    follow = run(api, ["logs", "--follow"])
+    assert follow.exit_code == 0
+    assert "listening on 8080" in follow.output
+
+
+def test_logs_of_a_site_that_never_pauses_end(folder, quick_logs):
+    linked(folder)
+
+    def busy():
+        while True:
+            time.sleep(0.01)
+            yield "GET /healthz 200"
+
+    api = FakeApi(logs={f"/v1/sites/{SITE_ID}/logs": busy})
+
+    start = time.monotonic()
+    result = run(api, ["logs"])
+
+    assert result.exit_code == 0, result.output
+    assert "GET /healthz 200" in result.output
+    assert time.monotonic() - start < 2
+
+
+def test_logs_wait_longer_for_the_first_line_than_between_lines(folder, quick_logs):
+    linked(folder)
+    api = FakeApi(logs={f"/v1/sites/{SITE_ID}/logs": (0.3, quiet_after("built"))})
 
     result = run(api, ["logs"])
-    follow = run(api, ["logs", "--follow"])
 
-    assert result.exit_code == 0
-    assert "listening on 8080" in result.output
-    timeouts = [kwargs["timeout"] for method, _, kwargs in api.calls if method == "STREAM"]
-    assert follow.exit_code == 0
-    assert timeouts == [site_module.LOG_IDLE_SECONDS, None]
+    assert result.exit_code == 0, result.output
+    assert "built" in result.output
 
 
 def test_logs_of_a_version(folder):
@@ -390,9 +455,9 @@ def test_logs_are_utf8(folder):
     assert "déjà vu" in result.output
 
 
-def test_an_empty_log_is_not_an_error(folder):
+def test_an_empty_log_is_not_an_error(folder, quick_logs):
     linked(folder)
-    api = FakeApi(logs={f"/v1/sites/{SITE_ID}/logs": requests.ReadTimeout()})
+    api = FakeApi(logs={f"/v1/sites/{SITE_ID}/logs": (5, [])})
 
     result = run(api, ["logs"])
 
