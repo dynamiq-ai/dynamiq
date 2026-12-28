@@ -1,4 +1,5 @@
 import hashlib
+import time
 
 import pytest
 
@@ -130,6 +131,23 @@ def test_read_manifest_refuses_a_broken_manifest_with_a_dev_error(tmp_path, text
         local.read_manifest(tmp_path)
 
 
+def test_read_manifest_refuses_a_manifest_that_is_not_utf8(tmp_path):
+    (tmp_path / "dynamiq.site.yaml").write_bytes(b"version: 1\nruntime:\n  health: /\xff\n")
+
+    with pytest.raises(DevError, match="Could not read"):
+        local.read_manifest(tmp_path)
+
+
+def test_a_large_file_is_read_in_linear_time():
+    values = ",".join(f"({i}, 'x')" for i in range(40000))
+
+    start = time.monotonic()
+    statements = local.sql.split(f"INSERT INTO t VALUES {values};\nSELECT $a$;$a$;")
+    assert time.monotonic() - start < 2
+
+    assert [st.words[:2] for st in statements] == [["INSERT", "INTO"], ["SELECT"]]
+
+
 def test_every_address_is_a_user_of_its_own():
     a = Visitor(email="a@example.com", name="A")
 
@@ -137,7 +155,8 @@ def test_every_address_is_a_user_of_its_own():
     assert a.user_id != Visitor(email="b@example.com", name="A").user_id
 
 
-def test_a_second_run_from_the_same_folder_is_refused(tmp_path):
+def test_a_second_run_from_the_same_folder_is_refused(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
     manifest(tmp_path)
     visitor = Visitor(email="a@example.com", name="A")
     first = Run(root=tmp_path, port=8080, visitor=visitor, failures={}, docker=FakeDocker())

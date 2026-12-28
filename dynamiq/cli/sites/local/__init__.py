@@ -80,7 +80,7 @@ def read_manifest(root: Path) -> Manifest:
     server's checks on push are the complete ones."""
     try:
         data = yaml.safe_load((root / MANIFEST_FILE).read_text(encoding="utf-8")) or {}
-    except (OSError, yaml.YAMLError) as exc:
+    except (OSError, UnicodeDecodeError, yaml.YAMLError) as exc:
         raise DevError(f"Could not read {MANIFEST_FILE}: {exc}") from exc
     try:
         health = (data.get("runtime") or {}).get("health")
@@ -281,7 +281,10 @@ class Run:
     def lock(self) -> None:
         """Makes sure no other run uses this folder, whose containers it would replace. Raises
         DevError when one does. The lock ends with the process."""
-        path = Path(tempfile.gettempdir()) / f"{self.prefix}.lock"
+        # In the home folder, which every terminal of the user shares, unlike the temporary one.
+        folder = Path.home() / ".cache" / "dynamiq" / "site-dev"
+        folder.mkdir(parents=True, exist_ok=True)
+        path = folder / f"{self.prefix}.lock"
         handle = open(path, "a+b")  # noqa: SIM115 - held until the process ends
         try:
             if os.name == "nt":

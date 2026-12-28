@@ -94,22 +94,20 @@ class _Lexer:
         sql = self.sql
         while self.pos < len(sql):
             c = sql[self.pos]
-            rest = sql[self.pos :]
             if c in " \t\r\n\f\v":
                 self.skip(1)
-            elif rest.startswith("--"):
-                i = rest.find("\n")
-                self.skip(i + 1 if i >= 0 else len(rest))
-            elif rest.startswith("/*"):
+            elif sql.startswith("--", self.pos):
+                self.skip_line(keep_newline=False)
+            elif sql.startswith("/*", self.pos):
                 self.comment()
             elif c in "'\"":
                 self.quoted(c, escapes=False)
-            elif c in "eE" and rest[1:2] == "'":
+            elif c in "eE" and sql.startswith("'", self.pos + 1):
                 self.start()
                 self.skip(1)
                 self.quoted("'", escapes=True)
             elif c == "$":
-                self.dollar(rest)
+                self.dollar()
             elif c == ";":
                 self.skip(1)
                 if self.parens == 0 and self.body == 0:
@@ -117,8 +115,7 @@ class _Lexer:
             elif c == "\\":
                 self.start()
                 self.current.meta = True
-                i = rest.find("\n")
-                self.skip(i if i >= 0 else len(rest))
+                self.skip_line(keep_newline=True)
                 self.end()
             elif _word_start(c):
                 self.word()
@@ -191,20 +188,29 @@ class _Lexer:
             i += 1
         self.unclosed()
 
-    def dollar(self, rest: str) -> None:
+    def skip_line(self, keep_newline: bool) -> None:
+        i = self.sql.find("\n", self.pos)
+        if i < 0:
+            self.skip(len(self.sql) - self.pos)
+        else:
+            self.skip(i - self.pos + (0 if keep_newline else 1))
+
+    def dollar(self) -> None:
+        """Skips a string between two of the same $tag$, or a parameter such as $1."""
         self.start()
+        sql, pos = self.sql, self.pos
         n = 1
-        while n < len(rest) and _word_part(rest[n]) and rest[n] != "$":
+        while pos + n < len(sql) and _word_part(sql[pos + n]) and sql[pos + n] != "$":
             n += 1
-        if n == len(rest) or rest[n] != "$" or (n > 1 and not _word_start(rest[1])):
+        if pos + n == len(sql) or sql[pos + n] != "$" or (n > 1 and not _word_start(sql[pos + 1])):
             self.skip(n)
             return
-        tag = rest[: n + 1]
-        i = rest.find(tag, len(tag))
+        tag = sql[pos : pos + n + 1]
+        i = sql.find(tag, pos + len(tag))
         if i < 0:
             self.unclosed()
             return
-        self.skip(i + len(tag))
+        self.skip(i + len(tag) - pos)
 
     def unclosed(self) -> None:
         self.start()

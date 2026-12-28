@@ -213,10 +213,25 @@ edge.on("upgrade", (req, socket, head) => {
   headers.connection = "Upgrade";
   headers.upgrade = req.headers.upgrade;
   const upstream = http.request({ ...SITE, method: req.method, path: req.url, headers });
+  // The browser's socket is read while the site decides, or its going away would go unnoticed and
+  // leave the site's connection open. What it sends meanwhile is passed on after the upgrade.
+  const early = [head];
+  const keep = (chunk) => early.push(chunk);
+  const leave = () => upstream.destroy();
+  socket.on("data", keep);
+  socket.on("end", leave);
+  socket.on("close", leave);
   upstream.on("upgrade", (r, siteSocket, siteHead) => {
+    socket.off("data", keep);
+    socket.off("end", leave);
+    socket.off("close", leave);
+    if (socket.destroyed) {
+      siteSocket.destroy();
+      return;
+    }
     writeHead(socket, 101, r.statusMessage || "Switching Protocols", siteResponseHeaders(r.headers));
     if (siteHead.length) socket.write(siteHead);
-    if (head.length) siteSocket.write(head);
+    for (const chunk of early) if (chunk.length) siteSocket.write(chunk);
     siteSocket.pipe(socket);
     socket.pipe(siteSocket);
     siteSocket.on("error", () => socket.destroy());
@@ -343,7 +358,8 @@ function call(req, res, body) {
     refuse(res, code, message, { status });
   };
   if (forced) {
-    fail(forced, forcedMessage(name, forced), "failed");
+    // An answer too large to read leaves open whether the service did it, as live.
+    fail(forced, forcedMessage(name, forced), forced === "answer_too_large" ? "unknown" : "failed");
     return;
   }
   let data;
