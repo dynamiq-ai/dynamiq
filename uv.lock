@@ -91,6 +91,15 @@ wheels = [
 ]
 
 [[package]]
+name = "agentprobe-toolkit"
+version = "1.9.3"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/0f/a9/83b5be848719706eab28f4c111d367d1f0a41f13291521b264c2a5f6cb7a/agentprobe_toolkit-1.9.3.tar.gz", hash = "sha256:b7fbb4bf6b625e25b6772b914d8c9f532fe998bdfd44db7099a4cbcd0b826093", size = 490847, upload-time = "2026-12-20T21:54:13.068Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/2d/d7/64640e8aac6e3556a921722cb4e8124b838243649a767c53d9d96bc191c6/agentprobe_toolkit-1.9.3-py3-none-any.whl", hash = "sha256:e295877f6dfded9bac85acee9cff5867fb2e89bdf6e42b6498bf9aca429927d2", size = 195725, upload-time = "2026-12-20T21:54:11.416Z" },
+]
+
+[[package]]
 name = "aiofiles"
 version = "24.1.0"
 source = { registry = "https://pypi.org/simple" }
@@ -1776,6 +1785,7 @@ vectorstores = [
 
 [package.dev-dependencies]
 dev = [
+    { name = "agentprobe-toolkit", marker = "python_full_version >= '3.11.5' or (extra == 'extra-7-dynamiq-all' and extra == 'extra-7-dynamiq-boxd') or (extra == 'extra-7-dynamiq-boxd' and extra == 'extra-7-dynamiq-vectorstores')" },
     { name = "coverage", marker = "python_full_version >= '3.11.5' or (extra == 'extra-7-dynamiq-all' and extra == 'extra-7-dynamiq-boxd') or (extra == 'extra-7-dynamiq-boxd' and extra == 'extra-7-dynamiq-vectorstores')" },
     { name = "cryptography", marker = "python_full_version >= '3.11.5' or (extra == 'extra-7-dynamiq-all' and extra == 'extra-7-dynamiq-boxd') or (extra == 'extra-7-dynamiq-boxd' and extra == 'extra-7-dynamiq-vectorstores')" },
     { name = "fakeredis", marker = "python_full_version >= '3.11.5' or (extra == 'extra-7-dynamiq-all' and extra == 'extra-7-dynamiq-boxd') or (extra == 'extra-7-dynamiq-boxd' and extra == 'extra-7-dynamiq-vectorstores')" },
@@ -1910,6 +1920,7 @@ provides-extras = ["files", "data", "vectorstores", "sql", "browser", "sandboxes
 
 [package.metadata.requires-dev]
 dev = [
+    { name = "agentprobe-toolkit", specifier = ">=1.9.3,<2.0.0" },
     { name = "coverage", specifier = ">=7.10.0,<8.0.0" },
     { name = "cryptography", specifier = ">=50.0.0,<51.0.0" },
     { name = "fakeredis", specifier = ">=2.21.3,<2.22.0" },

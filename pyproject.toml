@@ -142,6 +142,7 @@ documentation = "https://dynamiq-ai.github.io/dynamiq"
 
 [dependency-groups]
 dev = [
+    "agentprobe-toolkit>=1.9.3,<2.0.0",
     "setuptools>=84.1.0,<85.0.0",
     "pre-commit>=3.7.0,<3.8.0",
     "pytest>=9.0.3,<10.0.0",
