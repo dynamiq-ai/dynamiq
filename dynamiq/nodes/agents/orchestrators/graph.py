@@ -1,7 +1,8 @@
 import json
+from copy import deepcopy
 from typing import Any, Callable
 
-from pydantic import Field
+from pydantic import Field, PrivateAttr
 
 from dynamiq.callbacks import NodeCallbackHandler
 from dynamiq.checkpoints.checkpoint import IterationState
@@ -64,6 +65,7 @@ class GraphOrchestrator(Orchestrator):
     states: list[GraphState] = []
     max_loops: int = 15
     input_analysis_enabled: bool = False
+    _initial_context: dict[str, Any] = PrivateAttr(default_factory=dict)
 
     def init_components(self, connection_manager: ConnectionManager | None = None) -> None:
         """
@@ -83,6 +85,7 @@ class GraphOrchestrator(Orchestrator):
 
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
+        self._initial_context = deepcopy(self.context)
         self._state_by_id = {state.id: state for state in self.states}
 
         if START not in self._state_by_id:
@@ -416,6 +419,7 @@ class GraphOrchestrator(Orchestrator):
         super().reset_run_state()
         if not self.is_resumed:
             self._current_state_id = None
+            self.context = deepcopy(self._initial_context)
 
     def get_iteration_state(self) -> IterationState:
         data = GraphOrchestratorIterationData(

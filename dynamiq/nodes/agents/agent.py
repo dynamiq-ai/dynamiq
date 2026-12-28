@@ -1,4 +1,3 @@
-import hashlib
 import html
 import json
 import posixpath
@@ -303,18 +302,86 @@ class Agent(HistoryManagerMixin, BaseAgent):
 
     _tools: list[Tool] = PrivateAttr(default_factory=list)
     _response_format: dict[str, Any] | None = PrivateAttr(default=None)
-    _requested_output_files: list[str] = PrivateAttr(default_factory=list)
-    _streaming_tool_run_id: str | None = PrivateAttr(default=None)
-    _streaming_tool_run_ids: list[str] = PrivateAttr(default_factory=list)
-    # Raw text of the most recent LLM call; kept so loop-level recovery
-    # handlers can echo it back to the model after a parsing failure.
-    _last_llm_output: str = PrivateAttr(default="")
-    _fixed_context_over_limit_warned: bool = PrivateAttr(default=False)
-    _pending_fc_tool_call_ids: list[str] = PrivateAttr(default_factory=list)
-    _recent_tool_fingerprints: list[tuple[str, str, bool, str]] = PrivateAttr(default_factory=list)
-    _doom_loop_triggered: bool = PrivateAttr(default=False)
-    _run_total_tokens: int = PrivateAttr(default=0)
-    _run_total_cost_usd: float = PrivateAttr(default=0.0)
+
+    @property
+    def _requested_output_files(self) -> list[str]:
+        return self._run_ctx.requested_output_files
+
+    @_requested_output_files.setter
+    def _requested_output_files(self, value: list[str]) -> None:
+        self._run_ctx.requested_output_files = value
+
+    @property
+    def _streaming_tool_run_id(self) -> str | None:
+        return self._run_ctx.streaming_tool_run_id
+
+    @_streaming_tool_run_id.setter
+    def _streaming_tool_run_id(self, value: str | None) -> None:
+        self._run_ctx.streaming_tool_run_id = value
+
+    @property
+    def _streaming_tool_run_ids(self) -> list[str]:
+        return self._run_ctx.streaming_tool_run_ids
+
+    @_streaming_tool_run_ids.setter
+    def _streaming_tool_run_ids(self, value: list[str]) -> None:
+        self._run_ctx.streaming_tool_run_ids = value
+
+    @property
+    def _last_llm_output(self) -> str:
+        return self._run_ctx.last_llm_output
+
+    @_last_llm_output.setter
+    def _last_llm_output(self, value: str) -> None:
+        self._run_ctx.last_llm_output = value
+
+    @property
+    def _fixed_context_over_limit_warned(self) -> bool:
+        return self._run_ctx.fixed_context_over_limit_warned
+
+    @_fixed_context_over_limit_warned.setter
+    def _fixed_context_over_limit_warned(self, value: bool) -> None:
+        self._run_ctx.fixed_context_over_limit_warned = value
+
+    @property
+    def _pending_fc_tool_call_ids(self) -> list[str]:
+        return self._run_ctx.pending_fc_tool_call_ids
+
+    @_pending_fc_tool_call_ids.setter
+    def _pending_fc_tool_call_ids(self, value: list[str]) -> None:
+        self._run_ctx.pending_fc_tool_call_ids = value
+
+    @property
+    def _recent_tool_fingerprints(self) -> list[tuple[str, str, bool, str]]:
+        return self._run_ctx.recent_tool_fingerprints
+
+    @_recent_tool_fingerprints.setter
+    def _recent_tool_fingerprints(self, value: list[tuple[str, str, bool, str]]) -> None:
+        self._run_ctx.recent_tool_fingerprints = value
+
+    @property
+    def _doom_loop_triggered(self) -> bool:
+        return self._run_ctx.doom_loop_triggered
+
+    @_doom_loop_triggered.setter
+    def _doom_loop_triggered(self, value: bool) -> None:
+        self._run_ctx.doom_loop_triggered = value
+
+    @property
+    def _run_total_tokens(self) -> int:
+        return self._run_ctx.total_tokens
+
+    @_run_total_tokens.setter
+    def _run_total_tokens(self, value: int) -> None:
+        self._run_ctx.total_tokens = value
+
+    @property
+    def _run_total_cost_usd(self) -> float:
+        return self._run_ctx.total_cost_usd
+
+    @_run_total_cost_usd.setter
+    def _run_total_cost_usd(self, value: float) -> None:
+        self._run_ctx.total_cost_usd = value
 
     @property
     def to_dict_exclude_tracing_params(self) -> dict[str, bool]:
@@ -367,15 +434,6 @@ class Agent(HistoryManagerMixin, BaseAgent):
             for tool in self.tools:
                 if isinstance(tool, TodoWriteTool):
                     tool._list_created_this_run = False
-        self._streaming_tool_run_id = None
-        self._streaming_tool_run_ids = []
-        self._pending_fc_tool_call_ids = []
-        self._fixed_context_over_limit_warned = False
-        self._todos_dirty = False
-        self._recent_tool_fingerprints = []
-        self._doom_loop_triggered = False
-        self._run_total_tokens = 0
-        self._run_total_cost_usd = 0.0
 
     def log_reasoning(self, thought: str, action: str, action_input: str, loop_num: int) -> None:
         """
@@ -1951,85 +2009,17 @@ class Agent(HistoryManagerMixin, BaseAgent):
 
     def _record_llm_usage(self, llm_result: Any, captured_usage: list[dict[str, Any]] | None = None) -> None:
         """Accumulate run-level token and USD cost usage for budget enforcement."""
-        entries: list[dict[str, Any]] = list(captured_usage or ())
-        if not entries and isinstance(getattr(llm_result, "output", None), dict):
-            raw = llm_result.output.get("usage_data") or llm_result.output.get("usage")
-            if isinstance(raw, dict):
-                entries.append(raw)
-            elif hasattr(raw, "model_dump"):
-                entries.append(raw.model_dump())
-        for entry in entries:
-            tok = entry.get("total_tokens")
-            if tok is None:
-                tok = (entry.get("prompt_tokens") or 0) + (entry.get("completion_tokens") or 0)
-            self._run_total_tokens += int(tok or 0)
-            cost = (
-                entry.get("total_tokens_cost_usd")
-                if entry.get("total_tokens_cost_usd") is not None
-                else entry.get("total_cost", entry.get("response_cost", entry.get("cost")))
-            )
-            if cost is not None:
-                self._run_total_cost_usd += float(cost)
+        self._run_ctx.record_llm_usage(llm_result, captured_usage)
 
     def _check_run_budgets(self) -> str | None:
         """Return a reason string when a configured token or USD cost budget is exhausted."""
-        if self.max_total_tokens is not None and self._run_total_tokens >= self.max_total_tokens:
-            return (
-                f"Agent {self.name} (ID: {self.id}) exceeded max_total_tokens budget "
-                f"({self._run_total_tokens} >= {self.max_total_tokens})."
-            )
-        if self.max_cost_usd is not None and self._run_total_cost_usd >= self.max_cost_usd:
-            return (
-                f"Agent {self.name} (ID: {self.id}) exceeded max_cost_usd budget "
-                f"(${self._run_total_cost_usd:.6f} >= ${self.max_cost_usd:.6f})."
-            )
-        return None
+        return self._run_ctx.check_budgets(self.name, self.id, self.max_total_tokens, self.max_cost_usd)
 
     def _record_tool_fingerprint(self, tool_name: str, args: Any, success: bool, result_text: Any) -> str | None:
-        """Detect repeated identical failing tool calls (doom loops).
-
-        Returns a recovery nudge on 2+ consecutive failures (or 3+ in the last 4 calls),
-        and sets ``_doom_loop_triggered`` on 4 consecutive identical failures.
-        """
-        sanitized = self.sanitize_tool_name(tool_name or "")
-        try:
-            args_repr = json.dumps(args, sort_keys=True, default=str)
-        except Exception:
-            args_repr = repr(args)
-        args_hash = hashlib.sha256(args_repr.encode("utf-8", errors="ignore")).hexdigest()[:16]
-        err_prefix = "" if success else str(result_text or "")[:120]
-
-        self._recent_tool_fingerprints.append((sanitized, args_hash, bool(success), err_prefix))
-        if len(self._recent_tool_fingerprints) > 12:
-            self._recent_tool_fingerprints = self._recent_tool_fingerprints[-12:]
-
-        if success:
-            return None
-
-        # Count consecutive trailing identical failures.
-        consecutive = 0
-        for name, ah, ok, _ in reversed(self._recent_tool_fingerprints):
-            if not ok and name == sanitized and ah == args_hash:
-                consecutive += 1
-            else:
-                break
-
-        recent_window = self._recent_tool_fingerprints[-4:]
-        window_repeats = sum(1 for name, ah, ok, _ in recent_window if not ok and name == sanitized and ah == args_hash)
-
-        if consecutive >= 4:
-            self._doom_loop_triggered = True
-            return (
-                f"\n\n[Loop guard: '{sanitized}' failed {consecutive} times in a row with identical arguments. "
-                "Stopping tool execution.]"
-            )
-        if consecutive >= 2 or window_repeats >= 3:
-            return (
-                f"\n\n[Loop guard: '{sanitized}' already failed {max(consecutive, window_repeats)} times with these "
-                "exact arguments. Do NOT repeat the same call — change the arguments, try a different approach, "
-                "or provide your final answer now.]"
-            )
-        return None
+        """Detect repeated identical failing tool calls (doom loops)."""
+        return self._run_ctx.record_tool_fingerprint(
+            self.sanitize_tool_name(tool_name or ""), args, success, result_text
+        )
 
     def _finish_on_limit(
         self, reason: str, input_message: Message | VisionMessage, config: RunnableConfig | None = None, **kwargs

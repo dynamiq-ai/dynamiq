@@ -63,6 +63,7 @@ from dynamiq.nodes.agents.hooks import (
 from dynamiq.nodes.agents.hooks.core import current_tool_call_id, sanitize_tool_name
 from dynamiq.nodes.agents.prompts.manager import AgentPromptManager
 from dynamiq.nodes.agents.prompts.templates import AGENT_PROMPT_TEMPLATE
+from dynamiq.nodes.agents.run_context import AgentRunContext
 from dynamiq.nodes.agents.shared_session import (
     SandboxSharingScope,
     SharedSession,
@@ -519,33 +520,16 @@ class Agent(AgentIterativeCheckpointMixin, Node):
     _file_store_auto_created: bool = PrivateAttr(default=False)
     _file_store_owner: tuple[str | None, str | None] | None = PrivateAttr(default=None)
     _file_store_restored: bool = PrivateAttr(default=False)
-    _run_artifacts: dict[str, dict[str, Any]] = PrivateAttr(default_factory=dict)
+    _run_ctx: AgentRunContext = PrivateAttr(default_factory=AgentRunContext)
     _history_offset: int = PrivateAttr(
         default=DEFAULT_HISTORY_OFFSET,
     )
-    # Original user input message preserved from compaction and used for memory fallback.
-    _pinned_input: Message | VisionMessage | None = PrivateAttr(default=None)
     system_prompt_manager: AgentPromptManager = Field(default_factory=AgentPromptManager)
-    _current_call_context: dict[str, Any] | None = PrivateAttr(default=None)
-    # {node_id: {param: value}} from each tool's input_transformer; only selected values are kept.
-    _tool_input_overrides: dict[str, dict[str, Any]] = PrivateAttr(default_factory=dict)
     _sandbox_is_shared: bool = PrivateAttr(default=False)
-    _restored_hook_state: dict[str, Any] | None = PrivateAttr(default=None)
     _hook_tools_checked: bool = PrivateAttr(default=False)
     # (server id, tool name, offered name) of each MCP tool offered under another name, so that is logged once.
     _renamed_tool_notices: set[tuple[str, str, str]] = PrivateAttr(default_factory=set)
-    # The names of the files tools return that are being saved right now, by workspace, so parallel calls never
-    # choose the same one; two saves that replace a file share its name, hence a count. Each save removes its own,
-    # so there is nothing to reset or checkpoint.
     _tool_files_lock: threading.Lock = PrivateAttr(default_factory=threading.Lock)
-    _tool_files_in_flight: dict[int, Counter[str]] = PrivateAttr(default_factory=dict)
-    # By workspace and name, the suffix after the last this run gave out, where the search for a free one starts, so
-    # the nth file of one name costs one look into the workspace rather than n.
-    _tool_file_suffixes: dict[tuple[int, str], int] = PrivateAttr(default_factory=dict)
-    # While the calls of a parallel group run, by workspace, the names their files were saved under: which file of one
-    # name the workspace would keep depends on which call finished last, so none of them replaces another's. None
-    # outside such a group.
-    _parallel_saved_names: dict[int, set[str]] | None = PrivateAttr(default=None)
     # A borrowed per-agent view of an owner's shared sandbox; when set it is this
     # agent's effective sandbox_backend for the whole run (tools, uploads, output).
     _shared_sandbox_view: Sandbox | None = PrivateAttr(default=None)
@@ -559,14 +543,135 @@ class Agent(AgentIterativeCheckpointMixin, Node):
     # when the first is cut, under a lock of its own, as parallel calls may cut theirs at once.
     _kept_outputs: KeptOutputs | None = PrivateAttr(default=None)
     _kept_outputs_lock: threading.Lock = PrivateAttr(default_factory=threading.Lock)
-    _offered_names_cache: tuple | None = PrivateAttr(default=None)
-    _tool_by_names_cache: tuple | None = PrivateAttr(default=None)
-    _effective_schemas_cache: tuple | None = PrivateAttr(default=None)
-    _cached_tool_tokens: tuple | None = PrivateAttr(default=None)
-    _cached_rf_tokens: tuple | None = PrivateAttr(default=None)
-    _cached_system_tokens: tuple | None = PrivateAttr(default=None)
-    _todos_dirty: bool = PrivateAttr(default=False)
     # Loop progress and pending-tool-call state are declared on AgentIterativeCheckpointMixin.
+
+    @property
+    def _run_artifacts(self) -> dict[str, dict[str, Any]]:
+        return self._run_ctx.run_artifacts
+
+    @_run_artifacts.setter
+    def _run_artifacts(self, value: dict[str, dict[str, Any]]) -> None:
+        self._run_ctx.run_artifacts = value
+
+    @property
+    def _blocked_tool_run_ids(self) -> set[str]:
+        return self._run_ctx.blocked_tool_run_ids
+
+    @_blocked_tool_run_ids.setter
+    def _blocked_tool_run_ids(self, value: set[str]) -> None:
+        self._run_ctx.blocked_tool_run_ids = value
+
+    @property
+    def _pinned_input(self) -> Message | VisionMessage | None:
+        return self._run_ctx.pinned_input
+
+    @_pinned_input.setter
+    def _pinned_input(self, value: Message | VisionMessage | None) -> None:
+        self._run_ctx.pinned_input = value
+
+    @property
+    def _current_call_context(self) -> dict[str, Any] | None:
+        return self._run_ctx.current_call_context
+
+    @_current_call_context.setter
+    def _current_call_context(self, value: dict[str, Any] | None) -> None:
+        self._run_ctx.current_call_context = value
+
+    @property
+    def _tool_input_overrides(self) -> dict[str, dict[str, Any]]:
+        return self._run_ctx.tool_input_overrides
+
+    @_tool_input_overrides.setter
+    def _tool_input_overrides(self, value: dict[str, dict[str, Any]]) -> None:
+        self._run_ctx.tool_input_overrides = value
+
+    @property
+    def _restored_hook_state(self) -> dict[str, Any] | None:
+        return self._run_ctx.restored_hook_state
+
+    @_restored_hook_state.setter
+    def _restored_hook_state(self, value: dict[str, Any] | None) -> None:
+        self._run_ctx.restored_hook_state = value
+
+    @property
+    def _tool_files_in_flight(self) -> dict[int, Counter[str]]:
+        return self._run_ctx.tool_files_in_flight
+
+    @_tool_files_in_flight.setter
+    def _tool_files_in_flight(self, value: dict[int, Counter[str]]) -> None:
+        self._run_ctx.tool_files_in_flight = value
+
+    @property
+    def _tool_file_suffixes(self) -> dict[tuple[int, str], int]:
+        return self._run_ctx.tool_file_suffixes
+
+    @_tool_file_suffixes.setter
+    def _tool_file_suffixes(self, value: dict[tuple[int, str], int]) -> None:
+        self._run_ctx.tool_file_suffixes = value
+
+    @property
+    def _parallel_saved_names(self) -> dict[int, set[str]] | None:
+        return self._run_ctx.parallel_saved_names
+
+    @_parallel_saved_names.setter
+    def _parallel_saved_names(self, value: dict[int, set[str]] | None) -> None:
+        self._run_ctx.parallel_saved_names = value
+
+    @property
+    def _offered_names_cache(self) -> tuple | None:
+        return self._run_ctx.offered_names_cache
+
+    @_offered_names_cache.setter
+    def _offered_names_cache(self, value: tuple | None) -> None:
+        self._run_ctx.offered_names_cache = value
+
+    @property
+    def _tool_by_names_cache(self) -> tuple | None:
+        return self._run_ctx.tool_by_names_cache
+
+    @_tool_by_names_cache.setter
+    def _tool_by_names_cache(self, value: tuple | None) -> None:
+        self._run_ctx.tool_by_names_cache = value
+
+    @property
+    def _effective_schemas_cache(self) -> tuple | None:
+        return self._run_ctx.effective_schemas_cache
+
+    @_effective_schemas_cache.setter
+    def _effective_schemas_cache(self, value: tuple | None) -> None:
+        self._run_ctx.effective_schemas_cache = value
+
+    @property
+    def _cached_tool_tokens(self) -> tuple | None:
+        return self._run_ctx.cached_tool_tokens
+
+    @_cached_tool_tokens.setter
+    def _cached_tool_tokens(self, value: tuple | None) -> None:
+        self._run_ctx.cached_tool_tokens = value
+
+    @property
+    def _cached_rf_tokens(self) -> tuple | None:
+        return self._run_ctx.cached_rf_tokens
+
+    @_cached_rf_tokens.setter
+    def _cached_rf_tokens(self, value: tuple | None) -> None:
+        self._run_ctx.cached_rf_tokens = value
+
+    @property
+    def _cached_system_tokens(self) -> tuple | None:
+        return self._run_ctx.cached_system_tokens
+
+    @_cached_system_tokens.setter
+    def _cached_system_tokens(self, value: tuple | None) -> None:
+        self._run_ctx.cached_system_tokens = value
+
+    @property
+    def _todos_dirty(self) -> bool:
+        return self._run_ctx.todos_dirty
+
+    @_todos_dirty.setter
+    def _todos_dirty(self, value: bool) -> None:
+        self._run_ctx.todos_dirty = value
 
     model_config = ConfigDict(arbitrary_types_allowed=True)
     input_schema: ClassVar[type[AgentInputSchema]] = AgentInputSchema
@@ -642,7 +747,6 @@ class Agent(AgentIterativeCheckpointMixin, Node):
         super().__init__(**kwargs)
         from dynamiq.nodes.tools.agent_tool import SubAgentTool
         self._run_depends: list[dict] = []
-        self._blocked_tool_run_ids: set[str] = set()
         self._prompt = Prompt(messages=[])
         # Added for backward compatibility with old Agent tools
 
@@ -3951,16 +4055,8 @@ class Agent(AgentIterativeCheckpointMixin, Node):
         and so are the tool outputs the paused run kept whole, which a new run drops.
         """
         self._run_depends = []
-        self._run_artifacts: dict[str, dict[str, Any]] = {}
+        self._run_ctx = self._run_ctx.reset(is_resumed=self.is_resumed)
         self._completed_loops = 0
-        self._tool_file_suffixes.clear()
-        self._blocked_tool_run_ids.clear()
-        self._offered_names_cache = None
-        self._tool_by_names_cache = None
-        self._effective_schemas_cache = None
-        self._cached_tool_tokens = None
-        self._cached_rf_tokens = None
-        self._cached_system_tokens = None
         self.system_prompt_manager.reset()
 
         if not self.is_resumed:
@@ -4005,17 +4101,9 @@ class Agent(AgentIterativeCheckpointMixin, Node):
                 # A clone keeps its outputs apart from the agent's, so neither's next run drops the other's.
                 "_kept_outputs": lambda _self: None,
                 "system_prompt_manager": lambda _self: _self.system_prompt_manager.clone(),
-                "_blocked_tool_run_ids": lambda _self: set(),
-                "_tool_file_suffixes": lambda _self: {},
-                "_tool_files_in_flight": lambda _self: {},
+                "_run_ctx": lambda _self: AgentRunContext(),
                 "_renamed_tool_notices": lambda _self: set(),
                 "_excluded_tool_ids": lambda _self: set(_self._excluded_tool_ids),
-                "_offered_names_cache": lambda _self: None,
-                "_tool_by_names_cache": lambda _self: None,
-                "_effective_schemas_cache": lambda _self: None,
-                "_cached_tool_tokens": lambda _self: None,
-                "_cached_rf_tokens": lambda _self: None,
-                "_cached_system_tokens": lambda _self: None,
             }
         )
         return base
