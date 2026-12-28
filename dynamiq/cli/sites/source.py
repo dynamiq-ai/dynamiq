@@ -72,10 +72,21 @@ def _walk(root: Path) -> list[str]:
     return names
 
 
+def _in_git_repository(root: Path) -> bool:
+    if os.environ.get("GIT_DIR"):
+        return True
+    return any((folder / ".git").exists() for folder in (root, *root.parents))
+
+
 def _git_files(root: Path) -> list[str] | None:
+    """The files git would commit, or None when `root` is in no git repository. Inside one, any
+    failure of git stops the push: walking the folder instead would upload what .gitignore leaves
+    out."""
+    if not _in_git_repository(root):
+        return None
     git = shutil.which("git")
     if git is None:
-        return None
+        raise SourceError("The code is in a git repository, but git is not installed to list its files.")
     try:
         result = subprocess.run(  # nosec B603
             [git, "ls-files", "--cached", "--others", "--exclude-standard", "-z"],
@@ -85,9 +96,6 @@ def _git_files(root: Path) -> list[str] | None:
         )
     except subprocess.CalledProcessError as exc:
         error = exc.stderr.decode(errors="replace").strip()
-        if "not a git repository" in error:
-            return None
-        # Walking the folder instead would upload what .gitignore leaves out.
         raise SourceError(f"git could not list the files to push: {error}") from exc
     # A file that git still tracks but that was deleted from the folder is gone from the code.
     names = [n for n in result.stdout.decode().split("\0") if n]
@@ -122,8 +130,17 @@ def pack(root: Path) -> Source:
         # A fixed time in the gzip header and the entries makes the same code pack the same.
         with open(path, "wb") as out, gzip.GzipFile(filename="", fileobj=out, mode="wb", mtime=0) as gz:
             with tarfile.open(fileobj=gz, mode="w", format=tarfile.PAX_FORMAT) as tar:
+                total = 0
                 for file in files:
-                    _add(tar, root / file, file)
+                    try:
+                        total += _add(tar, root / file, file)
+                    except OSError as exc:
+                        raise SourceError(f"Could not read {file}: {exc}. Push again once it stops changing.") from exc
+                    if total > MAX_UNPACKED_BYTES:
+                        raise SourceError(
+                            f"The code is over {MAX_UNPACKED_BYTES >> 20} MB. "
+                            "Leave out what the build installs or makes, with .gitignore."
+                        )
         size = path.stat().st_size
         if size > MAX_ARCHIVE_BYTES:
             raise SourceError(
@@ -147,10 +164,12 @@ def _through_link(root: Path, name: str) -> bool:
     return False
 
 
-def _add(tar: tarfile.TarFile, path: Path, name: str) -> None:
-    info = tarfile.TarInfo(name)
-    info.size = path.stat().st_size
-    info.mode = 0o755 if os.access(path, os.X_OK) else 0o644
-    info.mtime = 0
+def _add(tar: tarfile.TarFile, path: Path, name: str) -> int:
+    """Adds the file and returns its size. Raises OSError when the file shrinks while it is read."""
     with open(path, "rb") as handle:
+        info = tarfile.TarInfo(name)
+        info.size = os.fstat(handle.fileno()).st_size
+        info.mode = 0o755 if os.access(path, os.X_OK) else 0o644
+        info.mtime = 0
         tar.addfile(info, handle)
+    return info.size

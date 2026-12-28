@@ -1,6 +1,6 @@
 """`dynamiq site`: push the code of a site, publish it and watch it.
 
-The commands that print data take --json, which prints only JSON on stdout; what a person reads
+The commands that print data take --json (all but logs and open), which prints only JSON on stdout; what a person reads
 while a command waits goes to stderr. A command that fails exits with 1 and prints the error on
 stderr; push and publish still print the failed version or publish as JSON when asked to.
 """
@@ -113,16 +113,17 @@ def _wait(api: ApiClient, path: str, ended: tuple[str, ...], timeout: float, doi
         time.sleep(POLL_SECONDS)
 
 
-def _list(api: ApiClient, path: str, params: dict | None, doing: str, limit: int) -> list[dict]:
+def _list(api: ApiClient, path: str, params: dict | None, doing: str, limit: int | None = None) -> list[dict]:
+    """Reads pages until `limit` items, or every page when `limit` is None."""
     items: list[dict] = []
     page = 1
-    while len(items) < limit:
+    while limit is None or len(items) < limit:
         batch = _data(api.get(path, params={**(params or {}), "page": page, "page_size": PAGE_SIZE}), doing) or []
         items.extend(batch)
         if len(batch) < PAGE_SIZE:
             break
         page += 1
-    return items[:limit]
+    return items if limit is None else items[:limit]
 
 
 def _log_lines(api: ApiClient, path: str, follow: bool):
@@ -162,7 +163,7 @@ def _log_tail(api: ApiClient, path: str) -> str:
 @with_api_and_settings
 def list_sites(*, api: ApiClient, settings: Settings, as_json: bool):
     """List the sites of the current project."""
-    sites = _list(api, "/v1/sites", {"project_id": require_project(settings)}, "list the sites", limit=10_000)
+    sites = _list(api, "/v1/sites", {"project_id": require_project(settings)}, "list the sites")
 
     def human(items):
         if not items:
@@ -267,7 +268,7 @@ def push_site(*, api: ApiClient, settings: Settings, site_id: str | None, no_wai
 
 
 def _find_version(api: ApiClient, site_id: str, number: int | None) -> dict:
-    versions = _list(api, f"/v1/sites/{site_id}/versions", None, "list the versions", limit=10_000)
+    versions = _list(api, f"/v1/sites/{site_id}/versions", None, "list the versions")
     if number is None:
         ready = [v for v in versions if v.get("status") == "ready"]
         if not ready:
@@ -464,7 +465,7 @@ def site_logs(
         path = f"/v1/site-deployments/{deployment_id}/logs"
     elif number is not None:
         site_id = _site_id(site_id)
-        versions = _list(api, f"/v1/sites/{site_id}/versions", None, "list the versions", limit=10_000)
+        versions = _list(api, f"/v1/sites/{site_id}/versions", None, "list the versions")
         match = next((v for v in versions if v.get("version") == number), None)
         if match is None:
             raise click.ClickException(f"The site has no version {number}.")

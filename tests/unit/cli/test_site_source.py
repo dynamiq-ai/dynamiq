@@ -1,5 +1,6 @@
 import subprocess
 import tarfile
+from types import SimpleNamespace
 
 import pytest
 
@@ -39,7 +40,7 @@ def test_list_files_follows_gitignore(tmp_path):
 
 
 def test_list_files_without_git(tmp_path, monkeypatch):
-    monkeypatch.setattr(source, "_git_files", lambda root: None)
+    monkeypatch.setattr(source, "_in_git_repository", lambda root: False)
     (tmp_path / "node_modules").mkdir()
     (tmp_path / "node_modules" / "a.js").write_text("x")
     (tmp_path / "src").mkdir()
@@ -112,3 +113,21 @@ def test_a_git_failure_stops_the_push(tmp_path):
 
     with pytest.raises(SourceError, match="git could not list"):
         list_files(tmp_path)
+
+
+def test_a_repository_without_git_stops_the_push(tmp_path, monkeypatch):
+    (tmp_path / ".git").mkdir()
+    (tmp_path / "a.ts").write_text("a")
+    monkeypatch.setattr(source.shutil, "which", lambda name: None)
+
+    with pytest.raises(SourceError, match="git is not installed"):
+        list_files(tmp_path)
+
+
+def test_pack_stops_when_a_file_shrinks(tmp_path, monkeypatch):
+    (tmp_path / "a.ts").write_text("abc")
+    real_fstat = source.os.fstat
+    monkeypatch.setattr(source.os, "fstat", lambda fd: SimpleNamespace(st_size=real_fstat(fd).st_size + 10))
+
+    with pytest.raises(SourceError, match="Could not read a.ts"):
+        pack(tmp_path)
