@@ -1,14 +1,16 @@
-"""`dynamiq site`: push the code of a site, publish it and watch it.
+"""`dynamiq site`: start a site, push its code, publish it and watch it.
 
-The commands that print data take --json (all but logs and open), which prints only JSON on stdout; what a person reads
-while a command waits goes to stderr. A command that fails exits with 1 and prints the error on
-stderr; push and publish still print the failed version or publish as JSON when asked to.
+Every command but logs, open and guide takes --json, which prints only JSON on stdout; what a
+person reads while a command waits goes to stderr. A command that fails exits with 1 and prints
+the error on stderr; push and publish still print the failed version or publish as JSON when
+asked to.
 """
 
 import json
 import time
 import webbrowser
 from collections.abc import Callable
+from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit, urlunsplit
 
@@ -20,6 +22,7 @@ from dynamiq.cli.commands.context import with_api_and_settings
 from dynamiq.cli.commands.workflow import require_project
 from dynamiq.cli.config import Settings
 from dynamiq.cli.sites.link import MANIFEST_FILE, find_root, read_site_id, resolve_site_id, write_link
+from dynamiq.cli.sites.scaffold import TemplateError, copy_template, guide
 from dynamiq.cli.sites.source import SourceError, pack
 
 site = click.Group(name="site", help="Build, publish and watch sites.")
@@ -156,6 +159,36 @@ def _log_tail(api: ApiClient, path: str) -> str:
     except click.ClickException:
         return ""
     return "\n".join(lines[-LOG_TAIL_LINES:])
+
+
+@site.command("init")
+@click.argument("folder", type=click.Path(file_okay=False, path_type=Path), default=".")
+@json_option
+def init_site(folder: Path, as_json: bool):
+    """Start a site from the template in FOLDER, a new or empty folder. Needs no network."""
+    try:
+        written = copy_template(folder)
+    except TemplateError as exc:
+        raise click.ClickException(str(exc)) from exc
+
+    def human(_):
+        click.echo(f"Started a site in {folder}.")
+        click.echo("Next:")
+        if folder.resolve() != Path.cwd():
+            click.echo(f"  cd {folder}")
+        click.echo("  npm install")
+        click.echo('  dynamiq site create --name "My site"')
+        click.echo("  dynamiq site push")
+        click.echo("  dynamiq site publish")
+        click.echo("AGENTS.md tells AI tools such as Claude Code and Codex how to work on it.")
+
+    _print(as_json, {"folder": str(folder.resolve()), "files": written}, human)
+
+
+@site.command("guide")
+def site_guide():
+    """Print the guide for AI tools, for code that didn't start from the template."""
+    click.echo(guide(), nl=False)
 
 
 @site.command("list")
