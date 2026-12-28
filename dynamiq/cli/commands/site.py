@@ -36,6 +36,8 @@ site = click.Group(name="site", help="Build, publish and watch sites.")
 POLL_SECONDS = 2.0
 BUILD_TIMEOUT_SECONDS = 20 * 60
 PUBLISH_TIMEOUT_SECONDS = 20 * 60
+# Longer than Dynamiq waits to start a run, 10 minutes, and for the site to end it, 5 minutes.
+RUN_TIMEOUT_SECONDS = 17 * 60
 UPLOAD_TIMEOUT_SECONDS = 10 * 60
 PAGE_SIZE = 100
 # How long `logs` waits for another line before it stops, when it doesn't follow.
@@ -48,6 +50,12 @@ LOG_TAIL_LINES = 60
 
 VERSION_ENDED = ("ready", "failed")
 DEPLOYMENT_ENDED = ("succeeded", "failed", "canceled")
+RUN_ENDED = ("succeeded", "failed", "skipped", "unknown")
+RUN_FAILURES = {
+    "failed": "failed",
+    "skipped": "was skipped",
+    "unknown": "was lost, and may have done its work",
+}
 
 site_option = click.option(
     "--site",
@@ -111,10 +119,14 @@ def _dashboard_url(settings: Settings, path: str) -> str | None:
 
 def _wait(api: ApiClient, path: str, ended: tuple[str, ...], timeout: float, doing: str) -> dict:
     """Polls `path` until its status is one of `ended`, saying each new status on stderr."""
+    return _wait_for(lambda: _data(api.get(path), doing), ended, timeout)
+
+
+def _wait_for(read: Callable[[], dict], ended: tuple[str, ...], timeout: float) -> dict:
     deadline = time.monotonic() + timeout
     last = None
     while True:
-        data = _data(api.get(path), doing)
+        data = read()
         status = data.get("status")
         if status != last:
             _say(f"  {status}")
@@ -299,6 +311,8 @@ def dev_site(port: int, as_email: str | None, failures: tuple[str, ...], reset: 
         streams.append(_follow(run, run.edge, "dynamiq"))
         _start_site(run, streams, run.manifest)
         _say(f"\nThe site is at http://localhost:{port}, seen by {visitor.email}. Press Ctrl+C to stop.\n")
+        for name in run.manifest.schedules:
+            _say(f"Try the schedule {name} with `dynamiq site run-schedule {name} --local`.")
         known = local.snapshot(root) if watch else {}
         while True:
             time.sleep(1)
@@ -549,6 +563,8 @@ def publish_site(
             warned = True
     if warned and not yes:
         _confirm("Publish anyway?")
+    for s in version.get("schedules") or []:
+        _say(f"Schedule {s['name']}: {_schedule_time(s)}")
 
     response = api.post(f"/v1/site-versions/{version['id']}/publish", json={"confirm": yes})
     refusal = None if ok(response) else ApiError(response, "publish")
@@ -720,6 +736,107 @@ def list_calls(*, api: ApiClient, settings: Settings, site_id: str | None, limit
             click.echo(f"{c['started_at']}  {c['connector_name']}/{c['tool']}  {c['status']}{error}")
 
     _print(as_json, calls, human)
+
+
+def _schedule_time(schedule: dict) -> str:
+    return f"{schedule['cron']} ({schedule['timezone']})"
+
+
+def _run_line(run: dict) -> str:
+    error = f"  {run['error']}" if run.get("error") else ""
+    return f"{run.get('scheduled_for') or run['created_at']}  {run['status']}{error}"
+
+
+def _find_schedule(api: ApiClient, site_id: str, name: str) -> dict:
+    schedules = _data(api.get(f"/v1/sites/{site_id}/schedules"), "list the schedules") or []
+    for s in schedules:
+        if s["name"] == name:
+            return s
+    names = ", ".join(s["name"] for s in schedules) or "none"
+    raise click.ClickException(f'The live version has no schedule named "{name}". It has: {names}.')
+
+
+@site.command("schedules")
+@click.argument("name", required=False)
+@site_option
+@click.option("--limit", type=int, default=20, show_default=True, help="How many runs of NAME to list.")
+@json_option
+@with_api_and_settings
+def list_schedules(
+    *, api: ApiClient, settings: Settings, name: str | None, site_id: str | None, limit: int, as_json: bool
+):
+    """List the live version's schedules, or the runs of the schedule NAME, newest first."""
+    site_id = _site_id(site_id)
+    if name is not None:
+        schedule = _find_schedule(api, site_id, name)
+        runs = _list(api, f"/v1/site-schedules/{schedule['id']}/runs", None, "list the runs", limit)
+
+        def human_runs(rows):
+            if not rows:
+                _say("The schedule has not run yet.")
+            for r in rows:
+                click.echo(_run_line(r))
+
+        _print(as_json, runs, human_runs)
+        return
+
+    schedules = _data(api.get(f"/v1/sites/{site_id}/schedules"), "list the schedules") or []
+
+    def human(rows):
+        if not rows:
+            _say("The live version has no schedules.")
+        for s in rows:
+            if s.get("paused_at"):
+                due = "turned off"
+            elif s.get("next_run_at"):
+                due = f"next at {s['next_run_at']}"
+            else:
+                due = "not running, as the site is offline"
+            click.echo(f"{s['name']}  {_schedule_time(s)}  {due}")
+            if s.get("last_run"):
+                click.echo(f"  last: {_run_line(s['last_run'])}")
+
+    _print(as_json, schedules, human)
+
+
+@site.command("run-schedule")
+@click.argument("name")
+@site_option
+@click.option("--local", "on_local", is_flag=True, help="Run it on the site that `dynamiq site dev` runs here.")
+@json_option
+def run_schedule(name: str, site_id: str | None, on_local: bool, as_json: bool):
+    """Run the schedule NAME now, on the live site, and wait until it has ended."""
+    if on_local:
+        try:
+            error = local.run_schedule(find_root(), name)
+        except local.DevError as exc:
+            raise click.ClickException(str(exc)) from exc
+        run = {"status": "failed" if error else "succeeded", "error": error}
+    else:
+        run = _run_live_schedule(name=name, site_id=site_id)
+
+    if as_json:
+        click.echo(json.dumps(run, indent=2, ensure_ascii=False))
+    if run["status"] != "succeeded":
+        raise click.ClickException(f"The run {RUN_FAILURES[run['status']]}: {run.get('error') or 'see the log'}")
+    if not as_json:
+        click.echo("The run succeeded.")
+
+
+@with_api_and_settings
+def _run_live_schedule(*, api: ApiClient, settings: Settings, name: str, site_id: str | None) -> dict:
+    schedule = _find_schedule(api, _site_id(site_id), name)
+    path = f"/v1/site-schedules/{schedule['id']}"
+    started = _data(api.post(f"{path}/run"), f"run {name}")
+    _say(f"Running {name} on the live site:")
+
+    def read() -> dict:
+        for run in _list(api, f"{path}/runs", None, "follow the run", PAGE_SIZE):
+            if run["id"] == started["id"]:
+                return run
+        raise click.ClickException("The run is gone: the site or its schedule was deleted.")
+
+    return _wait_for(read, RUN_ENDED, RUN_TIMEOUT_SECONDS)
 
 
 @site.command("open")

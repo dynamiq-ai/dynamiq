@@ -58,6 +58,12 @@ def test_read_manifest_refuses_an_unknown_account_owner(tmp_path):
         local.read_manifest(tmp_path)
 
 
+def test_read_manifest_with_schedules(tmp_path):
+    manifest(tmp_path, "schedules:\n  - name: report\n    cron: 0 8 * * *\n")
+
+    assert local.read_manifest(tmp_path).schedules == ["report"]
+
+
 def test_read_manifest_without_a_database(tmp_path):
     (tmp_path / "dynamiq.site.yaml").write_text("version: 1\nruntime:\n  health: /up\n")
 
@@ -141,6 +147,7 @@ def test_plan_refuses_files_in_folders(tmp_path):
         "        max_per_minute: many\n",
         "version: 1\nruntime:\n  health: /up\nconnectors:\n  - tools: []\n",
         "version: 1\nruntime:\n  health: /up\ndatabase:\n  migrations: [a]\n",
+        "version: 1\nruntime:\n  health: /up\nschedules:\n  - cron: 0 8 * * *\n",
     ],
 )
 def test_read_manifest_refuses_a_broken_manifest_with_a_dev_error(tmp_path, text):
@@ -255,3 +262,28 @@ def test_only_the_edge_is_published_and_only_on_localhost(tmp_path):
     assert f"{tmp_path.resolve()}:/project:ro" in edge
     assert ("network", "connect", "--alias", "dynamiq", run.internal, run.edge) in docker.calls
     run.stop()
+
+
+class EdgeDocker(FakeDocker):
+    def __init__(self, running, answer=""):
+        super().__init__()
+        self.answers = {"inspect": "true\n" if running else "", "exec": answer}
+
+    def run(self, *args, input=None, check=True):
+        super().run(*args)
+        return self.answers[args[0]]
+
+
+def test_run_schedule_asks_the_edge_of_this_folder(tmp_path):
+    docker = EdgeDocker(running=True, answer='{"status": "failed", "error": "why"}')
+
+    assert local.run_schedule(tmp_path, "a/b", docker) == "why"
+
+    args = docker.calls[-1]
+    assert args[:2] == ("exec", local.container_prefix(tmp_path) + "-edge")
+    assert args[-1] == "http://127.0.0.1:8080/_dynamiq/schedules/a%2Fb"
+
+
+def test_run_schedule_needs_a_site_that_runs(tmp_path):
+    with pytest.raises(DevError, match="dynamiq site dev"):
+        local.run_schedule(tmp_path, "report", EdgeDocker(running=False))

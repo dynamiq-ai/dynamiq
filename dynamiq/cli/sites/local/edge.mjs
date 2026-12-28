@@ -8,9 +8,12 @@
 //   declared, the visitor's identity is valid and there when a call uses the visitor's account, and
 //   the limit per minute holds.
 //
+// The edge also runs a schedule when `dynamiq site run-schedule --local` asks for it from inside the
+// container. It never does so by itself.
+//
 // The configuration comes from /config/config.json, which the CLI writes and rewrites; it is read
 // again for every request.
-import { createHash, generateKeyPairSync, sign, verify } from "node:crypto";
+import { createHash, generateKeyPairSync, randomUUID, sign, verify } from "node:crypto";
 import { readFileSync } from "node:fs";
 import http from "node:http";
 import { pipeline } from "node:stream";
@@ -19,7 +22,9 @@ const CONFIG_FILE = "/config/config.json";
 const SAMPLES = "/project/samples";
 const SITE = { host: "site", port: 8080 };
 const TOKEN_TYPE = "site-identity+jwt";
-const IDENTITY_TTL = 60;
+const SCHEDULE_TOKEN_TYPE = "site-schedule+jwt";
+const TOKEN_TTL = 60;
+const RUN_LIMIT_MS = 5 * 60_000;
 
 // Where the link of a refused call leads, in place of the dashboard.
 const DASHBOARD_PATH = "/_dynamiq/dashboard";
@@ -65,16 +70,22 @@ function b64(value) {
 }
 
 function signIdentity(cfg) {
-  const now = Math.floor(Date.now() / 1000);
-  const body = `${b64({ alg: "ES256", kid, typ: TOKEN_TYPE })}.${b64({
-    iss: "dynamiq",
-    aud: [cfg.audience],
+  return signToken(cfg, TOKEN_TYPE, {
     sub: cfg.visitor.user_id,
-    iat: now,
-    exp: now + IDENTITY_TTL,
     email: cfg.visitor.email,
     name: cfg.visitor.name,
     org_id: cfg.visitor.org_id,
+  });
+}
+
+function signToken(cfg, typ, claims) {
+  const now = Math.floor(Date.now() / 1000);
+  const body = `${b64({ alg: "ES256", kid, typ })}.${b64({
+    iss: "dynamiq",
+    aud: [cfg.audience],
+    iat: now,
+    exp: now + TOKEN_TTL,
+    ...claims,
   })}`;
   const signature = sign("sha256", Buffer.from(body), { key: privateKey, dsaEncoding: "ieee-p1363" });
   return `${body}.${signature.toString("base64url")}`;
@@ -173,8 +184,58 @@ function edgePage(res, status, text) {
   res.end(text + "\n");
 }
 
+// runSchedule calls the site as live does when the schedule is due, and answers with how it went.
+function runSchedule(res, name, cfg) {
+  const done = (error) => {
+    if (res.writableEnded) return;
+    console.log(`edge: schedule ${name} ${error ? `failed: ${error}` : "succeeded"}`);
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(JSON.stringify({ status: error ? "failed" : "succeeded", error: error ?? null }));
+  };
+  if (!cfg.schedules.includes(name)) {
+    done(`dynamiq.site.yaml has no schedule named "${name}".`);
+    return;
+  }
+  const path = `/_dynamiq/schedules/${name}`;
+  const host = new URL(cfg.site_url).host;
+  const token = signToken(cfg, SCHEDULE_TOKEN_TYPE, {
+    jti: randomUUID(),
+    schedule: name,
+    scheduled_for: new Date().toISOString(),
+  });
+  const request = http.request({
+    ...SITE,
+    method: "POST",
+    path,
+    agent: false,
+    signal: AbortSignal.timeout(RUN_LIMIT_MS),
+    headers: {
+      host,
+      "user-agent": "Dynamiq",
+      "content-length": "0",
+      "x-forwarded-host": host,
+      "x-forwarded-proto": "http",
+      "dynamiq-schedule": token,
+    },
+  }, (r) => {
+    r.destroy();
+    if (r.statusCode >= 200 && r.statusCode < 300) done();
+    else if (r.statusCode === 404) done(`The site answered with the status 404. It needs a handler for POST ${path}.`);
+    else done(`The site answered with the status ${r.statusCode}. Its log may say why.`);
+  });
+  request.on("error", (err) => done(err.name === "TimeoutError" || err.code === "ABORT_ERR"
+    ? "The site did not answer within 5 minutes, so the run was given up."
+    : "The site did not answer. It may have stopped or restarted during the run, and its log may say why."));
+  request.end();
+}
+
 const edge = http.createServer((req, res) => {
   const cfg = config();
+  const schedule = /^\/_dynamiq\/schedules\/([^/?]+)$/.exec(req.url)?.[1];
+  if (schedule && req.method === "POST" && /^(::1|(::ffff:)?127\.)/.test(req.socket.remoteAddress ?? "")) {
+    runSchedule(res, schedule, cfg);
+    return;
+  }
   if (req.url === "/_dynamiq/health") {
     const check = http.get({ ...SITE, path: cfg.health, timeout: 5000 }, (r) => {
       r.resume();

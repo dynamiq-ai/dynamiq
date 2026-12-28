@@ -549,3 +549,130 @@ def test_list_reads_every_page(folder):
     assert result.exit_code == 0, result.output
     assert len(json.loads(result.output)) == site_module.PAGE_SIZE + 1
     assert [kwargs["params"]["page"] for _, _, kwargs in api.calls] == [1, 2]
+
+
+def schedule_body(**overrides):
+    body = {
+        "id": "s-1",
+        "name": "report",
+        "cron": "0 8 * * *",
+        "timezone": "Europe/Kyiv",
+        "next_run_at": "2026-12-29T06:00:00Z",
+        "paused_at": None,
+    }
+    return {**body, **overrides}
+
+
+def run_body(status, run_id="r-1", **overrides):
+    body = {
+        "id": run_id,
+        "status": status,
+        "scheduled_for": None,
+        "created_at": "2026-12-28T09:00:00Z",
+        "error": None,
+    }
+    return {**body, **overrides}
+
+
+def schedules_api(schedules, runs=None):
+    return FakeApi(
+        {
+            ("GET", f"/v1/sites/{SITE_ID}/schedules"): [response(200, {"data": schedules})],
+            ("GET", "/v1/site-schedules/s-1/runs"): [response(200, {"data": r}) for r in runs or []],
+            ("POST", "/v1/site-schedules/s-1/run"): [response(200, {"data": run_body("pending")})],
+        }
+    )
+
+
+def test_schedules_say_when_they_run_next_and_how_they_went(folder):
+    linked(folder)
+    failed = run_body("failed", scheduled_for="2026-12-28T06:00:00Z", error="The site answered with the status 500.")
+    api = schedules_api(
+        [
+            schedule_body(last_run=failed),
+            schedule_body(id="s-2", name="off", next_run_at=None, paused_at="2026-12-28T06:00:00Z"),
+            schedule_body(id="s-3", name="offline", next_run_at=None),
+        ]
+    )
+
+    result = run(api, ["schedules"])
+
+    assert result.exit_code == 0, result.output
+    assert "report  0 8 * * * (Europe/Kyiv)  next at 2026-12-29T06:00:00Z" in result.output
+    assert "last: 2026-12-28T06:00:00Z  failed  The site answered with the status 500." in result.output
+    assert "off  0 8 * * * (Europe/Kyiv)  turned off" in result.output
+    assert "offline  0 8 * * * (Europe/Kyiv)  not running, as the site is offline" in result.output
+
+
+def test_schedules_lists_the_runs_of_one(folder):
+    linked(folder)
+    api = schedules_api([schedule_body()], [[run_body("succeeded")]])
+
+    result = run(api, ["schedules", "report"])
+
+    assert result.exit_code == 0, result.output
+    assert result.output == "2026-12-28T09:00:00Z  succeeded\n"
+
+
+def test_run_schedule_waits_for_its_own_run(folder):
+    linked(folder)
+    newer = run_body("skipped", run_id="r-2")
+    api = schedules_api([schedule_body()], [[run_body("running")], [newer, run_body("succeeded")]])
+
+    result = run(api, ["run-schedule", "report"])
+
+    assert result.exit_code == 0, result.output
+    assert "The run succeeded." in result.output
+    assert api.paths("POST") == ["/v1/site-schedules/s-1/run"]
+
+
+@pytest.mark.parametrize(
+    ("status", "message"),
+    [
+        ("failed", "The run failed: why"),
+        ("skipped", "The run was skipped: why"),
+        ("unknown", "The run was lost, and may have done its work: why"),
+    ],
+)
+def test_run_schedule_fails_unless_the_run_succeeds(folder, status, message):
+    linked(folder)
+    api = schedules_api([schedule_body()], [[run_body(status, error="why")]])
+
+    result = run(api, ["run-schedule", "report"])
+
+    assert result.exit_code == 1
+    assert message in result.output
+
+
+def test_run_schedule_names_the_schedules_there_are(folder):
+    linked(folder)
+
+    result = run(schedules_api([schedule_body()]), ["run-schedule", "daily"])
+
+    assert result.exit_code == 1
+    assert 'no schedule named "daily". It has: report.' in result.output
+
+
+@pytest.mark.parametrize(("error", "exit_code"), [(None, 0), ("The site answered with the status 500.", 1)])
+def test_run_schedule_on_the_local_site_needs_no_site(folder, monkeypatch, error, exit_code):
+    (folder / MANIFEST_FILE).write_text("version: 1\n")
+    monkeypatch.setattr(site_module.local, "run_schedule", lambda root, name: error)
+    api = FakeApi()
+
+    result = run(api, ["run-schedule", "report", "--local", "--json"])
+
+    assert result.exit_code == exit_code
+    assert json.JSONDecoder().raw_decode(result.output)[0]["error"] == error
+    assert api.calls == []
+
+
+def test_publish_names_the_schedules(folder):
+    linked(folder)
+    api = publish_api([response(200, {"data": {"id": "d-1", "status": "pending"}})])
+    version = api.answers[("GET", "/v1/site-versions/v-2")][0].json()["data"]
+    version["schedules"] = [{"name": "report", "cron": "0 8 * * *", "timezone": "UTC"}]
+
+    result = run(api, ["publish"])
+
+    assert result.exit_code == 0, result.output
+    assert "Schedule report: 0 8 * * * (UTC)" in result.output
