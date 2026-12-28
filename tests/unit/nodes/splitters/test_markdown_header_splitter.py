@@ -140,3 +140,27 @@ def test_markdown_header_splitter_keeps_each_line_in_document_order():
 
     assert [chunk.content for chunk in chunks] == ["intro", "# H1", "l1", "l2", "## H2", "l3"]
     assert chunks[5].metadata["h2"] == "H2"
+
+
+def test_markdown_header_splitter_keeps_blank_lines_inside_a_code_fence():
+    splitter = MarkdownHeaderSplitter()
+    splitter.init_components()
+    text = "# Title\n\n```python\ndef f():\n\n    return 1\n```\n"
+
+    chunks = splitter.execute(splitter.input_schema(documents=[Document(content=text)]))["documents"]
+
+    assert len(chunks) == 1
+    assert "def f():\n\n    return 1" in chunks[0].content
+
+
+def test_markdown_header_splitter_keeps_blank_lines_in_an_indented_block_inside_a_fence():
+    splitter = MarkdownHeaderSplitter()
+    splitter.init_components()
+    text = "# Title\n\n~~~\nline one\n\n\nline two\n~~~\nafter\n"
+
+    chunks = splitter.execute(splitter.input_schema(documents=[Document(content=text)]))["documents"]
+
+    assert len(chunks) == 1
+    assert "line one\n\n\nline two" in chunks[0].content
+    # A blank line outside the fence still separates nothing: prose lines stay joined as before.
+    assert chunks[0].content.endswith("~~~\nafter")

@@ -59,20 +59,25 @@ class MarkdownHeaderSplitterComponent(BaseModel):
         active_headers: dict[str, str] = {}
         header_stack: list[tuple[int, str]] = []
         chunks: list[dict[str, Any]] = []
-        current_lines: list[str] = []
+        # Each buffered line is kept with whether it is inside a fenced code block: a blank line
+        # separates paragraphs outside a fence, but inside one it is part of the code.
+        current_lines: list[tuple[str, bool]] = []
         in_code_block = False
         opening_fence = ""
 
         def flush(metadata: dict[str, str]) -> None:
-            content = "\n".join(line for line in current_lines if line)
+            content = "\n".join(line for line, in_fence in current_lines if line or in_fence)
             if content.strip():
                 chunks.append({"content": content, "metadata": dict(metadata)})
+
+        def buffer(line: str) -> None:
+            current_lines.append((line, in_code_block))
 
         def append_content_line(line: str, stripped: str) -> None:
             if self.return_each_line and stripped:
                 chunks.append({"content": line, "metadata": dict(active_headers)})
             else:
-                current_lines.append(line)
+                buffer(line)
 
         for line in lines:
             stripped = line.strip()
@@ -111,13 +116,13 @@ class MarkdownHeaderSplitterComponent(BaseModel):
                     # Emitted now: content lines go out as they are read, so a buffered heading would follow them.
                     chunks.append({"content": line, "metadata": dict(active_headers)})
                 else:
-                    current_lines.append(line)
+                    buffer(line)
                 continue
 
             if self.return_each_line and stripped:
                 chunks.append({"content": line, "metadata": dict(active_headers)})
             else:
-                current_lines.append(line)
+                buffer(line)
 
         if current_lines:
             flush(active_headers)
