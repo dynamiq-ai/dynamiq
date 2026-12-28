@@ -7,6 +7,7 @@ asked to.
 """
 
 import json
+import shlex
 import time
 import webbrowser
 from collections.abc import Callable
@@ -175,7 +176,7 @@ def init_site(folder: Path, as_json: bool):
         click.echo(f"Started a site in {folder}.")
         click.echo("Next:")
         if folder.resolve() != Path.cwd():
-            click.echo(f"  cd {folder}")
+            click.echo(f"  cd {shlex.quote(str(folder))}")
         click.echo("  npm install")
         click.echo('  dynamiq site create --name "My site"')
         click.echo("  dynamiq site push")

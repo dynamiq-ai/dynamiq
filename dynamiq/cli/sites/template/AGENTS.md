@@ -6,7 +6,8 @@ services only through the accounts a person connected to it in the Dynamiq dashb
 
 ## Commands
 
-Run them in this order. Each takes `--json` and exits with a non-zero code when it fails.
+Run them in this order. Each exits with a non-zero code when it fails, and all but `logs` take
+`--json` for output a program can read.
 
 1. `dynamiq site dev` runs the site on this computer the way Dynamiq runs it. Use it to try every
    change.
@@ -48,7 +49,8 @@ The first time, `dynamiq site create --name "NAME"` makes the site and links thi
   other addresses, and `eval` doesn't run.
 - Don't use paths under `/_dynamiq/`: Dynamiq answers them itself.
 - When a call is refused, show the refusal's message and link to the person as they are, and don't
-  retry on your own. A `limit_reached` says how long to wait.
+  retry on your own. A `limit_reached` says how long to wait. After `outcome_unknown` the call may
+  have happened: check before repeating one that changes something.
 - Pass the visitor to `call` when a call is made for them, and an idempotency key for a call that
   changes something, such as sending an email.
 - When a command answers with a link to the dashboard, such as to connect an account or confirm a

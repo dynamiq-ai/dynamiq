@@ -3,9 +3,8 @@ network and always matches the commands of its CLI."""
 
 import json
 import re
-import shutil
 from importlib import resources
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 # Files that carry another name inside the package, since the package build would otherwise read
 # them as its own.
@@ -44,20 +43,26 @@ def copy_template(target: Path) -> list[str]:
             raise TemplateError(f"{target} is not empty. Run `dynamiq site init` in a new folder.")
     target.mkdir(parents=True, exist_ok=True)
 
-    written = []
-    with resources.as_file(_root()) as source:
-        for path in sorted(source.rglob("*")):
-            if not path.is_file() or "__pycache__" in path.parts:
-                continue
-            relative = path.relative_to(source)
-            relative = relative.with_name(_RENAMED.get(relative.name, relative.name))
-            destination = target / relative
-            destination.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(path, destination)
-            written.append(relative.as_posix())
-
+    written: list[str] = []
+    _copy_tree(_root(), target, PurePosixPath(), written)
     _name_package(target, package_name(target))
     return written
+
+
+def _copy_tree(source, target: Path, relative: PurePosixPath, written: list[str]) -> None:
+    """Copies a folder of the package file by file, which works too when the package is installed
+    as a zip file."""
+    for entry in sorted(source.iterdir(), key=lambda e: e.name):
+        if entry.name == "__pycache__":
+            continue
+        name = _RENAMED.get(entry.name, entry.name) if entry.is_file() else entry.name
+        if entry.is_dir():
+            _copy_tree(entry, target, relative / name, written)
+            continue
+        destination = target.joinpath(*relative.parts, name)
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        destination.write_bytes(entry.read_bytes())
+        written.append((relative / name).as_posix())
 
 
 def _name_package(target: Path, name: str) -> None:

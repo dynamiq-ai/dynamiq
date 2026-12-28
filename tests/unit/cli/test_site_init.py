@@ -1,8 +1,10 @@
 import json
+import zipfile
 
 from click.testing import CliRunner
 
 from dynamiq.cli.commands.site import site
+from dynamiq.cli.sites import scaffold
 from dynamiq.cli.sites.source import list_files
 
 
@@ -63,3 +65,24 @@ def test_guide_prints_the_rules():
     assert result.exit_code == 0
     assert "__Host-" in result.output
     assert "dynamiq.site.yaml" in result.output
+
+
+def test_init_from_a_zipped_install(tmp_path, monkeypatch):
+    archive = tmp_path / "package.zip"
+    with zipfile.ZipFile(archive, "w") as zf:
+        zf.writestr("template/gitignore", "node_modules/\n")
+        zf.writestr("template/server/index.ts", "export {}\n")
+    monkeypatch.setattr(scaffold, "_root", lambda: zipfile.Path(archive, "template/"))
+
+    written = scaffold.copy_template(tmp_path / "site")
+
+    assert written == [".gitignore", "server/index.ts"]
+    assert (tmp_path / "site" / "server" / "index.ts").read_text() == "export {}\n"
+
+
+def test_init_quotes_the_folder_to_change_to(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+
+    result = init("Team Board")
+
+    assert "cd 'Team Board'" in result.output

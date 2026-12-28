@@ -18,16 +18,22 @@ export type Refusal = {
     | "identity_expired"
     | "identity_invalid"
     | "unreachable"
+    | "outcome_unknown"
     | (string & {});
   message: string;
   url?: string;
+
+  // What became of the call, when it got that far: "refused", "failed", "succeeded" (for
+  // "answer_too_large"), "running" or "unknown" (for "duplicate_call"). Check before repeating a
+  // call that changes something unless it is "refused".
+  status?: string;
 
   // For "limit_reached": how many seconds to wait before calling again.
   retryAfter?: number;
 };
 
 export type CallResult<T = unknown> =
-  | { ok: true; content: unknown; structuredContent: T }
+  | { ok: true; content: unknown; structuredContent: T | null }
   | { ok: false; refusal: Refusal };
 
 export type CallOptions = {
@@ -71,11 +77,23 @@ export async function call<T = unknown>(
       signal: AbortSignal.timeout(options.timeoutMs ?? 60_000),
     });
   } catch (err) {
-    return refused("unreachable", `The call to ${connector} could not be made: ${(err as Error).message}`);
+    // Only a refused connection means the call never left. After a timeout or a broken
+    // connection the call may still finish, so don't repeat one that changes something blindly.
+    const cause = (err as { cause?: { code?: string } }).cause;
+    if (cause?.code === "ECONNREFUSED" || cause?.code === "ENOTFOUND") {
+      return refused("unreachable", `The call to ${connector} could not be made.`);
+    }
+    return refused(
+      "outcome_unknown",
+      `The call to ${connector} got no answer. It may still have happened: check before trying again.`,
+    );
   }
 
   const body = (await response.json().catch(() => null)) as
-    | { data?: { content: unknown; structured_content: T }; error?: { code?: string; message?: string; url?: string } }
+    | {
+        data?: { content: unknown; structured_content: T | null };
+        error?: { code?: string; message?: string; url?: string; status?: string };
+      }
     | null;
   if (response.ok && body?.data) {
     return { ok: true, content: body.data.content, structuredContent: body.data.structured_content };
@@ -89,6 +107,7 @@ export async function call<T = unknown>(
       code: error?.code ?? "unknown",
       message: error?.message ?? `The call to ${connector} failed with HTTP ${response.status}.`,
       url: error?.url || undefined,
+      status: error?.status || undefined,
       retryAfter,
     },
   };

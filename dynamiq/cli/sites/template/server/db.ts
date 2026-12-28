@@ -6,3 +6,9 @@ export const db = new pg.Pool({
   connectionString: process.env.DATABASE_URL,
   max: 5,
 });
+
+// A connection that breaks while idle, such as when the database restarts, is replaced by the
+// pool. Without this listener Node would stop the whole site on it.
+db.on("error", (err) => {
+  console.error(`An idle database connection failed: ${err.message}`);
+});
