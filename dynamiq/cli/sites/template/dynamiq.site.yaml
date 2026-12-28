@@ -13,9 +13,19 @@ database:
 # The outside services the site calls, through accounts that a person connects in the dashboard.
 # Declare every tool before the code calls it; a person confirms each one before it works.
 #
+# With "account_owner: visitor", each visitor connects an account of their own, and the site uses it
+# only for them. Without it, the site has one account that it uses for every visitor. The limit of a
+# tool then counts for each visitor.
+#
 # connectors:
 #   - name: crm
 #     connector_slug: hubspot
 #     tools:
 #       - name: hubspot-search-crm
 #         max_per_minute: 30
+#   - name: mail
+#     connector_slug: gmail
+#     account_owner: visitor
+#     tools:
+#       - name: gmail-find-email
+#         max_per_minute: 10

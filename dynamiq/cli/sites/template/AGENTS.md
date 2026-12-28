@@ -2,7 +2,8 @@
 
 This folder is a site: a web app that Dynamiq runs for an organization, behind its sign-in. Visitors
 are the organization's own people. The site has a Postgres database of its own and reaches outside
-services only through the accounts a person connected to it in the Dynamiq dashboard.
+services only through accounts that people connected in the Dynamiq dashboard: one for the whole site,
+or each visitor's own.
 
 ## Commands
 
@@ -38,6 +39,31 @@ The first time, `dynamiq site create --name "NAME"` makes the site and links thi
   never holds a password, token or key of those services.
 - The site has no other way out to the internet, and its pages may load nothing from other
   addresses.
+
+## Whose account a connector uses
+
+Each connector in `dynamiq.site.yaml` uses one of two kinds of accounts:
+
+- The site's own, unless the manifest says otherwise. A person who manages the site connects it once,
+  and every visitor's calls go through it. Use it for what all visitors may see, such as a shared
+  CRM.
+- The visitor's, with `account_owner: visitor`. Each visitor connects theirs, and the site can use it
+  only for them. Use it for what belongs to a person, such as their email, calendar or files, and
+  when the service must hold each visitor to their own rights.
+
+With the visitor's account:
+
+- Pass the visitor of the request you are answering to every call. Without one it is refused with
+  `identity_required`. An identity lasts a minute, so a scheduled job can't use a visitor's account.
+- Expect `not_connected` at first, for every visitor. Show the refusal's message with its link as a
+  button that opens in a new tab: the visitor connects the account there and agrees to what the site
+  asks for. Let them try again when they come back.
+- Expect `not_agreed` when a new version asks for another tool or a higher limit. Show it the same
+  way.
+- Never show one visitor what another one's account answered. If the site has to keep an answer,
+  store the visitor's `userId` with it and read it back only for them.
+
+Try all of these on this computer with `--fail CONNECTOR/TOOL=not_connected` and the other codes.
 
 ## Rules that break the site when missed
 

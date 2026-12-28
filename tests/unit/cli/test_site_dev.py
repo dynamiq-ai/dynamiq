@@ -36,7 +36,26 @@ def test_read_manifest(tmp_path):
 
     assert m.health == "/healthz"
     assert m.migrations == "migrations"
-    assert m.connectors == {"crm": {"slug": "hubspot", "tools": {"search": 30}}}
+    assert m.connectors == {"crm": {"slug": "hubspot", "account_owner": "site", "tools": {"search": 30}}}
+
+
+def test_read_manifest_with_a_connector_of_visitors(tmp_path):
+    (tmp_path / "dynamiq.site.yaml").write_text(
+        "version: 1\nruntime:\n  health: /up\nconnectors:\n  - name: mail\n    connector_slug: gmail\n"
+        "    account_owner: visitor\n    tools: []\n"
+    )
+
+    assert local.read_manifest(tmp_path).connectors["mail"]["account_owner"] == "visitor"
+
+
+def test_read_manifest_refuses_an_unknown_account_owner(tmp_path):
+    (tmp_path / "dynamiq.site.yaml").write_text(
+        "version: 1\nruntime:\n  health: /up\nconnectors:\n  - name: mail\n    connector_slug: gmail\n"
+        "    account_owner: visitors\n"
+    )
+
+    with pytest.raises(DevError, match='"account_owner" of the connector "mail"'):
+        local.read_manifest(tmp_path)
 
 
 def test_read_manifest_without_a_database(tmp_path):
