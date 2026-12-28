@@ -355,10 +355,11 @@ function call(req, res, body) {
     return;
   }
   // Live counts the calls with visitors' accounts for each visitor, and takes the same request of two
-  // visitors for two different calls.
-  const account = usesVisitorAccount ? `${name} ${userId}` : name;
+  // visitors for two different calls. The name that the manifest gives the connector doesn't count.
+  const account = usesVisitorAccount ? `visitor ${userId}` : "site";
+  const counted = `${account} ${cfg.connectors[connector].slug}/${tool}`;
   const now = Date.now();
-  const recent = (calls.get(account) ?? []).filter((t) => now - t < 60_000);
+  const recent = (calls.get(counted) ?? []).filter((t) => now - t < 60_000);
   if (recent.length >= max || forced === "limit_reached") {
     console.log(`gateway: ${name} refused: limit_reached (${forced ? "--fail" : `${max} a minute`})`);
     refuse(res, "limit_reached", forced ? forcedMessage(name, forced) : `The site called "${tool}" ${max} times in the last minute, its limit.`);
@@ -374,7 +375,7 @@ function call(req, res, body) {
       { status: first.status });
     return;
   }
-  calls.set(account, [...recent, now]);
+  calls.set(counted, [...recent, now]);
   const record = { hash, status: "running" };
   if (key) idempotent.set(key, record);
   const fail = (code, message, status) => {
