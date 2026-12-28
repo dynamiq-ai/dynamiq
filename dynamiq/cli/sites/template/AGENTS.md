@@ -9,8 +9,11 @@ services only through the accounts a person connected to it in the Dynamiq dashb
 Run them in this order. Each exits with a non-zero code when it fails, and all but `logs` take
 `--json` for output a program can read.
 
-1. `dynamiq site dev` runs the site on this computer the way Dynamiq runs it. Use it to try every
-   change.
+1. `dynamiq site dev` runs the site on this computer the way Dynamiq runs it, at
+   http://localhost:8080. Use it to try every change; `--watch` builds again when a file changes.
+   It needs Docker. Calls to connected services are answered from `samples/CONNECTOR/TOOL.json`,
+   which holds `{"content": ..., "structured_content": ...}`: add one for every tool the site
+   calls. `--fail CONNECTOR/TOOL=CODE` makes a tool fail, to try how the site shows a refusal.
 2. `dynamiq site push` uploads the code as a new version and waits for its checks and build. When it
    fails, it prints why and the end of the build log: fix that and push again.
 3. `dynamiq site publish` puts the newest built version live. `--version N` publishes an earlier one,

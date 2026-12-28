@@ -10,6 +10,7 @@ A site that Dynamiq runs: React pages, a TypeScript server on Node with Hono, an
 
 ```sh
 npm install
+dynamiq site dev
 dynamiq site create --name "My site"
 dynamiq site push
 dynamiq site publish

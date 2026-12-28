@@ -8,6 +8,8 @@ asked to.
 
 import json
 import shlex
+import signal
+import threading
 import time
 import webbrowser
 from collections.abc import Callable
@@ -22,6 +24,7 @@ from dynamiq.cli.client import ApiClient, ok
 from dynamiq.cli.commands.context import with_api_and_settings
 from dynamiq.cli.commands.workflow import require_project
 from dynamiq.cli.config import Settings
+from dynamiq.cli.sites import local
 from dynamiq.cli.sites.link import MANIFEST_FILE, find_root, read_site_id, resolve_site_id, write_link
 from dynamiq.cli.sites.scaffold import TemplateError, copy_template, guide
 from dynamiq.cli.sites.source import SourceError, pack
@@ -190,6 +193,120 @@ def init_site(folder: Path, as_json: bool):
 def site_guide():
     """Print the guide for AI tools, for code that didn't start from the template."""
     click.echo(guide(), nl=False)
+
+
+@site.command("dev")
+@click.option("--port", type=int, default=8080, show_default=True, help="The port on localhost to open the site at.")
+@click.option(
+    "--as", "as_email", default=None, help="Show the site to this email address. Defaults to git's user.email."
+)
+@click.option(
+    "--fail", "failures", multiple=True, metavar="CONNECTOR/TOOL=CODE", help="Make a tool's calls fail with this code."
+)
+@click.option("--reset", is_flag=True, help="Start from an empty database.")
+@click.option("--watch", is_flag=True, help="Build and start again when a file changes.")
+def dev_site(port: int, as_email: str | None, failures: tuple[str, ...], reset: bool, watch: bool):
+    """Run the site on this computer the way Dynamiq runs it. Needs Docker.
+
+    The site is built from its Dockerfile out of the files a push uploads, and runs with a live
+    site's limits on a network with no way out to the internet. Its SQL files run on a local
+    Postgres. A local edge signs Dynamiq-Identity for you and applies the browser policy and the
+    cookie rule; calls to connected services are answered from samples/CONNECTOR/TOOL.json.
+    """
+    root = find_root()
+    if not (root / MANIFEST_FILE).is_file():
+        raise click.ClickException(f"There is no {MANIFEST_FILE} in {root}.")
+    try:
+        visitor = local.default_visitor()
+        if as_email:
+            visitor = local.Visitor(email=as_email, name=as_email.split("@")[0])
+        run = local.Run(root=root, port=port, visitor=visitor, failures=local.parse_failures(failures))
+    except local.DevError as exc:
+        raise click.ClickException(str(exc)) from exc
+
+    # Ctrl+C, closing the terminal or a kill all stop the containers.
+    for number in _STOP_SIGNALS:
+        signal.signal(number, _interrupt)
+
+    streams: list = []
+    try:
+        if reset:
+            run.reset()
+        _say("Starting the database and the edge")
+        run.start()
+        streams.append(_follow(run, run.edge, "dynamiq"))
+        _start_site(run, streams)
+        _say(f"\nThe site is at http://localhost:{port}, seen by {visitor.email}. Press Ctrl+C to stop.\n")
+        known = local.snapshot(root) if watch else {}
+        while True:
+            time.sleep(1)
+            if watch:
+                now = local.snapshot(root)
+                if now != known:
+                    known = now
+                    _say("\nA file changed: building again")
+                    try:
+                        run.manifest = local.read_manifest(root)
+                        run.write_config()
+                        _start_site(run, streams)
+                        _say(f"The site is at http://localhost:{port} again.")
+                    except (local.DevError, SourceError) as exc:
+                        _say(str(exc))
+                        _say("Waiting for the next change.")
+            elif not run.running(run.site):
+                raise click.ClickException("The site stopped. Its output above says why.")
+    except KeyboardInterrupt:
+        pass
+    except (local.DevError, SourceError) as exc:
+        raise click.ClickException(str(exc)) from exc
+    finally:
+        _ignore_stop_signals()
+        _say("\nStopping")
+        for stream in streams:
+            stream.terminate()
+        run.stop()
+
+
+_STOP_SIGNALS = [s for s in (signal.SIGINT, signal.SIGTERM, getattr(signal, "SIGHUP", None)) if s is not None]
+
+
+def _interrupt(number, frame):
+    # A stop often comes twice, as Ctrl+C reaches every process of the terminal, uv among them, and
+    # uv passes it on. Only the first may interrupt, so that the cleanup runs to the end.
+    _ignore_stop_signals()
+    raise KeyboardInterrupt
+
+
+def _ignore_stop_signals() -> None:
+    for number in _STOP_SIGNALS:
+        signal.signal(number, signal.SIG_IGN)
+
+
+def _start_site(run, streams: list) -> None:
+    for name in run.migrate():
+        _say(f"Ran {name}")
+    _say("Building the site for linux/amd64")
+    run.build()
+    run.start_site()
+    streams.append(_follow(run, run.site, "site"))
+    deadline = time.monotonic() + 120
+    while not run.healthy():
+        if not run.running(run.site):
+            raise local.DevError("The site stopped before its health page answered. Its output above says why.")
+        if time.monotonic() > deadline:
+            raise local.DevError(f"The health page {run.manifest.health} did not answer within 2 minutes.")
+        time.sleep(1)
+
+
+def _follow(run, container: str, label: str):
+    process = run.docker.stream("logs", "-f", "--since", "0s", container)
+
+    def pump():
+        for line in process.stdout:
+            click.echo(f"{label} | {line.rstrip()}")
+
+    threading.Thread(target=pump, daemon=True).start()
+    return process
 
 
 @site.command("list")
