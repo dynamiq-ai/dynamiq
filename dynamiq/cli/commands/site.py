@@ -6,6 +6,7 @@ the error on stderr; push and publish still print the failed version or publish 
 asked to.
 """
 
+import contextlib
 import json
 import queue
 import shlex
@@ -179,8 +180,9 @@ def _log_snapshot(api: ApiClient, path: str):
             if not ok(response):
                 lines.put(ApiError(response, "read the log"))
                 return
-            for line in response.iter_lines():
-                lines.put(line)
+            with response:
+                for line in response.iter_lines():
+                    lines.put(line)
         except requests.RequestException as exc:
             lines.put(exc)
         finally:
@@ -210,7 +212,10 @@ def _log_snapshot(api: ApiClient, path: str):
     finally:
         response = opened.get("response")
         if response is not None:
-            response.close()
+            # close() would wait for the read in the thread, and so for the next line of a quiet
+            # site. This ends that read, and fails when the log has ended by itself.
+            with contextlib.suppress(OSError, RuntimeError, ValueError):
+                response.raw.shutdown()
 
 
 def _log_tail(api: ApiClient, path: str) -> str:

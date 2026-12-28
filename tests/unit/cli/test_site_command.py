@@ -3,11 +3,13 @@ import json
 import tarfile
 import threading
 import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from types import SimpleNamespace
 
 import pytest
 from click.testing import CliRunner
 
+from dynamiq.cli.client import ApiClient
 from dynamiq.cli.commands import site as site_module
 from dynamiq.cli.commands.context import DynamiqCtx
 from dynamiq.cli.commands.site import site
@@ -26,6 +28,7 @@ class LogStream:
         self.status_code = 200
         self.lines = lines
         self.closed = False
+        self.raw = SimpleNamespace(shutdown=lambda: None)
 
     def iter_lines(self):
         if callable(self.lines):
@@ -36,6 +39,12 @@ class LogStream:
 
     def close(self):
         self.closed = True
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        self.close()
 
 
 class FakeApi:
@@ -390,6 +399,47 @@ def test_logs_stops_when_quiet_unless_following(folder, quick_logs):
     follow = run(api, ["logs", "--follow"])
     assert follow.exit_code == 0
     assert "listening on 8080" in follow.output
+
+
+@pytest.fixture
+def quiet_server():
+    """An API whose log has one line, and then stays open without another one."""
+    ended = threading.Event()
+
+    class Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def do_GET(self):
+            self.send_response(200)
+            self.send_header("Transfer-Encoding", "chunked")
+            self.end_headers()
+            line = b"listening on 8080\n"
+            self.wfile.write(b"%x\r\n%s\r\n" % (len(line), line))
+            self.wfile.flush()
+            ended.wait(10)
+            self.close_connection = True
+
+        def log_message(self, *args):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    yield f"http://127.0.0.1:{server.server_port}"
+    ended.set()
+    server.shutdown()
+    server.server_close()
+
+
+def test_logs_of_a_quiet_site_end_although_the_connection_stays_open(folder, quick_logs, quiet_server):
+    linked(folder)
+    api = ApiClient(Settings(project_id="proj-1", api_host=quiet_server, api_key="token"))
+
+    start = time.monotonic()
+    result = run(api, ["logs"])
+
+    assert result.exit_code == 0, result.output
+    assert result.output == "listening on 8080\n"
+    assert time.monotonic() - start < 5
 
 
 def test_logs_of_a_site_that_never_pauses_end(folder, quick_logs):
