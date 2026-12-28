@@ -23,9 +23,10 @@ export type Refusal = {
   message: string;
   url?: string;
 
-  // What became of the call, when it got that far: "refused", "failed", "succeeded" (for
-  // "answer_too_large"), "running" or "unknown" (for "duplicate_call"). Check before repeating a
-  // call that changes something unless it is "refused".
+  // What became of the call, when it got that far: "failed", "unknown", "succeeded" (for
+  // "answer_too_large"), or, for "duplicate_call", what became of the first call with the key.
+  // Without a status the call never ran. Otherwise check before repeating a call that changes
+  // something.
   status?: string;
 
   // For "limit_reached": how many seconds to wait before calling again.
