@@ -4,6 +4,7 @@ import tarfile
 from types import SimpleNamespace
 
 import pytest
+import requests
 from click.testing import CliRunner
 
 from dynamiq.cli.commands import site as site_module
@@ -25,8 +26,9 @@ class LogStream:
         self.lines = lines
         self.closed = False
 
-    def iter_lines(self, decode_unicode=False):
-        yield from self.lines
+    def iter_lines(self):
+        for line in self.lines:
+            yield line.encode()
 
     def close(self):
         self.closed = True
@@ -58,7 +60,10 @@ class FakeApi:
 
     def stream(self, path, *, timeout):
         self.calls.append(("STREAM", path, {"timeout": timeout}))
-        return LogStream(self.logs.get(path, []))
+        log = self.logs.get(path, [])
+        if isinstance(log, Exception):
+            raise log
+        return LogStream(log)
 
     def paths(self, method):
         return [path for m, path, _ in self.calls if m == method]
@@ -373,3 +378,40 @@ def test_logs_of_a_version(folder):
 )
 def test_dashboard_url(api_host, expected):
     assert site_module._dashboard_url(Settings(api_host=api_host), "/sites/x") == expected
+
+
+def test_logs_are_utf8(folder):
+    linked(folder)
+    api = FakeApi(logs={f"/v1/sites/{SITE_ID}/logs": ["déjà vu"]})
+
+    result = run(api, ["logs"])
+
+    assert result.exit_code == 0
+    assert "déjà vu" in result.output
+
+
+def test_an_empty_log_is_not_an_error(folder):
+    linked(folder)
+    api = FakeApi(logs={f"/v1/sites/{SITE_ID}/logs": requests.ReadTimeout()})
+
+    result = run(api, ["logs"])
+
+    assert result.exit_code == 0, result.output
+
+
+def test_list_reads_every_page(folder):
+    first = [site_body(id=f"s-{i}") for i in range(site_module.PAGE_SIZE)]
+    api = FakeApi(
+        {
+            ("GET", "/v1/sites"): [
+                response(200, {"data": first}),
+                response(200, {"data": [site_body(id="s-last")]}),
+            ]
+        }
+    )
+
+    result = run(api, ["list", "--json"])
+
+    assert result.exit_code == 0, result.output
+    assert len(json.loads(result.output)) == site_module.PAGE_SIZE + 1
+    assert [kwargs["params"]["page"] for _, _, kwargs in api.calls] == [1, 2]

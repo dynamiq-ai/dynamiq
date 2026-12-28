@@ -7,7 +7,6 @@ module doesn't repeat that.
 """
 
 import gzip
-import io
 import os
 import shutil
 import subprocess  # nosec B404
@@ -18,8 +17,10 @@ from pathlib import Path, PurePosixPath
 
 from dynamiq.cli.sites.link import LINK_FILE
 
-# The server's limits on an upload, so a push that would be refused stops before it starts.
-MAX_ARCHIVE_BYTES = 100 << 20
+# The server's limits on an upload, so a push that would be refused stops before it starts. The
+# server's 100 MiB counts the whole request, so the archive leaves room for the multipart framing.
+MAX_ARCHIVE_BYTES = (100 << 20) - (64 << 10)
+MAX_UNPACKED_BYTES = 1 << 30
 MAX_FILES = 20_000
 
 _SKIPPED_FOLDERS = {".git", "node_modules", LINK_FILE.parts[0]}
@@ -32,8 +33,11 @@ class Source:
     files: list[str]
     size: int
 
-    # Symbolic links are left out, as the server ignores them.
+    # Symbolic links, and paths under one, are left out, as the server ignores them.
     links: list[str] = field(default_factory=list)
+
+    # Git submodules are left out: their code is not part of this repository's files.
+    submodules: list[str] = field(default_factory=list)
 
 
 class SourceError(Exception):
@@ -79,8 +83,12 @@ def _git_files(root: Path) -> list[str] | None:
             capture_output=True,
             check=True,
         )
-    except subprocess.CalledProcessError:
-        return None
+    except subprocess.CalledProcessError as exc:
+        error = exc.stderr.decode(errors="replace").strip()
+        if "not a git repository" in error:
+            return None
+        # Walking the folder instead would upload what .gitignore leaves out.
+        raise SourceError(f"git could not list the files to push: {error}") from exc
     # A file that git still tracks but that was deleted from the folder is gone from the code.
     names = [n for n in result.stdout.decode().split("\0") if n]
     return [n for n in names if os.path.lexists(root / n)]
@@ -92,12 +100,20 @@ def pack(root: Path) -> Source:
     Raises SourceError when the code is empty or over the server's limits.
     """
     names = list_files(root)
-    links = [n for n in names if (root / n).is_symlink()]
-    files = [n for n in names if n not in set(links) and (root / n).is_file()]
+    links = [n for n in names if _through_link(root, n)]
+    kept = [n for n in names if n not in set(links)]
+    submodules = [n for n in kept if (root / n).is_dir()]
+    files = [n for n in kept if (root / n).is_file()]
     if not files:
         raise SourceError(f"There is no code to push in {root}.")
     if len(files) > MAX_FILES:
         raise SourceError(f"The code has {len(files)} files, more than {MAX_FILES}. Leave out what the build makes.")
+    unpacked = sum((root / n).stat().st_size for n in files)
+    if unpacked > MAX_UNPACKED_BYTES:
+        raise SourceError(
+            f"The code is {unpacked >> 20} MB, more than {MAX_UNPACKED_BYTES >> 20} MB. "
+            "Leave out what the build installs or makes, with .gitignore."
+        )
 
     handle, name = tempfile.mkstemp(prefix="dynamiq-site-", suffix=".tar.gz")
     os.close(handle)
@@ -117,13 +133,24 @@ def pack(root: Path) -> Source:
     except BaseException:
         path.unlink(missing_ok=True)
         raise
-    return Source(path=path, files=files, size=size, links=links)
+    return Source(path=path, files=files, size=size, links=links, submodules=submodules)
+
+
+def _through_link(root: Path, name: str) -> bool:
+    """Reports whether the path or a folder on the way to it is a symbolic link, which could point
+    outside the code."""
+    path = root
+    for part in PurePosixPath(name).parts:
+        path = path / part
+        if path.is_symlink():
+            return True
+    return False
 
 
 def _add(tar: tarfile.TarFile, path: Path, name: str) -> None:
-    data = path.read_bytes()
     info = tarfile.TarInfo(name)
-    info.size = len(data)
+    info.size = path.stat().st_size
     info.mode = 0o755 if os.access(path, os.X_OK) else 0o644
     info.mtime = 0
-    tar.addfile(info, io.BytesIO(data))
+    with open(path, "rb") as handle:
+        tar.addfile(info, handle)

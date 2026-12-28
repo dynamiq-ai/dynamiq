@@ -1,7 +1,8 @@
 """`dynamiq site`: push the code of a site, publish it and watch it.
 
-Every command takes --json, which prints the API's data on stdout and nothing else there; what a
-person reads while a command waits goes to stderr. A command that fails exits with 1.
+The commands that print data take --json, which prints only JSON on stdout; what a person reads
+while a command waits goes to stderr. A command that fails exits with 1 and prints the error on
+stderr; push and publish still print the failed version or publish as JSON when asked to.
 """
 
 import json
@@ -124,41 +125,36 @@ def _list(api: ApiClient, path: str, params: dict | None, doing: str, limit: int
     return items[:limit]
 
 
-def _read_log(api: ApiClient, path: str, follow: bool) -> None:
-    """Prints a log as it comes. Without `follow` it stops once no line has come for a moment,
-    since the log of something that still runs never ends."""
+def _log_lines(api: ApiClient, path: str, follow: bool):
+    """Yields a log's lines as they come. Without `follow` it stops once no line has come for a
+    moment, since the log of something that still runs never ends. The server sends no charset,
+    so the lines are decoded as UTF-8 here rather than as requests would guess.
+    """
     try:
         response = api.stream(path, timeout=None if follow else LOG_IDLE_SECONDS)
+    except requests.ReadTimeout:
+        # The server answers with the first line, so a log that stays empty times out here.
+        return
     except requests.RequestException as exc:
         raise click.ClickException(f"Could not read the log: {exc}") from exc
-    if not ok(response):
-        raise ApiError(response, "read the log")
     try:
-        for line in response.iter_lines(decode_unicode=True):
-            click.echo(line)
-    except requests.ConnectionError:
+        if not ok(response):
+            raise ApiError(response, "read the log")
+        for line in response.iter_lines():
+            yield line.decode("utf-8", errors="replace")
+    except (requests.ConnectionError, requests.exceptions.ChunkedEncodingError) as exc:
         if follow:
-            raise click.ClickException("The log stopped: the connection was lost.")
+            raise click.ClickException("The log stopped: the connection was lost.") from exc
     finally:
         response.close()
 
 
 def _log_tail(api: ApiClient, path: str) -> str:
     try:
-        response = api.stream(path, timeout=LOG_IDLE_SECONDS)
-        if not ok(response):
-            return ""
-        lines: list[str] = []
-        try:
-            for line in response.iter_lines(decode_unicode=True):
-                lines.append(line)
-        except requests.ConnectionError:
-            pass
-        finally:
-            response.close()
-        return "\n".join(lines[-LOG_TAIL_LINES:])
-    except requests.RequestException:
+        lines = list(_log_lines(api, path, follow=False))
+    except click.ClickException:
         return ""
+    return "\n".join(lines[-LOG_TAIL_LINES:])
 
 
 @site.command("list")
@@ -166,7 +162,7 @@ def _log_tail(api: ApiClient, path: str) -> str:
 @with_api_and_settings
 def list_sites(*, api: ApiClient, settings: Settings, as_json: bool):
     """List the sites of the current project."""
-    sites = _data(api.get("/v1/sites", params={"project_id": require_project(settings)}), "list the sites") or []
+    sites = _list(api, "/v1/sites", {"project_id": require_project(settings)}, "list the sites", limit=10_000)
 
     def human(items):
         if not items:
@@ -234,6 +230,8 @@ def push_site(*, api: ApiClient, settings: Settings, site_id: str | None, no_wai
         if source.links:
             shown = ", ".join(source.links[:5])
             _say(f"Left out {len(source.links)} symbolic links, which a site's code can't hold: {shown}")
+        if source.submodules:
+            _say(f"Left out git submodules, whose code a push doesn't hold: {', '.join(source.submodules)}")
         _say(f"Uploading {len(source.files)} files ({max(1, source.size >> 10)} KB) from {root}")
         with open(source.path, "rb") as handle:
             response = api.post(
@@ -473,7 +471,8 @@ def site_logs(
         path = f"/v1/site-versions/{match['id']}/logs"
     else:
         path = f"/v1/sites/{_site_id(site_id)}/logs"
-    _read_log(api, path, follow)
+    for line in _log_lines(api, path, follow):
+        click.echo(line)
 
 
 @site.command("calls")
@@ -495,9 +494,16 @@ def list_calls(*, api: ApiClient, settings: Settings, site_id: str | None, limit
 
 @site.command("open")
 @site_option
+@click.option("--dashboard", is_flag=True, help="Open the site's page in the dashboard instead.")
 @with_api_and_settings
-def open_site(*, api: ApiClient, settings: Settings, site_id: str | None):
+def open_site(*, api: ApiClient, settings: Settings, site_id: str | None, dashboard: bool):
     """Open the site in the browser."""
-    data = _data(api.get(f"/v1/sites/{_site_id(site_id)}"), "read the site")
-    click.echo(data["url"])
-    webbrowser.open(data["url"])
+    site_id = _site_id(site_id)
+    if dashboard:
+        url = _dashboard_url(settings, f"/sites/{site_id}")
+        if url is None:
+            raise click.ClickException("The dashboard's address is not known for this API host.")
+    else:
+        url = _data(api.get(f"/v1/sites/{site_id}"), "read the site")["url"]
+    click.echo(url)
+    webbrowser.open(url)

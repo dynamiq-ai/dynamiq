@@ -80,3 +80,35 @@ def test_link_round_trip(tmp_path):
     write_link(root, "site-9")
     assert resolve_site_id(None, find_root(tmp_path / "sub")) == "site-9"
     assert resolve_site_id("other", root) == "other"
+
+
+def test_pack_leaves_out_paths_under_a_linked_folder(tmp_path):
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "secret.txt").write_text("x")
+    code = tmp_path / "code"
+    code.mkdir()
+    (code / "a.ts").write_text("a")
+    subprocess.run(["git", "init", "-q"], cwd=code, check=True)
+    (code / "lib").mkdir()
+    (code / "lib" / "secret.txt").write_text("x")
+    subprocess.run(["git", "add", "."], cwd=code, check=True)
+    (code / "lib" / "secret.txt").unlink()
+    (code / "lib").rmdir()
+    (code / "lib").symlink_to(outside)
+
+    packed = pack(code)
+    try:
+        assert packed.files == ["a.ts"]
+        assert packed.links == ["lib", "lib/secret.txt"]
+    finally:
+        packed.path.unlink()
+
+
+def test_a_git_failure_stops_the_push(tmp_path):
+    subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True)
+    (tmp_path / "a.ts").write_text("a")
+    (tmp_path / ".git" / "index").write_text("not an index")
+
+    with pytest.raises(SourceError, match="git could not list"):
+        list_files(tmp_path)
