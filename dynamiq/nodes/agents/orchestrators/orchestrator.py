@@ -4,13 +4,12 @@ from abc import ABC, abstractmethod
 from enum import Enum
 from typing import Any, ClassVar
 
-from lxml import etree as LET  # nosec B410
 from pydantic import BaseModel, Field
 
 from dynamiq.checkpoints.checkpoint import BaseCheckpointState, IterationState, IterativeCheckpointMixin
 from dynamiq.nodes import Node, NodeGroup
 from dynamiq.nodes.agents.base import AgentManager
-from dynamiq.nodes.node import NodeDependency, ensure_config
+from dynamiq.nodes.node import ensure_config
 from dynamiq.runnables import RunnableConfig, RunnableStatus
 from dynamiq.types.cancellation import CanceledException
 from dynamiq.types.streaming import StreamingMode
@@ -49,16 +48,6 @@ class Decision(str, Enum):
 
     RESPOND = "respond"
     PLAN = "plan"
-
-
-class ActionCommand(str, Enum):
-    """
-    Enumeration for orchestrator action commands.
-    """
-
-    DELEGATE = "delegate"
-    FINAL_ANSWER = "final_answer"
-    RESPOND = "respond"
 
 
 class DecisionResult(BaseModel):
@@ -227,43 +216,6 @@ class Orchestrator(IterativeCheckpointMixin, Node, ABC):
 
         return DecisionResult(decision=decision, message=message)
 
-    def get_final_result(
-        self,
-        input_data: dict[str, str],
-        config: RunnableConfig = None,
-        **kwargs,
-    ) -> str:
-        """
-        Generate a comprehensive final result based on the provided data.
-
-        Args:
-            input_data (dict[str, str]): Input data for the manager.
-            config (RunnableConfig): Configuration for the runnable.
-            **kwargs: Additional keyword arguments.
-
-        Returns:
-            str: The final comprehensive result.
-
-        Raises:
-            OrchestratorError: If an error occurs while generating the final answer.
-        """
-        logger.debug(f"Orchestrator {self.name} - {self.id}: Running final summarizer")
-        manager_result = self.manager.run(
-            input_data={"action": "final", **input_data}, config=config, run_depends=self._run_depends, **kwargs
-        )
-        self._run_depends = [NodeDependency(node=self.manager).to_dict(for_tracing=True)]
-
-        if manager_result.status == RunnableStatus.CANCELED:
-            raise CanceledException()
-        if manager_result.status != RunnableStatus.SUCCESS:
-            error_message = f"Manager '{self.manager.name}' failed: {manager_result.error.message}"
-            logger.error(f"Orchestrator {self.name} - {self.id}: Error generating final, due to error: {error_message}")
-            raise OrchestratorError(
-                f"Orchestrator {self.name} - {self.id}: Error generating final, due to error: {error_message}"
-            )
-
-        return manager_result.output.get("content").get("result")
-
     def reset_run_state(self):
         self._run_depends = []
         self._chat_history = []
@@ -389,23 +341,3 @@ class Orchestrator(IterativeCheckpointMixin, Node, ABC):
             if fallback_content:
                 return analysis, fallback_content
         raise ActionParseError("No <output> tags found in the response.")
-
-    def _clean_content(self, content: str) -> LET.Element:
-        """
-        Clean and parse XML content by removing code block markers and wrapping in a root element.
-
-        Args:
-            content (str): The input string containing XML content, possibly with code block markers.
-
-        Returns:
-            LET.Element: A parsed XML element tree with the cleaned content wrapped in a root element.
-
-        Note:
-            - Removes triple backticks (```) from the content
-            - Wraps the content in a <root> element for proper XML parsing
-            - Uses a lenient XML parser that attempts to recover from malformed XML
-        """
-        cleaned_content = content.replace("```", "").strip()
-        wrapped_content = f"<root>{cleaned_content}</root>"
-        parser = LET.XMLParser(recover=True)  # nosec B320
-        return LET.fromstring(wrapped_content, parser=parser)  # nosec B320

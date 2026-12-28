@@ -10,57 +10,22 @@ from dynamiq.nodes.types import NodeGroup
 from dynamiq.runnables import RunnableConfig
 from dynamiq.types.cancellation import check_cancellation
 
-REMEMBER_DESCRIPTION = """Persist a durable fact about the current user to long-term memory.
-
-Key capabilities:
-- Survives across conversations and sessions — not just this chat
-- Idempotent on identical content (re-stating the same fact is a no-op)
-- Semantic upsert: re-stating a near-paraphrase REPLACES the older version in place,
-  which is how you correct or update what you previously remembered
-- Optional structured metadata (e.g. category, source) for later filtering
-
-Usage strategy:
-- Call when the user explicitly says "remember…", "save this…", "keep in mind for next time…"
-- Call when you have learned something that will clearly matter in future sessions
-  (a stable preference, a constraint, a recurring context, biographical info)
-- To CORRECT a previously-saved fact, just call this tool again with the corrected
-  statement — the older paraphrase is replaced automatically.
-- Do NOT use for ephemeral turn-level state — that is what the conversation history is for
-- Do NOT use to remember tool outputs, file paths, or anything tied to this run
-- The fact is scoped to the current user automatically; never pass or invent a user id
-
-Returns: a short status line — "Fact saved.", "Fact updated.", or "Already remembered."
-
+REMEMBER_DESCRIPTION = """Save a durable fact about the current user to long-term memory across sessions.
+Idempotent; near-paraphrases update the existing entry in place. Do not store ephemeral turn state, tool \
+outputs, or file paths.
+User scope is automatic; never pass a user id. Returns "Fact saved.", "Fact updated.", or "Already remembered."
 Examples:
-- {"content": "Prefers dogs over cats"}
+- {"content": "Prefers concise bullet answers"}
 - {"content": "Allergic to peanuts", "metadata": {"category": "health"}}
-- {"content": "Works in EST timezone", "metadata": {"category": "context"}}
 """
 
-RECALL_DESCRIPTION = """Search the user's long-term memory for facts relevant to one or more queries.
-
-Key capabilities:
-- Semantic search (not keyword) — matches meaning, paraphrases, synonyms
-- Scoped to the current user automatically — never crosses users
-- Multi-query: pass several phrasings in one call; results are merged and de-duplicated.
-  Because matches are sensitive to phrasing, supplying 2–4 angles per recall typically
-  improves recall over a single query without an extra round-trip.
-- Returns the most relevant facts first, as plain text
-
-Usage strategy:
-- Call PROACTIVELY at the start of a turn when the request hints at something personal
-  (preferences, past decisions, biographical info, recurring context)
-- Call BEFORE answering questions where prior context would change your response
-- Prefer 2–4 distinct phrasings over a single query when the topic is fuzzy
-- If no relevant facts are found, just proceed without them
-- Skip when the question is purely factual or has no user-specific component
-
-Returns: a bullet list of relevant facts (most relevant first), or "No relevant facts."
-
+RECALL_DESCRIPTION = """Semantic search over the current user's long-term memory (scoped automatically).
+Pass 1-5 query phrasings; results are merged, deduplicated, and ranked most relevant first.
+Call proactively when prior preferences or decisions could affect the answer; skip for purely factual requests.
+Returns a bullet list of facts or "No relevant facts."
 Examples:
 - {"queries": ["food preferences"]}
-- {"queries": ["what does the user do for work?", "user profession", "user job role"], "limit": 3}
-- {"queries": ["timezone", "working hours", "schedule constraints"], "limit": 10}
+- {"queries": ["user role", "profession"], "limit": 3}
 """
 
 
@@ -152,6 +117,7 @@ class RememberFactTool(_LongTermMemoryTool):
 class RecallFactsTool(_LongTermMemoryTool):
     """Search long-term memory for facts relevant to a query, scoped to user_id."""
 
+    is_parallel_execution_allowed: bool = True
     name: str = "recall_facts"
     description: str = RECALL_DESCRIPTION
     input_schema: ClassVar[type[RecallFactsInputSchema]] = RecallFactsInputSchema

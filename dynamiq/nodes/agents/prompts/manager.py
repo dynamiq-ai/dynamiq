@@ -3,11 +3,11 @@
 import json
 import re
 import textwrap
-from datetime import datetime
 from typing import Any
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
+from dynamiq.checkpoints.types import utc_now
 from dynamiq.nodes.agents.prompts.react import (
     REACT_BLOCK_AUTONOMY,
     REACT_BLOCK_INSTRUCTIONS_FUNCTION_CALLING,
@@ -21,6 +21,10 @@ from dynamiq.nodes.agents.prompts.react import (
     REACT_BLOCK_XML_INSTRUCTIONS_NO_TOOLS,
     REACT_BLOCK_XML_INSTRUCTIONS_SINGLE,
     REACT_MAX_LOOPS_PROMPT,
+)
+from dynamiq.nodes.agents.prompts.react.instructions import (
+    REACT_BLOCK_INSTRUCTIONS_STRUCTURED_OUTPUT_NO_TOOLS,
+    REACT_BLOCK_OUTPUT_FORMAT_STRUCTURED_OUTPUT,
 )
 from dynamiq.nodes.agents.prompts.registry import get_prompt_constant
 from dynamiq.nodes.agents.prompts.secondary_instructions import (
@@ -87,7 +91,7 @@ class ReactPromptConfig(BaseModel):
     todo_management_enabled: bool = False
     memory_store_enabled: bool = False
     memory_store_tool_name: str = "memory-store"
-    memory_store_namespaces: dict[str, str] = {}
+    memory_store_namespaces: dict[str, str] = Field(default_factory=dict)
     memory_store_writable: bool = True
     artifacts_enabled: bool = False
     artifacts_tool_name: str = "artifact"
@@ -143,7 +147,7 @@ class AgentPromptManager:
         # Store initial variables for reset
         self._initial_variables: dict[str, Any] = {
             "tool_description": tool_description,
-            "date": datetime.now().strftime("%d %B %Y"),
+            "date": utc_now().strftime("%d %B %Y"),
         }
         if response_format_schema is not None:
             self._initial_variables["response_format_schema"] = json.dumps(response_format_schema, indent=2)
@@ -188,6 +192,17 @@ class AgentPromptManager:
         self._initial_variables[var_name] = value
         self._prompt_variables[var_name] = value
 
+    def clone(self) -> "AgentPromptManager":
+        """Return an independent copy so parallel cloned agents never share prompt blocks or variables."""
+        cloned = object.__new__(AgentPromptManager)
+        cloned.model_name = self.model_name
+        cloned.max_loops_prompt = self.max_loops_prompt
+        cloned.agent_template = self.agent_template
+        cloned._prompt_blocks = self._prompt_blocks.copy()
+        cloned._initial_variables = self._initial_variables.copy()
+        cloned._prompt_variables = self._prompt_variables.copy()
+        return cloned
+
     def reset(self):
         """
         Resets prompt manager to its initial state.
@@ -197,7 +212,7 @@ class AgentPromptManager:
         The date is refreshed on each reset to ensure it's always current.
         """
         self._prompt_variables = self._initial_variables.copy()
-        self._prompt_variables["date"] = datetime.now().strftime("%d %B %Y")
+        self._prompt_variables["date"] = utc_now().strftime("%d %B %Y")
 
     def generate_prompt(self, block_names: list[str] | None = None, **kwargs) -> str:
         """
@@ -215,10 +230,20 @@ class AgentPromptManager:
 
         formatted_prompt_blocks = {}
         for block, content in self._prompt_blocks.items():
-            if block_names is None or block in block_names:
-                formatted_content = compile_template(content).render(temp_variables)
-                if content:
-                    formatted_prompt_blocks[block] = formatted_content
+            if (block_names is None or block in block_names) and content:
+                # Skip Jinja compilation for literal or fully raw-wrapped blocks to avoid thrashing the LRU cache.
+                if "{{" not in content and "{%" not in content:
+                    formatted_content = content
+                elif (
+                    content.startswith("{% raw %}")
+                    and content.endswith("{% endraw %}")
+                    and content.count("{% raw %}") == 1
+                    and content.count("{% endraw %}") == 1
+                ):
+                    formatted_content = content[len("{% raw %}") : -len("{% endraw %}")]
+                else:
+                    formatted_content = compile_template(content).render(temp_variables)
+                formatted_prompt_blocks[block] = formatted_content
 
         render_context = {**temp_variables, **formatted_prompt_blocks}
         prompt = compile_template(self.agent_template).render(render_context).strip()
@@ -310,6 +335,12 @@ class AgentPromptManager:
                 "REACT_BLOCK_OUTPUT_FORMAT_FUNCTION_CALLING",
                 REACT_BLOCK_OUTPUT_FORMAT_FUNCTION_CALLING,
             )
+        elif config.inference_mode == InferenceMode.STRUCTURED_OUTPUT:
+            output_format = get_prompt_constant(
+                model,
+                "REACT_BLOCK_OUTPUT_FORMAT_STRUCTURED_OUTPUT",
+                REACT_BLOCK_OUTPUT_FORMAT_STRUCTURED_OUTPUT,
+            )
         else:
             output_format = get_prompt_constant(model, "REACT_BLOCK_OUTPUT_FORMAT", REACT_BLOCK_OUTPUT_FORMAT)
 
@@ -317,6 +348,9 @@ class AgentPromptManager:
             "tools": "" if not config.has_tools else react_block_tools,
             "instructions": instructions_no_tools if not config.has_tools else instructions_default,
             "output_format": output_format,
+            "operational_instructions": "",
+            "environment": "",
+            "role": "",
         }
 
         match config.inference_mode:
@@ -329,9 +363,16 @@ class AgentPromptManager:
                         model, "REACT_BLOCK_TOOLS_BRIEF", REACT_BLOCK_TOOLS_BRIEF
                     )
             case InferenceMode.STRUCTURED_OUTPUT:
-                prompt_blocks["instructions"] = get_prompt_constant(
-                    model, "REACT_BLOCK_INSTRUCTIONS_STRUCTURED_OUTPUT", REACT_BLOCK_INSTRUCTIONS_STRUCTURED_OUTPUT
-                )
+                if config.has_tools:
+                    prompt_blocks["instructions"] = get_prompt_constant(
+                        model, "REACT_BLOCK_INSTRUCTIONS_STRUCTURED_OUTPUT", REACT_BLOCK_INSTRUCTIONS_STRUCTURED_OUTPUT
+                    )
+                else:
+                    prompt_blocks["instructions"] = get_prompt_constant(
+                        model,
+                        "REACT_BLOCK_INSTRUCTIONS_STRUCTURED_OUTPUT_NO_TOOLS",
+                        REACT_BLOCK_INSTRUCTIONS_STRUCTURED_OUTPUT_NO_TOOLS,
+                    )
             case InferenceMode.XML:
                 xml_no_tools = get_prompt_constant(
                     model, "REACT_BLOCK_XML_INSTRUCTIONS_NO_TOOLS", REACT_BLOCK_XML_INSTRUCTIONS_NO_TOOLS
@@ -348,7 +389,7 @@ class AgentPromptManager:
 
         # Operational instructions from feature flags
         ops_parts: list[str] = []
-        if config.parallel_tool_calls_enabled:
+        if config.parallel_tool_calls_enabled and config.has_tools:
             ops_parts.append(REACT_BLOCK_MULTI_TOOL_PLANNING)
         # Only an agent tool can return its answer as the final output, so without one the rules are noise.
         if config.delegation_allowed and config.has_sub_agent_tools:

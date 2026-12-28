@@ -116,51 +116,23 @@ def _build_executor_description(extra_allowed_modules: Sequence[str] = ()) -> st
     enabled = [module for module in extra_allowed_modules if module]
     importable = ", ".join(sorted(resolve_allowed_modules(enabled)))
     base = (
-        "Runs dynamic Python code under RestrictedPython. Every snippet MUST define a callable `run` "
-        "entrypoint, for example "
-        "`def run(params=None, helpers=None, files=None, stdout=None, context=None): ...`; declare only "
-        "the parameters you need and reach anything else through the `context` dict. Uploaded files are "
-        "available only through injected helpers: read them with `read_file('your_file.csv')` (or "
-        "`helpers['read_file']('your_file.csv')`) and save new artifacts with the write_* helpers. Direct "
-        "file access such as `open('notes.txt')` is refused, so use read_file()/read_file_text()/"
-        "read_file_bytes(), write_file()/write_text()/write_bytes(), list_files(), file_exists() "
-        "and describe_file(). Only these modules can be imported (any other module, including the rest of "
-        f"the standard library, is refused): {importable}. "
+        "Runs dynamic Python code under RestrictedPython. Define `def run(params=None, helpers=None, files=None, "
+        "stdout=None, context=None): ...` (return structured data; print() is captured in `stdout`). "
+        "Direct file access such as `open('notes.txt')` is refused; use read_file()/read_file_text()/"
+        "read_file_bytes(), write_file()/write_text()/write_bytes(), list_files(), file_exists(), describe_file(). "
+        f"Only these modules can be imported: {importable}. "
     )
-    if not enabled:
-        libraries = (
-            "Heavier libraries such as pandas and numpy become importable only when a trusted workflow "
-            "lists them in extra_allowed_modules. "
-        )
-    else:
-        libraries = ""
-        if "pandas" in enabled:
-            libraries += (
-                "Uploaded files are mirrored into the working directory before `run`, so "
-                "`pd.read_csv('your_file.csv')` works; you can also parse helper output in memory with "
-                "`pd.read_csv(io.StringIO(read_file('your_file.csv')))`. "
-            )
-        if "matplotlib" in enabled:
-            libraries += (
-                "matplotlib is forced onto the headless 'Agg' backend, so render plots with "
-                "`plt.savefig(...)` and persist them with the write_* helpers"
-            )
-            if "seaborn" in enabled and importlib.util.find_spec("seaborn"):
-                libraries += "; seaborn is injected as `sns`"
-            libraries += ". "
-        elif "seaborn" in enabled:
-            # seaborn renders through matplotlib, which import matplotlib still refuses unless it is also
-            # enabled, so don't promise plt.savefig; point at enabling matplotlib too.
-            libraries += "Enable matplotlib as well to render and save plots, which seaborn draws through. "
-    tail = (
-        "Write normal Python exactly as it would appear in a `.py` file: use literal newlines instead of "
-        "escaped ones, and avoid JSON-style quoting inside the source. `print()` output is captured "
-        "separately in a `stdout` field, so have `run` return structured data.\n\n"
-        "- Uploaded files are visible only through the helper functions; use the write_* helpers to "
-        "persist new artifacts back to the shared store.\n"
-        "- RestrictedPython forbids augmented assignment on subscripts/slices (e.g. `counts[key] += 1`); "
-        "use `counts[key] = counts[key] + 1` instead."
-    )
+    libraries = ""
+    if "pandas" in enabled:
+        libraries += "Uploaded files are mirrored in cwd, so `pd.read_csv('file.csv')` works. "
+    if "matplotlib" in enabled:
+        libraries += "matplotlib uses 'Agg'; save plots with `plt.savefig(...)` and write_* helpers"
+        if "seaborn" in enabled and importlib.util.find_spec("seaborn"):
+            libraries += " (seaborn as `sns`)"
+        libraries += ". "
+    elif "seaborn" in enabled:
+        libraries += "Enable matplotlib as well to render plots with seaborn. "
+    tail = "Write normal multi-line Python. Avoid subscript augmented assignment (`d[k] += 1` -> `d[k] = d[k] + 1`)."
     return base + libraries + tail
 
 

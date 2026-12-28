@@ -16,7 +16,7 @@ if TYPE_CHECKING:
     from .e2b_desktop import E2BDesktopTool
     from .e2b_sandbox import E2BInterpreterTool
     from .exa_search import ExaTool
-    from .file_tools import FileListTool, FileReadTool, FileWriteTool
+    from .file_tools import FileListTool, FileReadTool, FileSearchTool, FileWriteTool
     from .firecrawl import FirecrawlTool
     from .firecrawl_search import FirecrawlSearchTool
     from .http_api_call import HttpApiCall, ResponseType
@@ -59,6 +59,7 @@ _LAZY_EXPORTS = {
     "ExaTool": ".exa_search",
     "FileListTool": ".file_tools",
     "FileReadTool": ".file_tools",
+    "FileSearchTool": ".file_tools",
     "FileWriteTool": ".file_tools",
     "FirecrawlTool": ".firecrawl",
     "FirecrawlSearchTool": ".firecrawl_search",
@@ -118,6 +119,7 @@ __all__ = [
     "ExaTool",
     "FileListTool",
     "FileReadTool",
+    "FileSearchTool",
     "FileWriteTool",
     "FirecrawlTool",
     "FirecrawlSearchTool",

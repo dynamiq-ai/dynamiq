@@ -11,7 +11,6 @@ JudgementHook        judgement         ask a System One judge yes/no questions; 
 """
 
 import bisect
-import copy
 import dataclasses
 import json
 import re
@@ -231,8 +230,9 @@ class TransformHook(Hook):
         transformed = Node.transform({"content": data}, self.output_transformer)
         content = transformed["content"] if isinstance(transformed, dict) and "content" in transformed else transformed
         if content is None:
-            logger.warning(f"transform hook for '{call.name}': output_transformer matched nothing; content is None")
-        elif parsed and not isinstance(content, str):
+            logger.warning(f"transform hook for '{call.name}': output_transformer matched nothing; keeping original")
+            return ALLOW
+        if parsed and not isinstance(content, str):
             content = json.dumps(content, ensure_ascii=False)
         return Modify(ToolResult(content=content, output=result.output))
 
@@ -823,20 +823,24 @@ class PIIHook(TextGuardHook):
             points.add(HookPoint.ON_OUTPUT)
         return points
 
+    @staticmethod
+    def _placeholder_in_store(store: dict[str, Any], label: str, value: str, origin: str) -> str:
+        placeholders = store.setdefault("value_to_placeholder", {}).setdefault(label, {})
+        if (placeholder := placeholders.get(value)) is None:
+            counters = store.setdefault("counters", {})
+            counters[label] = counters.get(label, 0) + 1
+            namespace = store.get("namespace", "")
+            suffix = f"{namespace}_{counters[label]}" if namespace else str(counters[label])
+            placeholder = placeholders[value] = f"<{label}_{suffix}>"
+            store.setdefault("placeholder_to_value", {})[placeholder] = value
+        origins = store.setdefault("origin", {})
+        if origin == "input" or placeholder not in origins:
+            origins[placeholder] = origin
+        return placeholder
+
     def _placeholder(self, ctx: HookContext, label: str, value: str, origin: str) -> str:
         with _locked_store(ctx) as store:
-            placeholders = store.setdefault("value_to_placeholder", {}).setdefault(label, {})
-            if (placeholder := placeholders.get(value)) is None:
-                counters = store.setdefault("counters", {})
-                counters[label] = counters.get(label, 0) + 1
-                namespace = store.get("namespace", "")
-                suffix = f"{namespace}_{counters[label]}" if namespace else str(counters[label])
-                placeholder = placeholders[value] = f"<{label}_{suffix}>"
-                store.setdefault("placeholder_to_value", {})[placeholder] = value
-            origins = store.setdefault("origin", {})
-            if origin == "input" or placeholder not in origins:
-                origins[placeholder] = origin
-        return placeholder
+            return self._placeholder_in_store(store, label, value, origin)
 
     def _violates(self, text: str) -> bool:
         return any(
@@ -846,19 +850,20 @@ class PIIHook(TextGuardHook):
     def _mask(self, ctx: HookContext, text: str, origin: str, issued: set[str] | None = None) -> str:
         if issued is None:
             issued = _issued_placeholders(ctx, self)
-        for label, entity, pattern in self._detectors:
+        with _locked_store(ctx) as store:
+            for label, entity, pattern in self._detectors:
 
-            def replace(found: str, label=label) -> str:
-                placeholder = self._placeholder(ctx, label, found, origin)
-                issued.add(placeholder)
-                return placeholder
+                def replace(found: str, label=label, store=store) -> str:
+                    placeholder = self._placeholder_in_store(store, label, found, origin)
+                    issued.add(placeholder)
+                    return placeholder
 
-            def mask(part: str, pattern=pattern, entity=entity, replace=replace) -> str:
-                if entity in _VALIDATED_ENTITIES:
-                    return _sub_validated(pattern, part, replace, entity)
-                return pattern.sub(lambda match: replace(match.group(0)), part, timeout=REGEX_TIMEOUT_SECONDS)
+                def mask(part: str, pattern=pattern, entity=entity, replace=replace) -> str:
+                    if entity in _VALIDATED_ENTITIES:
+                        return _sub_validated(pattern, part, replace, entity)
+                    return pattern.sub(lambda match: replace(match.group(0)), part, timeout=REGEX_TIMEOUT_SECONDS)
 
-            text = _map_outside_placeholders(text, mask, issued)
+                text = _map_outside_placeholders(text, mask, issued)
         return text
 
     def _restore(self, ctx: HookContext, text: str, only_origin: str | None = None) -> str:
@@ -891,11 +896,19 @@ class PIIHook(TextGuardHook):
         return [] if "*" in self.restore_in_tools or sanitize_tool_name(tool_name) in names else None
 
     def live_text(self, ctx: HookContext, text: str) -> str:
-        """The streamed answer is masked (and restored) on a copy of the run state, so that the partial texts of a
-        stream leave no placeholder behind in the real mapping."""
+        """The streamed answer is masked (and restored) on a shallow copy of the run state, so that the partial texts
+        of a stream leave no placeholder behind in the real mapping."""
         issued = _issued_placeholders(ctx, self)  # read from the run: the copy holds only this hook's store
         with _locked_store(ctx) as store:
-            snapshot = {"hooks": {ctx.hook_key: copy.deepcopy(store)}}
+            shallow_store = {
+                "value_to_placeholder": {k: dict(v) for k, v in store.get("value_to_placeholder", {}).items()},
+                "placeholder_to_value": dict(store.get("placeholder_to_value", {})),
+                "counters": dict(store.get("counters", {})),
+                "origin": dict(store.get("origin", {})),
+            }
+            if "namespace" in store:
+                shallow_store["namespace"] = store["namespace"]
+            snapshot = {"hooks": {ctx.hook_key: shallow_store}}
         preview = dataclasses.replace(ctx, state=snapshot, lock=threading.RLock(), session_id=None, user_id=None)
         if "output" in self.on:
             text = self._mask(preview, text, "output", issued)
@@ -1272,6 +1285,7 @@ class JudgementHook(NodeScreeningHook):
     )
 
     embedded_node_fields: ClassVar[tuple[str, ...]] = ("judge",)
+    _judgement_node: Any = PrivateAttr(default=None)
 
     @field_validator("judge", mode="before")
     @classmethod
@@ -1307,9 +1321,11 @@ class JudgementHook(NodeScreeningHook):
         ``ValueError`` when it leaves a question undecided, so that ``on_error`` decides, and ``CanceledException``
         when the run is canceled."""
         questions = self.enabled_questions
-        judgement = Judgement(
-            name=self.display_name, judge=self.judge, questions=questions, noul_threshold=self.noul_threshold
-        )
+        if self._judgement_node is None:
+            self._judgement_node = Judgement(
+                name=self.display_name, judge=self.judge, questions=questions, noul_threshold=self.noul_threshold
+            )
+        judgement = self._judgement_node
         config = ctx.config or RunnableConfig(callbacks=[])
         # Judgement is in NodeGroup.TOOLS, so a run-level dry-run mock (MockPolicy.ALL) would mock this
         # throwaway wrapper node and return no `answers`, blocking or silently disabling screening.

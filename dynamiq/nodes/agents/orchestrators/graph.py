@@ -111,7 +111,7 @@ class GraphOrchestrator(Orchestrator):
         return data
 
     def add_state_by_tasks(
-        self, state_id: str, tasks: list[Node | Callable], callbacks: list[NodeCallbackHandler] = []
+        self, state_id: str, tasks: list[Node | Callable], callbacks: list[NodeCallbackHandler] | None = None
     ) -> None:
         """
         Adds state to the graph based on tasks.
@@ -144,7 +144,7 @@ class GraphOrchestrator(Orchestrator):
             name=state_id,
             manager=self.manager if has_agent else None,
             tasks=filtered_tasks,
-            callbacks=callbacks,
+            callbacks=list(callbacks or ()),
         )
         self.states.append(state)
         self._state_by_id[state.id] = state
@@ -280,9 +280,11 @@ class GraphOrchestrator(Orchestrator):
 
         if next_state in self._state_by_id:
             return self._state_by_id[next_state]
-        else:
-            logger.error(f"GraphOrchestrator: State with id {next_state} was not found.")
-            raise StateNotFoundError(f"State with id {next_state} was not found.")
+        matches = [s for s in self.states if s.name == next_state]
+        if len(matches) == 1:
+            return matches[0]
+        logger.error(f"GraphOrchestrator: State with id {next_state} was not found.")
+        raise StateNotFoundError(f"State with id {next_state} was not found.")
 
     def _get_next_state(self, state: GraphState, config: RunnableConfig = None, **kwargs) -> GraphState:
         """
@@ -323,13 +325,19 @@ class GraphOrchestrator(Orchestrator):
                 return self._state_by_id[next_state]
             else:
                 return self.get_next_state_by_manager(state, config)
+        elif not state.next_states:
+            raise OrchestratorError(f"GraphOrchestrator: State '{state.id}' has no next_states configured.")
         else:
             return self._state_by_id[state.next_states[0]]
 
     def states_descriptions(self, states: list[str]) -> str:
         """Get a formatted string of states descriptions."""
         return "\n".join(
-            [f"'{self._state_by_id[state].name}': {self._state_by_id[state].description}" for state in states]
+            [
+                f"'{self._state_by_id[state].id}' ({self._state_by_id[state].name}): "
+                f"{self._state_by_id[state].description}"
+                for state in states
+            ]
         )
 
     def run_flow(self, input_task: str, config: RunnableConfig = None, **kwargs) -> dict[str, Any]:
@@ -400,6 +408,9 @@ class GraphOrchestrator(Orchestrator):
                 self._completed_iterations = i + 1
                 if config and config.checkpoint and config.checkpoint.context:
                     config.checkpoint.context.save_mid_run(self.id)
+
+            final_output = self._chat_history[-1]["content"] if self._chat_history else ""
+            return {"content": final_output, "context": self.context | {"history": self._chat_history}}
 
     def reset_run_state(self) -> None:
         super().reset_run_state()

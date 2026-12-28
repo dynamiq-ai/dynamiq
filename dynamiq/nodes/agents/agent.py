@@ -1,3 +1,4 @@
+import hashlib
 import html
 import json
 import posixpath
@@ -10,6 +11,7 @@ from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, ValidationError,
 from pydantic_core import from_json
 
 from dynamiq.callbacks import AgentStreamingParserCallback, StreamingQueueCallbackHandler
+from dynamiq.checkpoints.types import RunPausedException
 from dynamiq.executors.context import ContextAwareThreadPoolExecutor
 from dynamiq.nodes.agents.base import Agent as BaseAgent
 from dynamiq.nodes.agents.base import _model_output_rewritten, _run_extra_tools, _shared_sandbox_tools
@@ -198,7 +200,7 @@ RUN_FAILING_TOOL_RESULT = "The tool failed with an error that ended the run."
 
 # Calls these leave open: a canceled call and a timed-out wait for a person are ended by the run that resumes,
 # and a hook that ends the run streams its own event.
-CALL_LEFT_OPEN = (CanceledException, InputStreamingTimeoutError, HookBlockedException)
+CALL_LEFT_OPEN = (CanceledException, InputStreamingTimeoutError, HookBlockedException, RunPausedException)
 
 
 def is_sub_agent_hook_stop(error: Exception) -> bool:
@@ -268,6 +270,12 @@ class Agent(HistoryManagerMixin, BaseAgent):
 
     name: str = "agent"
     max_loops: int = Field(default=15, ge=2)
+    max_total_tokens: int | None = Field(
+        default=None, ge=1, description="Optional run-level token budget across all LLM calls."
+    )
+    max_cost_usd: float | None = Field(
+        default=None, gt=0, description="Optional run-level USD cost budget across all LLM calls."
+    )
     inference_mode: InferenceMode = Field(default=InferenceMode.DEFAULT)
     behaviour_on_max_loops: Behavior = Field(
         default=Behavior.RAISE,
@@ -293,15 +301,20 @@ class Agent(HistoryManagerMixin, BaseAgent):
         ),
     )
 
-    _tools: list[Tool] = []
-    _response_format: dict[str, Any] | None = None
-    _requested_output_files: list[str] = []
-    _streaming_tool_run_id: str | None = None
+    _tools: list[Tool] = PrivateAttr(default_factory=list)
+    _response_format: dict[str, Any] | None = PrivateAttr(default=None)
+    _requested_output_files: list[str] = PrivateAttr(default_factory=list)
+    _streaming_tool_run_id: str | None = PrivateAttr(default=None)
     _streaming_tool_run_ids: list[str] = PrivateAttr(default_factory=list)
     # Raw text of the most recent LLM call; kept so loop-level recovery
     # handlers can echo it back to the model after a parsing failure.
     _last_llm_output: str = PrivateAttr(default="")
     _fixed_context_over_limit_warned: bool = PrivateAttr(default=False)
+    _pending_fc_tool_call_ids: list[str] = PrivateAttr(default_factory=list)
+    _recent_tool_fingerprints: list[tuple[str, str, bool, str]] = PrivateAttr(default_factory=list)
+    _doom_loop_triggered: bool = PrivateAttr(default=False)
+    _run_total_tokens: int = PrivateAttr(default=0)
+    _run_total_cost_usd: float = PrivateAttr(default=0.0)
 
     @property
     def to_dict_exclude_tracing_params(self) -> dict[str, bool]:
@@ -351,10 +364,18 @@ class Agent(HistoryManagerMixin, BaseAgent):
         if not self.is_resumed:
             self.state.reset()
             self.clear_pending_tool_call()
+            for tool in self.tools:
+                if isinstance(tool, TodoWriteTool):
+                    tool._list_created_this_run = False
         self._streaming_tool_run_id = None
         self._streaming_tool_run_ids = []
-        self._pending_fc_tool_call_ids: list[str] = []
+        self._pending_fc_tool_call_ids = []
         self._fixed_context_over_limit_warned = False
+        self._todos_dirty = False
+        self._recent_tool_fingerprints = []
+        self._doom_loop_triggered = False
+        self._run_total_tokens = 0
+        self._run_total_cost_usd = 0.0
 
     def log_reasoning(self, thought: str, action: str, action_input: str, loop_num: int) -> None:
         """
@@ -712,7 +733,7 @@ class Agent(HistoryManagerMixin, BaseAgent):
 
         guidance_suffix = f" {extra_guidance.strip()}" if extra_guidance else ""
 
-        pending_ids = getattr(self, "_pending_fc_tool_call_ids", None) or []
+        pending_ids = self._current_tool_call_ids()
         if self.inference_mode == InferenceMode.FUNCTION_CALLING and pending_ids:
             tool_error_message = (
                 "Tool call failed: the previous call could not be processed "
@@ -1096,7 +1117,7 @@ class Agent(HistoryManagerMixin, BaseAgent):
                     tc_input = {"input": tc_input}
                 tc_tool = self.tool_by_names.get(self.sanitize_tool_name(tc_name))
                 if tc_tool is not None:
-                    self._normalize_fields(tc_tool.input_schema.model_fields, tc_input)
+                    self._normalize_fields(tc_tool.resolved_input_schema.model_fields, tc_input)
                 tool_items.append(
                     ToolCallItem(
                         name=tc_name,
@@ -1126,7 +1147,7 @@ class Agent(HistoryManagerMixin, BaseAgent):
 
         tool = self.tool_by_names.get(self.sanitize_tool_name(action))
         if tool is not None:
-            self._normalize_fields(tool.input_schema.model_fields, action_input)
+            self._normalize_fields(tool.resolved_input_schema.model_fields, action_input)
 
         self.log_reasoning(thought, action, action_input, loop_num)
         return thought, action, action_input
@@ -1327,19 +1348,25 @@ class Agent(HistoryManagerMixin, BaseAgent):
         # Reflect a run-time borrowed shared sandbox (tools/env attached after the init-time build).
         self._sync_react_prompt_for_shared_sandbox()
         tools = self._runtime_tools
+        is_fc = self.inference_mode == InferenceMode.FUNCTION_CALLING
+        offered_names = self._offered_tool_names(tools)
         system_message = Message(
             role=MessageRole.SYSTEM,
             content=self.generate_prompt(
-                tools_name=self.tool_names,
-                tool_description=self.tool_description,
-                input_formats=schema_generator.generate_input_formats(
-                    tools, self.sanitize_tool_name, offered_names=self._offered_tool_names(tools)
+                tools_name=",".join(offered_names),
+                tool_description="" if is_fc else self.tool_description,
+                input_formats=(
+                    ""
+                    if is_fc
+                    else schema_generator.generate_input_formats(
+                        tools, self.sanitize_tool_name, offered_names=offered_names
+                    )
                 ),
                 tool_description_overflow=(
                     schema_generator.function_description_overflow(
-                        tools, self.sanitize_tool_name, offered_names=self._offered_tool_names(tools)
+                        tools, self.sanitize_tool_name, offered_names=offered_names
                     )
-                    if self.inference_mode == InferenceMode.FUNCTION_CALLING
+                    if is_fc
                     else ""
                 ),
             ),
@@ -1570,6 +1597,9 @@ class Agent(HistoryManagerMixin, BaseAgent):
                     )
                 return tool_result, tool_files, True, True, dependency
 
+            if isinstance(tool, TodoWriteTool):
+                self._todos_dirty = True
+
             if isinstance(tool, ContextManagerTool):
                 self._compact_history(
                     summary=tool_output_meta.get("summary", tool_result),
@@ -1617,6 +1647,8 @@ class Agent(HistoryManagerMixin, BaseAgent):
             return str(e), [], False, False, None
 
         except RecoverableAgentException as e:
+            if not e.recoverable:
+                raise
             # Stream error result with the same tool_run_id used for reasoning
             error_message = f"{type(e).__name__}: {e}"
             self._stream_agent_event(
@@ -1667,7 +1699,7 @@ class Agent(HistoryManagerMixin, BaseAgent):
     @staticmethod
     def _accepts_input(tool: Node, tool_input: Any) -> bool:
         try:
-            tool.input_schema.model_validate(tool_input)
+            tool.resolved_input_schema.model_validate(tool_input)
         except ValidationError:
             return False
         return True
@@ -1804,7 +1836,11 @@ class Agent(HistoryManagerMixin, BaseAgent):
                     tool_input = json.loads(tool_input, strict=False)
                 except json.JSONDecodeError:
                     tool = self.tool_by_names.get(self.sanitize_tool_name(str(item.get("name", ""))))
-                    required = [n for n, f in tool.input_schema.model_fields.items() if f.is_required()] if tool else []
+                    required = (
+                        [n for n, f in tool.resolved_input_schema.model_fields.items() if f.is_required()]
+                        if tool
+                        else []
+                    )
                     if len(required) == 1:
                         tool_input = {required[0]: tool_input}
             flattened = {k: item.pop(k) for k in list(item) if k not in ToolCallItem.model_fields}
@@ -1913,6 +1949,114 @@ class Agent(HistoryManagerMixin, BaseAgent):
 
         return False, action, action_input, []
 
+    def _record_llm_usage(self, llm_result: Any, captured_usage: list[dict[str, Any]] | None = None) -> None:
+        """Accumulate run-level token and USD cost usage for budget enforcement."""
+        entries: list[dict[str, Any]] = list(captured_usage or ())
+        if not entries and isinstance(getattr(llm_result, "output", None), dict):
+            raw = llm_result.output.get("usage_data") or llm_result.output.get("usage")
+            if isinstance(raw, dict):
+                entries.append(raw)
+            elif hasattr(raw, "model_dump"):
+                entries.append(raw.model_dump())
+        for entry in entries:
+            tok = entry.get("total_tokens")
+            if tok is None:
+                tok = (entry.get("prompt_tokens") or 0) + (entry.get("completion_tokens") or 0)
+            self._run_total_tokens += int(tok or 0)
+            cost = (
+                entry.get("total_tokens_cost_usd")
+                if entry.get("total_tokens_cost_usd") is not None
+                else entry.get("total_cost", entry.get("response_cost", entry.get("cost")))
+            )
+            if cost is not None:
+                self._run_total_cost_usd += float(cost)
+
+    def _check_run_budgets(self) -> str | None:
+        """Return a reason string when a configured token or USD cost budget is exhausted."""
+        if self.max_total_tokens is not None and self._run_total_tokens >= self.max_total_tokens:
+            return (
+                f"Agent {self.name} (ID: {self.id}) exceeded max_total_tokens budget "
+                f"({self._run_total_tokens} >= {self.max_total_tokens})."
+            )
+        if self.max_cost_usd is not None and self._run_total_cost_usd >= self.max_cost_usd:
+            return (
+                f"Agent {self.name} (ID: {self.id}) exceeded max_cost_usd budget "
+                f"(${self._run_total_cost_usd:.6f} >= ${self.max_cost_usd:.6f})."
+            )
+        return None
+
+    def _record_tool_fingerprint(self, tool_name: str, args: Any, success: bool, result_text: Any) -> str | None:
+        """Detect repeated identical failing tool calls (doom loops).
+
+        Returns a recovery nudge on 2+ consecutive failures (or 3+ in the last 4 calls),
+        and sets ``_doom_loop_triggered`` on 4 consecutive identical failures.
+        """
+        sanitized = self.sanitize_tool_name(tool_name or "")
+        try:
+            args_repr = json.dumps(args, sort_keys=True, default=str)
+        except Exception:
+            args_repr = repr(args)
+        args_hash = hashlib.sha256(args_repr.encode("utf-8", errors="ignore")).hexdigest()[:16]
+        err_prefix = "" if success else str(result_text or "")[:120]
+
+        self._recent_tool_fingerprints.append((sanitized, args_hash, bool(success), err_prefix))
+        if len(self._recent_tool_fingerprints) > 12:
+            self._recent_tool_fingerprints = self._recent_tool_fingerprints[-12:]
+
+        if success:
+            return None
+
+        # Count consecutive trailing identical failures.
+        consecutive = 0
+        for name, ah, ok, _ in reversed(self._recent_tool_fingerprints):
+            if not ok and name == sanitized and ah == args_hash:
+                consecutive += 1
+            else:
+                break
+
+        recent_window = self._recent_tool_fingerprints[-4:]
+        window_repeats = sum(1 for name, ah, ok, _ in recent_window if not ok and name == sanitized and ah == args_hash)
+
+        if consecutive >= 4:
+            self._doom_loop_triggered = True
+            return (
+                f"\n\n[Loop guard: '{sanitized}' failed {consecutive} times in a row with identical arguments. "
+                "Stopping tool execution.]"
+            )
+        if consecutive >= 2 or window_repeats >= 3:
+            return (
+                f"\n\n[Loop guard: '{sanitized}' already failed {max(consecutive, window_repeats)} times with these "
+                "exact arguments. Do NOT repeat the same call — change the arguments, try a different approach, "
+                "or provide your final answer now.]"
+            )
+        return None
+
+    def _finish_on_limit(
+        self, reason: str, input_message: Message | VisionMessage, config: RunnableConfig | None = None, **kwargs
+    ) -> str:
+        """Honor ``behaviour_on_max_loops`` for max loops, budget exhaustion, or doom-loop stop."""
+        if self.behaviour_on_max_loops == Behavior.RAISE:
+            raise MaxLoopsExceededException(message=reason)
+        max_loop_final_answer = self._handle_max_loops_exceeded(input_message, config, **kwargs)
+        self._resolve_requested_output_files(strict=False)
+        if self.streaming.enabled and not self._buffers_final_answer():
+            live_filter = self._live_answer_filter()
+            self.stream_content(
+                content=(
+                    live_filter.mask_all(max_loop_final_answer) if live_filter is not None else max_loop_final_answer
+                ),
+                source=self.name,
+                step="answer",
+                config=config,
+                **kwargs,
+            )
+        if self.response_format is not None:
+            try:
+                max_loop_final_answer = self._coerce_to_response_format(max_loop_final_answer)
+            except ParsingError as e:
+                raise ParsingError(f"Max-loops fallback answer could not be coerced to response_format: {e}") from e
+        return max_loop_final_answer
+
     def _execute_tools_and_update_prompt(
         self,
         action: str | None,
@@ -1947,6 +2091,7 @@ class Agent(HistoryManagerMixin, BaseAgent):
                 if action_input is None:
                     return None
 
+            raw_batch = action_input if isinstance(action_input, list) else None
             skip_parallel, action, action_input, skipped_tools = self._should_skip_parallel_mode(action, action_input)
 
             tools_data = action_input if isinstance(action_input, list) else [action_input]
@@ -1987,14 +2132,70 @@ class Agent(HistoryManagerMixin, BaseAgent):
                             "files": tool_files,
                         }
                     ]
+                elif skip_parallel and raw_batch and len(pending_ids) == len(raw_batch):
+                    cm_sanitized = self.sanitize_tool_name(action)
+                    skipped_msg = (
+                        "Tool was NOT executed because context-manager must run alone. "
+                        "Call it again separately after context compression completes."
+                    )
+                    cm_assigned = False
+                    for idx, (tc_id, td) in enumerate(zip(pending_ids, raw_batch)):
+                        td_name = td.get("name", "unknown") if isinstance(td, dict) else "unknown"
+                        if not cm_assigned and self.sanitize_tool_name(td_name) == cm_sanitized:
+                            cm_assigned = True
+                            ordered_results.append(
+                                {
+                                    "order": idx,
+                                    "tool_call_id": tc_id,
+                                    "tool_name": action,
+                                    "success": tool_success,
+                                    "result": tool_result,
+                                    "files": tool_files,
+                                }
+                            )
+                        else:
+                            ordered_results.append(
+                                {
+                                    "order": idx,
+                                    "tool_call_id": tc_id,
+                                    "tool_name": td_name,
+                                    "success": False,
+                                    "result": skipped_msg,
+                                    "files": [],
+                                }
+                            )
 
-            if skipped_tools:
+            if skipped_tools and not ordered_results:
                 skipped_notice = (
                     f"\n\n[Note: The following tools were NOT executed because context-manager "
                     f"must run alone: {', '.join(skipped_tools)}. Please call them separately after "
                     f"context compression completes.]"
                 )
                 tool_result = f"{tool_result}{skipped_notice}" if tool_result else skipped_notice
+
+            # Track tool-call fingerprints for doom-loop detection.
+            if ordered_results:
+                is_batch = self.sanitize_tool_name(action) == PARALLEL_TOOL_NAME and not skip_parallel
+                for entry in ordered_results:
+                    if is_batch:
+                        t_name = entry.get("tool_name") or action
+                        t_args = tools_data[entry["order"]].get("input", {})
+                    elif entry.get("tool_name") == action:
+                        t_name, t_args = action, action_input
+                    else:
+                        # Skipped calls never ran, so they cannot be repeated failures.
+                        continue
+                    nudge = self._record_tool_fingerprint(
+                        t_name, t_args, bool(entry.get("success", True)), entry.get("result")
+                    )
+                    if nudge:
+                        entry["result"] = f"{entry.get('result', '')}{nudge}"
+            else:
+                nudge = self._record_tool_fingerprint(
+                    action, action_input, bool(tool_success if tool_success is not None else True), tool_result
+                )
+                if nudge:
+                    tool_result = f"{tool_result or ''}{nudge}"
 
             self._emit_tool_observations(tool_result, ordered_results, success=tool_success)
 
@@ -2033,15 +2234,21 @@ class Agent(HistoryManagerMixin, BaseAgent):
                 and self.llm.supports_forced_tool_choice()
             ):
                 forced_tool_choice = "required"
-            llm_result = self._run_llm(
-                messages=self._prompt.messages,
-                tools=fc_tools,
-                response_format=response_format,
-                config=llm_config,
-                parallel_tool_calls=True if native_parallel else None,
-                **({"tool_choice": forced_tool_choice} if forced_tool_choice else {}),
-                **kwargs,
-            )
+            original_stop = list(self.llm.stop) if getattr(self.llm, "stop", None) else []
+            self._setup_stop_sequences()
+            try:
+                llm_result = self._run_llm(
+                    messages=self._prompt.messages,
+                    tools=fc_tools,
+                    response_format=response_format,
+                    config=llm_config,
+                    parallel_tool_calls=True if native_parallel else None,
+                    **({"tool_choice": forced_tool_choice} if forced_tool_choice else {}),
+                    **kwargs,
+                )
+            finally:
+                # Restore stop sequences so shared LLM instances (e.g. ContextManagerTool) never truncate early.
+                self.llm.stop = original_stop
         finally:
             if not original_streaming_enabled:
                 try:
@@ -2180,6 +2387,7 @@ class Agent(HistoryManagerMixin, BaseAgent):
                 f"skipping {completed} completed loops"
             )
             self._pinned_input = input_message
+            self._sync_react_prompt_for_shared_sandbox()
             self._setup_stop_sequences()
         else:
             self._setup_prompt_and_stop_sequences(input_message, history_messages)
@@ -2191,6 +2399,8 @@ class Agent(HistoryManagerMixin, BaseAgent):
             check_cancellation(config)
 
             if loop_num > start_loop:
+                if budget_reason := self._check_run_budgets():
+                    return self._finish_on_limit(budget_reason, input_message, config, **kwargs)
                 self._refresh_agent_state(loop_num)
 
             # On resume, replay the tool call captured before an interruption
@@ -2248,6 +2458,15 @@ class Agent(HistoryManagerMixin, BaseAgent):
                         final_answer = self._coerce_to_response_format(final_answer)
                     return final_answer
 
+                if self._doom_loop_triggered:
+                    return self._finish_on_limit(
+                        f"Agent {self.name} (ID: {self.id}) stopped due to repeated identical tool failures "
+                        "(doom loop).",
+                        input_message,
+                        config,
+                        **kwargs,
+                    )
+
             except OutputFileNotFoundError as e:
                 self._requested_output_files = []
                 self._append_recovery_instruction(
@@ -2262,14 +2481,17 @@ class Agent(HistoryManagerMixin, BaseAgent):
                 continue
 
             except ParsingError as e:
+                extra_guidance = (
+                    "Your final answer must be valid JSON that conforms exactly to the declared "
+                    "response_format schema. Return only the JSON document — no prose, Markdown, "
+                    "or code fences — and provide the final answer again."
+                    if self.response_format is not None
+                    else None
+                )
                 self._append_recovery_instruction(
                     error_label=type(e).__name__,
                     error_detail=str(e),
-                    extra_guidance=(
-                        "Your final answer must be valid JSON that conforms exactly to the declared "
-                        "response_format schema. Return only the JSON document — no prose, Markdown, "
-                        "or code fences — and provide the final answer again."
-                    ),
+                    extra_guidance=extra_guidance,
                 )
                 continue
 
@@ -2287,6 +2509,11 @@ class Agent(HistoryManagerMixin, BaseAgent):
                     extra_guidance = (
                         "Provide 'Thought:' and either 'Action:' "
                         "with a JSON 'Action Input:' or a final 'Answer:' section."
+                    )
+                elif self.inference_mode == InferenceMode.STRUCTURED_OUTPUT:
+                    extra_guidance = (
+                        "Return a single JSON object with 'thought', 'action', 'action_input' "
+                        "(a JSON-encoded object string for tool calls), and 'output_files'."
                     )
                 elif self.inference_mode == InferenceMode.FUNCTION_CALLING:
                     extra_guidance = (
@@ -2357,7 +2584,19 @@ class Agent(HistoryManagerMixin, BaseAgent):
             return
 
         if self.is_token_limit_exceeded():
-            if self.is_fixed_context_over_limit():
+            if (
+                self.summarization_config.micro_compaction_enabled
+                and self._micro_compact_history()
+                and not self.is_token_limit_exceeded()
+            ):
+                logger.info(
+                    f"Agent {self.name} - {self.id}: Micro-compaction brought context under limit; "
+                    "skipping LLM summarization."
+                )
+                return
+            counts = self.count_context_tokens()
+            fixed_tokens = self._fixed_context_tokens(counts)
+            if self._exceeds_compaction_limit(fixed_tokens):
                 if not self._fixed_context_over_limit_warned:
                     logger.warning(
                         f"Agent {self.name} - {self.id}: the system prompt and tool schemas alone exceed the "
@@ -2365,7 +2604,7 @@ class Agent(HistoryManagerMixin, BaseAgent):
                         "Raise max_token_context_length or context_usage_ratio, or give the agent fewer tools."
                     )
                     self._fixed_context_over_limit_warned = True
-                to_summarize, _ = self._split_history()
+                to_summarize, _ = self._split_history(counts=counts, fixed_tokens=fixed_tokens)
                 if not to_summarize:
                     return
             logger.info(
@@ -2380,7 +2619,7 @@ class Agent(HistoryManagerMixin, BaseAgent):
 
             action = self.sanitize_tool_name(context_tool.name)
 
-            self._execute_tools_and_update_prompt(
+            self._execute_single_tool(
                 action=action,
                 action_input={},
                 thought=None,
@@ -2463,17 +2702,39 @@ class Agent(HistoryManagerMixin, BaseAgent):
             str: Final answer provided by the agent.
         """
         # Use model-specific max loops prompt from prompt manager
+        # Preserve the cached system prompt when the full history + wrap-up fits in context.
         max_loops_prompt = self.system_prompt_manager.render_max_loops_prompt()
-
-        system_message = Message(content=max_loops_prompt, role=MessageRole.SYSTEM, static=True)
-        conversation_history = Message(
-            content=self.aggregate_history(self._prompt.messages), role=MessageRole.USER, static=True
-        )
-        llm_final_attempt_result = self._run_llm(
-            [system_message, input_message, conversation_history], config=config, **kwargs
-        )
+        max_history_chars = max(int(self.llm.get_token_limit() * 3) - len(max_loops_prompt), 2000)
+        original_streaming_enabled = self.llm.streaming.enabled
+        if original_streaming_enabled:
+            self.llm.streaming.enabled = False
+        try:
+            prompt_messages: list[Message | VisionMessage]
+            if (
+                self._prompt.messages
+                and self._prompt.count_tokens(self.llm.model) + len(max_loops_prompt) // 3 < self.llm.get_token_limit()
+            ):
+                prompt_messages = [
+                    *self._prompt.messages,
+                    Message(content=max_loops_prompt, role=MessageRole.USER, static=True),
+                ]
+            else:
+                system_message = Message(content=max_loops_prompt, role=MessageRole.SYSTEM, static=True)
+                history_slice = self._prompt.messages[self._history_offset :]
+                if history_slice and history_slice[0] == input_message:
+                    history_slice = history_slice[1:]
+                conversation_history = Message(
+                    content=self.aggregate_history(history_slice, max_chars=max_history_chars),
+                    role=MessageRole.USER,
+                    static=True,
+                )
+                prompt_messages = [system_message, input_message, conversation_history]
+            llm_final_attempt_result = self._run_llm(prompt_messages, config=config, **kwargs)
+        finally:
+            if original_streaming_enabled:
+                self.llm.streaming.enabled = original_streaming_enabled
         llm_final_attempt = llm_final_attempt_result.output["content"]
-        self._run_depends = [NodeDependency(node=self.llm).to_dict()]
+        self._run_depends = [NodeDependency(node=self.llm).to_dict(for_tracing=True)]
 
         try:
             final_answer = XMLParser.extract_first_tag_lxml(llm_final_attempt, ["answer"])
@@ -2506,14 +2767,18 @@ class Agent(HistoryManagerMixin, BaseAgent):
 
         return str(final_answer)
 
-    def _refresh_agent_state(self, loop_num: int) -> None:
+    def _refresh_agent_state(self, loop_num: int, *, force_todos: bool = False) -> None:
         """
         Refresh the agent state with current values.
 
         Args:
             loop_num: Current loop iteration number.
+            force_todos: Force reloading todos from backend (e.g. on checkpoint save).
         """
         self.state.update_loop(loop_num)
+
+        if not (self._todos_dirty or force_todos):
+            return
 
         todo_backend = None
         if self.sandbox_backend:
@@ -2531,6 +2796,7 @@ class Agent(HistoryManagerMixin, BaseAgent):
                     self.state.update_todos(data.get("todos", []))
             except Exception as e:
                 logger.debug("Failed to load todo state (none or invalid): %s", e)
+        self._todos_dirty = False
 
     def _build_inference_schemas(self, tools: list) -> tuple:
         """Build (function_calling_tools, response_format) for the given tool list.
@@ -2558,7 +2824,14 @@ class Agent(HistoryManagerMixin, BaseAgent):
         """Inference schemas including any per-call tool overlay (LTM or borrowed shared sandbox)."""
         if not (_run_extra_tools.get() or _shared_sandbox_tools.get()):
             return self._tools, self._response_format
-        return self._build_inference_schemas(self._runtime_tools)
+        tools = self._runtime_tools
+        cache_key = (self._tool_cache_key(tools), id(self.response_format))
+        cached = self._effective_schemas_cache
+        if cached is not None and cached[0] == cache_key:
+            return cached[1]
+        built = self._build_inference_schemas(tools)
+        self._effective_schemas_cache = (cache_key, built)
+        return built
 
     def _init_prompt_blocks(self):
         """Initialize the prompt blocks required for the ReAct strategy."""

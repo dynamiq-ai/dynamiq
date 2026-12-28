@@ -48,25 +48,13 @@ class SandboxShellTool(Node):
     group: Literal[NodeGroup.TOOLS] = NodeGroup.TOOLS
     name: str = "sandbox-shell"
     description: str = (
-        "Execute shell commands in an isolated sandbox environment.\n\n"
-        "Parameters:\n"
-        "- command (str, required): The shell command to execute.\n"
-        "- timeout (int, default 60): Max seconds to wait for completion.\n"
-        "- run_in_background_enabled (bool, default false): Run without waiting for output.\n\n"
-        "Paths: Input files are under {base_path}/input. Write outputs to {base_path}/output; "
-        "to return a file to the user, list it in the final answer's output files. "
-        "If you start a dev server (e.g. npm run dev), "
-        "use sandbox-info tool with the server port to get the public URL to share with the user.\n\n"
+        "Execute shell commands in the sandbox.\n"
+        "Inputs are under {base_path}/input; write outputs to {base_path}/output "
+        "and list returned files in the final answer. "
+        "For dev servers, use sandbox-info with the port to get the public URL.\n"
         "Examples:\n"
         '- {"command": "ls -la {base_path}/input"}\n'
-        '- {"command": "python3 {base_path}/input/script.py {base_path}/input/data.txt {base_path}/output"}\n'
-        '- {"command": "cp result.csv {base_path}/output/"}\n'
-        '- {"command": "cat <<\'EOF\' > script.py && python3 script.py\\nimport csv\\n'
-        "with open('data.csv') as f:\\n"
-        "    reader = csv.reader(f)\\n"
-        "    print(list(reader))\\n"
-        "print('Done')\\n"
-        'EOF"}'
+        '- {"command": "python3 script.py"}'
     )
 
     sandbox: Sandbox = Field(..., description="Sandbox backend to execute commands in.")

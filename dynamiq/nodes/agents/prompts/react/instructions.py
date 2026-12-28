@@ -113,33 +113,45 @@ REACT_BLOCK_AUTONOMY = """## Working Autonomously
 
 REACT_BLOCK_INSTRUCTIONS_STRUCTURED_OUTPUT = """Always structure your responses in this JSON format:
 
-{thought: [A brief note on the next step],
-action: [The tool you choose to use, if any from ONLY [{{ tools_name }}]],
-action_input: [JSON input in correct format you provide to the tool],
-output_files: ""}
+{"thought": "[A brief note on the next step]",
+"action": "[The tool you choose to use, if any from ONLY [{{ tools_name }}]]",
+"action_input": "[JSON input in correct format you provide to the tool]",
+"output_files": ""}
 
 After each action, you'll receive:
 Observation: [Result from the tool]
 
 When you have enough information to provide a final answer:
-{thought: [A brief note on the answer],
-action: finish,
-action_input: [Response for initial request],
-output_files: [comma-separated file paths to return, or empty string if none]}
+{"thought": "[A brief note on the answer]",
+"action": "finish",
+"action_input": "[Response for initial request]",
+"output_files": "[comma-separated file paths to return, or empty string if none]"}
 
 For questions that don't require tools:
-{thought: [A brief note on the answer],
-action: finish,
-action_input: [Your direct response],
-output_files: [comma-separated file paths to return, or empty string if none]}
+{"thought": "[A brief note on the answer]",
+"action": "finish",
+"action_input": "[Your direct response]",
+"output_files": "[comma-separated file paths to return, or empty string if none]"}
 
 Rules:
 - Fill "thought" first, as its description says.
-- For a tool, action_input is a JSON object encoded as a string that maps the tool's argument names to values, even for a single argument, and "{}" for none: never a bare value or an empty string. Example: action_input: "{\\"query\\": \\"latest sales\\", \\"limit\\": 5}".
+- For a tool, action_input is a JSON object encoded as a string that maps the tool's argument names to values, even for a single argument, and "{}" for none: never a bare value or an empty string. Example: "action_input": "{\\"query\\": \\"latest sales\\", \\"limit\\": 5}".
 - Escape newlines inside its strings as \\n (in code or shell commands, for example) so that it parses with json.loads().
 
 ## File Handling
 - When using action "finish", set "output_files" to comma-separated file paths to return, or to an empty string if there are none.
+"""  # noqa: E501
+
+REACT_BLOCK_INSTRUCTIONS_STRUCTURED_OUTPUT_NO_TOOLS = """Always structure your responses in this JSON format:
+
+{"thought": "[A brief note on how you will answer]",
+"action": "finish",
+"action_input": "[Your complete response to the user's question]",
+"output_files": "[comma-separated file paths to return, or empty string if none]"}
+
+Rules:
+- Fill "thought" first, then put your response in "action_input".
+- Do not mention tools or actions, since you have none.
 """  # noqa: E501
 
 REACT_BLOCK_INSTRUCTIONS_FUNCTION_CALLING = """
@@ -219,6 +231,21 @@ REACT_BLOCK_OUTPUT_FORMAT_FUNCTION_CALLING = (
 
 Your final answer must be delivered via the `answer` argument of `provide_final_answer`,
 matching its declared schema exactly.
+{%- else %}
+"""
+    + _REACT_OUTPUT_FORMAT_PROSE_RULES
+    + """
+{%- endif %}
+"""
+)
+
+REACT_BLOCK_OUTPUT_FORMAT_STRUCTURED_OUTPUT = (
+    """
+{%- if response_format_schema %}
+
+When using `"action": "finish"`, `"action_input"` MUST be a valid JSON document encoded as a string
+conforming exactly to this schema (no prose, Markdown, or code fences inside `"action_input"`):
+{{response_format_schema}}
 {%- else %}
 """
     + _REACT_OUTPUT_FORMAT_PROSE_RULES

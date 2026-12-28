@@ -136,6 +136,7 @@ class SubAgentTool(Node):
     _connection_manager: Any = PrivateAttr(default=None)
     _call_count: int = PrivateAttr(default=0)
     _call_count_lock: threading.Lock = PrivateAttr(default_factory=threading.Lock)
+    _factory_trace_cache: dict[str, dict] = PrivateAttr(default_factory=dict)
 
     model_config = ConfigDict(arbitrary_types_allowed=True)
     input_schema: ClassVar[type[SubAgentToolInputSchema]] = SubAgentToolInputSchema
@@ -230,9 +231,9 @@ class SubAgentTool(Node):
         super().init_components(connection_manager)
         self._connection_manager = connection_manager
         if self.agent_factory is not None and self.validate_factory:
-            trial = self._create_agent_from_factory()
-            logger.info(f"SubAgentTool '{self.name}': successfully created a trial agent with id {trial.id}")
-            self.cleanup_factory_agent(trial)
+            # Validate structurally without initializing live connections/MCP/sandboxes during init.
+            trial = self._build_agent_from_factory()
+            logger.info(f"SubAgentTool '{self.name}': validated factory blueprint (id={trial.id})")
             del trial
         elif self.agent is not None:
             if self.agent.is_postponed_component_init:
@@ -306,8 +307,15 @@ class SubAgentTool(Node):
         if self.agent is not None:
             data["agent"] = self.agent.to_dict(**kwargs)
         elif isinstance(self.agent_factory, dict):
-            agent = self._build_agent_from_factory()
-            data["agent_factory"] = agent.to_dict(**kwargs)
+            if kwargs.get("for_tracing"):
+                # Tracing serializes on every callback: build the agent once per set of arguments. Its own
+                # to_dict() is what strips secrets, so the raw factory config is never copied into a trace.
+                key = repr(sorted(kwargs.items()))
+                if key not in self._factory_trace_cache:
+                    self._factory_trace_cache[key] = self._build_agent_from_factory().to_dict(**kwargs)
+                data["agent_factory"] = copy.deepcopy(self._factory_trace_cache[key])
+            else:
+                data["agent_factory"] = self._build_agent_from_factory().to_dict(**kwargs)
         elif callable(self.agent_factory):
             data["agent_factory"] = {
                 "_type": "callable",

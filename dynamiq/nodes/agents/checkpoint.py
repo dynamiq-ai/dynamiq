@@ -42,6 +42,7 @@ class AgentIterationData(BaseModel):
     pending_thought: str | None = None
     pending_tool_run_id: str | None = None
     pending_tool_run_ids: list[str] = Field(default_factory=list)
+    pending_fc_tool_call_ids: list[str] = Field(default_factory=list)
     hook_state: dict | None = None
     artifacts: dict[str, dict] = Field(default_factory=dict)
 
@@ -88,7 +89,7 @@ class AgentIterativeCheckpointMixin(IterativeCheckpointMixin):
     _pending_action_input: Any = None
     _pending_thought: str | None = None
     _pending_tool_run_id: str | None = None
-    _pending_tool_run_ids: list[str] = []  # only ever reassigned, never mutated in place
+    _pending_tool_run_ids: list[str] = ()
 
     def to_checkpoint_state(self) -> AgentCheckpointState:
         """Extract agent state for checkpointing, including LLM, tool, and loop-level states."""
@@ -246,6 +247,8 @@ class AgentIterativeCheckpointMixin(IterativeCheckpointMixin):
         self._pending_thought = None
         self._pending_tool_run_id = None
         self._pending_tool_run_ids = []
+        if hasattr(self, "_pending_fc_tool_call_ids"):
+            self._pending_fc_tool_call_ids = []
 
     def get_iteration_state(self) -> IterationState:
         """Serialize ReAct loop progress for checkpoint persistence."""
@@ -260,6 +263,7 @@ class AgentIterativeCheckpointMixin(IterativeCheckpointMixin):
             pending_thought=self._pending_thought,
             pending_tool_run_id=self._pending_tool_run_id,
             pending_tool_run_ids=list(self._pending_tool_run_ids),
+            pending_fc_tool_call_ids=list(getattr(self, "_pending_fc_tool_call_ids", ())),
             hook_state=self._snapshot_hook_state(),
             artifacts=dict(self._run_artifacts),
         )
@@ -280,6 +284,8 @@ class AgentIterativeCheckpointMixin(IterativeCheckpointMixin):
         self._pending_thought = data.pending_thought
         self._pending_tool_run_id = data.pending_tool_run_id
         self._pending_tool_run_ids = list(data.pending_tool_run_ids)
+        if hasattr(self, "_pending_fc_tool_call_ids"):
+            self._pending_fc_tool_call_ids = list(data.pending_fc_tool_call_ids)
         self._restored_hook_state = data.hook_state
         self._run_artifacts = dict(data.artifacts)
         # Mirror the completed-loop count back onto the instance so a snapshot

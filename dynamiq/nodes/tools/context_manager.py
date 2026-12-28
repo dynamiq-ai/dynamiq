@@ -1,5 +1,6 @@
 import json
 import re
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any, ClassVar, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -93,7 +94,7 @@ class ContextManagerInputSchema(BaseModel):
     )
 
     messages: list[Message | VisionMessage] = Field(
-        default=[],
+        default_factory=list,
         description="List of messages to summarize (conversation history).",
         json_schema_extra={"is_accessible_to_agent": False},
     )
@@ -268,10 +269,12 @@ class ContextManagerTool(Node):
 
         Uses a ratio-based character estimate with token-count verification.
         Falls back to halving the cut point up to 3 times if still over budget.
-        VisionMessages are returned as-is (image content can't be meaningfully truncated).
+        VisionMessages are flattened to text placeholders before truncating so
+        oversized multimodal payloads cannot bypass the token budget.
         """
         if isinstance(msg, VisionMessage):
-            return msg
+            text = "\n".join(self._describe_content_part(part) for part in msg.content)
+            msg = Message(content=text, role=msg.role, static=True)
 
         msg_tokens = self._count_message_tokens([msg])
         if msg_tokens <= max_tokens:
@@ -354,7 +357,11 @@ class ContextManagerTool(Node):
                 config=config,
                 **(kwargs | {"parent_run_id": kwargs.get("run_id"), "run_depends": []}),
             )
-            self._run_depends = [NodeDependency(node=self.llm).to_dict(for_tracing=True)]
+            dep = NodeDependency(node=self.llm).to_dict(for_tracing=True)
+            if not getattr(self, "_run_depends", None):
+                self._run_depends = [dep]
+            else:
+                self._run_depends.append(dep)
 
             if llm_result.status != RunnableStatus.SUCCESS:
                 last_error = llm_result.error.message if llm_result.error else "Unknown error"
@@ -401,12 +408,13 @@ class ContextManagerTool(Node):
             str: The generated summary.
         """
         budget = self._get_token_budget()
-        message_tokens = self._count_message_tokens(messages)
+        flattened_all = self._flatten_messages_to_single(messages)
+        message_tokens = self._count_message_tokens([flattened_all])
 
         if message_tokens <= budget:
             logger.info("Context Manager Tool: History fits in context, single-pass summary.")
             summary_messages = [
-                self._flatten_messages_to_single(messages),
+                flattened_all,
                 Message(content=HISTORY_SUMMARIZATION_PROMPT_REPLACE, role=MessageRole.USER, static=True),
             ]
             summary = self._call_llm_for_summary(summary_messages, config, **kwargs)
@@ -419,15 +427,28 @@ class ContextManagerTool(Node):
             f"({budget} tokens). Splitting into {len(chunks)} chunks."
         )
 
-        chunk_summaries: list[str] = []
-        for idx, chunk in enumerate(chunks):
-            check_cancellation(config)
-            logger.info(f"Context Manager Tool: Summarizing chunk {idx + 1}/{len(chunks)}.")
+        if len(chunks) == 1:
             chunk_messages = [
-                self._flatten_messages_to_single(chunk),
+                self._flatten_messages_to_single(chunks[0]),
                 Message(content=HISTORY_SUMMARIZATION_PROMPT_REPLACE, role=MessageRole.USER, static=True),
             ]
-            chunk_summaries.append(self._call_llm_for_summary(chunk_messages, config, **kwargs))
+            chunk_summaries = [self._call_llm_for_summary(chunk_messages, config, **kwargs)]
+        else:
+
+            def _summarize_one(idx_chunk: tuple[int, list[Message | VisionMessage]]) -> tuple[int, str]:
+                idx, chunk = idx_chunk
+                check_cancellation(config)
+                logger.info(f"Context Manager Tool: Summarizing chunk {idx + 1}/{len(chunks)}.")
+                chunk_messages = [
+                    self._flatten_messages_to_single(chunk),
+                    Message(content=HISTORY_SUMMARIZATION_PROMPT_REPLACE, role=MessageRole.USER, static=True),
+                ]
+                return idx, self._call_llm_for_summary(chunk_messages, config, **kwargs)
+
+            max_workers = min(len(chunks), 4)
+            with ThreadPoolExecutor(max_workers=max_workers) as executor:
+                ordered = sorted(executor.map(_summarize_one, enumerate(chunks)), key=lambda item: item[0])
+            chunk_summaries = [text for _, text in ordered]
 
         combined = "\n\n---\n\n".join(chunk_summaries)
         combined_messages = [

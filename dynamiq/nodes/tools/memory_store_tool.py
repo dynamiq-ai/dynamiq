@@ -23,33 +23,25 @@ from dynamiq.storages.memory.base import (
 from dynamiq.types.cancellation import check_cancellation
 from dynamiq.utils.logger import logger
 
-DESCRIPTION = """Your memory: notes you keep across conversations. Everything else — this chat, \
-your working files, your answer — is discarded when the conversation ends.
+DESCRIPTION = """Cross-conversation memory notes. Actions:
+- list (opt 'path'): browse summaries.
+- search ('query', opt 'path'): find relevant snippets.
+- read ('path'): read one memory and its links.
+- write ('path', 'content'): create or replace a read memory.
+- edit ('path', 'find', 'replace', opt 'replace_all'): replace text in place.
+- delete ('path'): remove a memory.
 
-Actions:
-- list: what you already know, one line per memory saying what it holds. Optional 'path' narrows to a prefix.
-- search: memories that mention something, best first, with the passage that matched. Requires 'query': \
-the words the answer would use. Optional 'path' narrows to a prefix.
-- read: the content of one memory, and the memories it links to and that link to it. Requires 'path'.
-- write: create a memory, or replace one you have read in this conversation. Requires 'path' and 'content'.
-- edit: change part of a memory in place. Requires 'path', 'find' and 'replace'; 'find' must match \
-exactly one place unless 'replace_all' is true.
-- delete: remove a memory that has become wrong. Requires 'path'. A memory you have read is deleted only \
-while it still says what you read.
+Store durable facts (preferences, rules, corrections), never working state, deliverables, or secrets. \
+Start each note with a one-line summary; link related notes as [[name]].
 
-Record facts that will still matter next time — preferences, standing rules, corrections, anything \
-lasting about the user, their team or their setup. Never the deliverable, working state, or secrets.
-One topic per memory, descriptive path, and a first line saying what it holds: listings show that line.
-Edit rather than duplicate: a write names the memories on nearby topics. Link related memories by name, \
-without folders, e.g. [[dana-okafor]].
+Examples: {"action": "list"} | {"action": "search", "query": "refund limit"} | {"action": "read", "path": "prefs.md"}"""
 
-Usage examples:
-- {"action": "list"}
-- {"action": "search", "query": "refund approval limit"}
-- {"action": "read", "path": "preferences.md"}
-- {"action": "write", "path": "preferences.md", "content": "How the user likes answers written.\\n\\nPrefers \
-British English."}
-- {"action": "edit", "path": "preferences.md", "find": "British", "replace": "Australian"}"""
+READ_ONLY_DESCRIPTION = """Cross-conversation memory notes (read-only). Actions:
+- list (opt 'path'): browse summaries.
+- search ('query', opt 'path'): find relevant snippets.
+- read ('path'): read one memory and its links.
+
+Examples: {"action": "list"} | {"action": "search", "query": "refund limit"} | {"action": "read", "path": "prefs.md"}"""
 
 READ_ONLY_NOTE = "\n\nThis memory is READ-ONLY: 'write', 'edit' and 'delete' are unavailable."
 LIMIT_NOTE_START = "\n\nEach memory holds at most"
@@ -155,11 +147,15 @@ class MemoryStoreTool(Node):
         The backend already knows — a composite composes its routes' descriptions — so there is no
         parallel structure to keep in sync and no need to know whether the backend is composite.
         """
+        if not self.write_enabled:
+            self.is_parallel_execution_allowed = True
+            if self.description == DESCRIPTION:
+                self.description = READ_ONLY_DESCRIPTION
+            if READ_ONLY_NOTE not in self.description:
+                self.description += READ_ONLY_NOTE
         listing = render_namespaces(self.backend.describe_namespaces())
         if listing and "Your memories:" not in self.description:
             self.description = f"{self.description}\n\nYour memories:\n{listing}"
-        if not self.write_enabled and READ_ONLY_NOTE not in self.description:
-            self.description += READ_ONLY_NOTE
         limit = self.backend.content_limit()
         if self.write_enabled and limit and LIMIT_NOTE_START not in self.description:
             self.description += (

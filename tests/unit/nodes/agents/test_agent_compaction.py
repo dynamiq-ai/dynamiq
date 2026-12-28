@@ -72,7 +72,9 @@ def test_a_model_called_compaction_keeps_the_call_its_result_answers(compaction_
     after_compaction = requests[2]
     assert orphan_tool_replies(after_compaction) == []
     replies = [message.content for message in after_compaction if message.role == MessageRole.TOOL]
-    assert replies and all("summarized" in reply for reply in replies)
+    # The compaction call reports the summary; a batched call that did not run says so under its own id.
+    assert replies and all("summarized" in reply or "NOT executed" in reply for reply in replies)
+    assert any("summarized" in reply for reply in replies)
 
 
 def test_a_compaction_call_the_tool_rejects_goes_back_to_the_model_with_the_history_intact():

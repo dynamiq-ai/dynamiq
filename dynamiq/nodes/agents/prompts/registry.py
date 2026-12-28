@@ -1,5 +1,6 @@
 """Registry for managing model-specific prompts."""
 
+import threading
 from typing import Any
 
 from dynamiq.utils.logger import logger
@@ -10,6 +11,7 @@ class ModelPromptsRegistry:
 
     def __init__(self):
         """Initialize the prompts registry."""
+        self._lock = threading.RLock()
         self._registry: dict[str, dict[str, str]] = {}
 
     def register(self, model_name: str, prompts: dict[str, str]) -> None:
@@ -20,10 +22,11 @@ class ModelPromptsRegistry:
             model_name: The model identifier (e.g., "gpt-5.1", "claude-sonnet-4.5")
             prompts: Dictionary of prompt constant names and their values
         """
-        if model_name in self._registry:
-            logger.warning(f"Overwriting existing prompts for model '{model_name}'")
-        self._registry[model_name] = prompts
-        logger.debug(f"Registered {len(prompts)} custom prompts for model '{model_name}'")
+        with self._lock:
+            if model_name in self._registry:
+                logger.warning(f"Overwriting existing prompts for model '{model_name}'")
+            self._registry[model_name] = prompts
+            logger.debug(f"Registered {len(prompts)} custom prompts for model '{model_name}'")
 
     def get(self, model_name: str, prompt_name: str, default: Any = None) -> Any:
         """
@@ -41,19 +44,21 @@ class ModelPromptsRegistry:
         if not model_name:
             return default
 
-        if model_name in self._registry:
-            if prompt_name in self._registry[model_name]:
-                logger.debug(f"Using model-specific prompt '{prompt_name}' for model '{model_name}'")
-                return self._registry[model_name][prompt_name]
+        with self._lock:
+            if model_name in self._registry:
+                if prompt_name in self._registry[model_name]:
+                    logger.debug(f"Using model-specific prompt '{prompt_name}' for model '{model_name}'")
+                    return self._registry[model_name][prompt_name]
 
-        normalized_names = self._normalize_model_name(model_name)
-        for name in normalized_names:
-            if name in self._registry:
-                if prompt_name in self._registry[name]:
-                    logger.debug(
-                        f"Using model-specific prompt '{prompt_name}' for model '{name}' (matched from '{model_name}')"
-                    )
-                    return self._registry[name][prompt_name]
+            normalized_names = self._normalize_model_name(model_name)
+            for name in normalized_names:
+                if name in self._registry:
+                    if prompt_name in self._registry[name]:
+                        logger.debug(
+                            f"Using model-specific prompt '{prompt_name}' for model '{name}' "
+                            f"(matched from '{model_name}')"
+                        )
+                        return self._registry[name][prompt_name]
 
         return default
 

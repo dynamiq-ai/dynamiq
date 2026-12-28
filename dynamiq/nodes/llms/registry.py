@@ -248,6 +248,13 @@ class ModelRegistry:
             return None
         return info.get("supports_function_calling")
 
+    def supports_response_schema(self, model: str) -> bool | None:
+        """Return response-schema support flag or ``None`` if unknown."""
+        info = self._resolve(model)
+        if info is None:
+            return None
+        return info.get("supports_response_schema")
+
     def supports_pdf_input(self, model: str) -> bool | None:
         """Return PDF input support flag or ``None`` if unknown."""
         info = self._resolve(model)

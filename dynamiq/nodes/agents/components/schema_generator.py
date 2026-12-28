@@ -6,6 +6,7 @@ from enum import Enum
 from typing import Any, Literal, Union, get_args, get_origin
 
 from pydantic import BaseModel
+from pydantic_core import PydanticUndefined
 
 from dynamiq.nodes.node import Node
 from dynamiq.nodes.tools.agent_tool import SubAgentTool
@@ -223,11 +224,27 @@ def generate_input_formats(
                 # The arity still has to match, or the model sends a list to a field holding one file.
                 if field.json_schema_extra and field.json_schema_extra.get("map_from_storage", False):
                     type_str = "tuple[str, ...]" if _holds_many_files(field.annotation) else "str"
+                elif (
+                    get_origin(field.annotation) in (Union, types.UnionType)
+                    and (non_null := [a for a in get_args(field.annotation) if a is not type(None)])
+                    and len(non_null) == 1
+                    and get_origin(non_null[0]) is list
+                    and get_args(non_null[0])
+                    and hasattr(get_args(non_null[0])[0], "model_fields")
+                ):
+                    nested_fields = [
+                        f"{fn}: {getattr(fi.annotation, '__name__', str(fi.annotation))}"
+                        + (f" - {fi.description}" if fi.description else "")
+                        for fn, fi in get_args(non_null[0])[0].model_fields.items()
+                        if _is_accessible_to_agent(fi)
+                    ]
+                    type_str = f"list[{{{', '.join(nested_fields)}}}, ...] | None"
                 elif get_origin(field.annotation) in (Union, types.UnionType):
                     type_str = str(field.annotation)
                 elif args and hasattr(args[0], "model_fields") and get_origin(field.annotation) is list:
                     nested_fields = [
-                        f"{fn}: {getattr(fi.annotation, '__name__', str(fi.annotation))} - {fi.description or ''}"
+                        f"{fn}: {getattr(fi.annotation, '__name__', str(fi.annotation))}"
+                        + (f" - {fi.description}" if fi.description else "")
                         for fn, fi in args[0].model_fields.items()
                         if _is_accessible_to_agent(fi)
                     ]
@@ -236,6 +253,8 @@ def generate_input_formats(
                     type_str = getattr(field.annotation, "__name__", str(field.annotation))
 
                 description = field.description or "No description"
+                if not field.is_required() and field.default is not PydanticUndefined and field.default is not None:
+                    description += f" (default: {field.default})"
                 params.append(f"{name} ({type_str}): {description}")
         if params:
             input_formats.append(f" - {tool_name}\n \t* " + "\n\t* ".join(params))
@@ -287,7 +306,8 @@ def generate_structured_output_schemas(
                     },
                     "action": {
                         "type": "string",
-                        "description": f"Next action to make (choose from [{tool_names}, finish]).",
+                        "description": f"Next action to make (choose from [{', '.join([*tool_names, 'finish'])}]).",
+                        **({"enum": [*tool_names, "finish"]} if tool_names else {}),
                     },
                     "action_input": {
                         "type": "string",
@@ -351,10 +371,15 @@ def _resolve_type_schema(param: Any, _seen: set | None = None) -> dict[str, Any]
 
     if origin in (Union, types.UnionType):
         args = [a for a in get_args(param) if a is not type(None)]
+        resolved_variants: list[dict[str, Any]] = []
         for arg in args:
             resolved = _resolve_type_schema(arg, _seen)
-            if resolved is not None:
-                return resolved
+            if resolved is not None and resolved not in resolved_variants:
+                resolved_variants.append(resolved)
+        if len(resolved_variants) == 1:
+            return resolved_variants[0]
+        if len(resolved_variants) > 1:
+            return {"anyOf": resolved_variants}
         return {"type": "string"}
 
     if origin is Literal:
@@ -397,11 +422,24 @@ def _basemodel_to_schema(model: type[BaseModel], _seen: set | None = None) -> di
     properties: dict[str, Any] = {}
     required_fields: list[str] = []
     for name, field in model.model_fields.items():
+        if not _is_accessible_to_agent(field):
+            continue
         schema = _resolve_type_schema(field.annotation, _seen)
         if schema is None:
             schema = {"type": "string"}
+        if _is_nullable(field.annotation):
+            if "type" in schema:
+                current_type = schema["type"]
+                if isinstance(current_type, list):
+                    if "null" not in current_type:
+                        schema = {**schema, "type": [*current_type, "null"]}
+                elif current_type != "null":
+                    schema = {**schema, "type": [current_type, "null"]}
+            elif "anyOf" in schema and {"type": "null"} not in schema["anyOf"]:
+                schema = {**schema, "anyOf": [*schema["anyOf"], {"type": "null"}]}
         if field.description:
-            schema["description"] = field.description
+            schema = {**schema, "description": field.description}
+        _apply_field_constraints(schema, field)
         properties[name] = schema
         if field.is_required():
             required_fields.append(name)
@@ -415,6 +453,30 @@ def _basemodel_to_schema(model: type[BaseModel], _seen: set | None = None) -> di
     elif required_fields:
         result["required"] = required_fields
     return result
+
+
+def _apply_field_constraints(prop_schema: dict[str, Any], field: Any) -> None:
+    """Copy common Pydantic numeric/length bounds onto a JSON Schema property dict."""
+    meta_map = (
+        ("min_length", "minLength"),
+        ("max_length", "maxLength"),
+        ("ge", "minimum"),
+        ("le", "maximum"),
+        ("gt", "exclusiveMinimum"),
+        ("lt", "exclusiveMaximum"),
+    )
+    prop_type = prop_schema.get("type")
+    is_array = prop_type == "array" or (isinstance(prop_type, list) and "array" in prop_type)
+    for constraint in getattr(field, "metadata", None) or ():
+        for py_attr, json_key in meta_map:
+            val = getattr(constraint, py_attr, None)
+            if val is not None:
+                if is_array and py_attr == "min_length":
+                    prop_schema["minItems"] = val
+                elif is_array and py_attr == "max_length":
+                    prop_schema["maxItems"] = val
+                else:
+                    prop_schema[json_key] = val
 
 
 def _is_nullable(annotation: Any) -> bool:
@@ -434,36 +496,61 @@ def generate_property_schema(properties: dict, name: str, field: Any) -> None:
         name: Name of the property
         field: Field object containing metadata
     """
-    if not field.json_schema_extra or field.json_schema_extra.get("is_accessible_to_agent", True):
-        description = field.description or "No description."
+    if not _is_accessible_to_agent(field):
+        return
 
-        description += f" Defaults to: {field.default}." if field.default and not field.is_required() else ""
-        params = filter_format_type(field.annotation)
-        nullable = _is_nullable(field.annotation)
+    description = field.description or "No description."
+    if not field.is_required() and field.default is not PydanticUndefined and field.default is not None:
+        description += f" Defaults to: {field.default}."
 
-        properties[name] = {"description": description}
-        schemas = [s for p in params if (s := _resolve_type_schema(p)) is not None]
-        non_null = [s for s in schemas if s != {"type": "null"}]
-
-        if non_null:
-            properties[name].update(non_null[0])
-        elif any(p is Any or p is object for p in params):
-            # An untyped parameter (an MCP property without a "type", with a "const" or an unresolved "$ref"
-            # becomes Any) still takes a value; advertised as "null" alone, it could never be set. Other types
-            # without a JSON Schema equivalent (BytesIO, bytes, dates) keep the schema they always had.
-            properties[name]["type"] = "string"
-        elif schemas:
-            properties[name].update(schemas[0])
+    # Stored-file fields accept bytes/BytesIO/mappings at runtime, while the LLM only ever names files.
+    if field.json_schema_extra and field.json_schema_extra.get("map_from_storage", False):
+        if _holds_many_files(field.annotation):
+            properties[name] = {"description": description, "type": "array", "items": {"type": "string"}}
         else:
-            properties[name]["type"] = "string"
+            properties[name] = {"description": description, "type": "string"}
+        if _is_nullable(field.annotation):
+            cur = properties[name]["type"]
+            properties[name]["type"] = [cur, "null"]
+        return
 
-        if nullable and "type" in properties[name]:
+    params = filter_format_type(field.annotation)
+    nullable = _is_nullable(field.annotation)
+
+    properties[name] = {"description": description}
+    non_null_params = [p for p in params if p is not type(None)]
+    resolved_variants: list[dict[str, Any]] = []
+    for p in non_null_params:
+        s = _resolve_type_schema(p)
+        if s is not None and s != {"type": "null"} and s not in resolved_variants:
+            resolved_variants.append(s)
+
+    if len(resolved_variants) == 1:
+        properties[name].update(resolved_variants[0])
+    elif len(resolved_variants) > 1:
+        properties[name]["anyOf"] = resolved_variants
+    elif any(p is Any or p is object for p in params):
+        # An untyped parameter (an MCP property without a "type", with a "const" or an unresolved "$ref"
+        # becomes Any) still takes a value; advertised as "null" alone, it could never be set. Other types
+        # without a JSON Schema equivalent (BytesIO, bytes, dates) keep the schema they always had.
+        properties[name]["type"] = "string"
+    elif type(None) in params:
+        properties[name]["type"] = "null"
+    else:
+        properties[name]["type"] = "string"
+
+    _apply_field_constraints(properties[name], field)
+
+    if nullable:
+        if "type" in properties[name]:
             current_type = properties[name]["type"]
             if isinstance(current_type, list):
                 if "null" not in current_type:
                     properties[name]["type"] = current_type + ["null"]
             elif current_type != "null":
                 properties[name]["type"] = [current_type, "null"]
+        elif "anyOf" in properties[name] and {"type": "null"} not in properties[name]["anyOf"]:
+            properties[name]["anyOf"] = [*properties[name]["anyOf"], {"type": "null"}]
 
 
 def generate_function_calling_schemas(
@@ -496,9 +583,10 @@ def generate_function_calling_schemas(
     for tool, tool_name in zip(tools, _tool_names(tools, sanitize_tool_name, offered_names)):
         properties = {}
         required_fields = []
-        input_params = tool.resolved_input_schema.model_fields.items()
-        if list(input_params):
-            for name, field in tool.resolved_input_schema.model_fields.items():
+        model_fields = tool.resolved_input_schema.model_fields
+        allows_extra = getattr(tool.resolved_input_schema, "model_config", {}).get("extra") == "allow"
+        if model_fields:
+            for name, field in model_fields.items():
                 generate_property_schema(properties, name, field)
                 if field.is_required() and name in properties:
                     required_fields.append(name)
@@ -529,7 +617,7 @@ def generate_function_calling_schemas(
                     "parameters": {
                         "type": "object",
                         "properties": properties,
-                        "additionalProperties": False,
+                        "additionalProperties": allows_extra,
                         "required": required,
                     },
                 },
@@ -538,7 +626,6 @@ def generate_function_calling_schemas(
             # `extra="allow"` tools (e.g. generic Python) take arbitrary params:
             # keep the object open and non-strict so the model can pass them as
             # top-level siblings of `thought`. Real zero-param tools stay closed.
-            allows_extra = getattr(tool.resolved_input_schema, "model_config", {}).get("extra") == "allow"
             schema = {
                 "type": "function",
                 "function": {

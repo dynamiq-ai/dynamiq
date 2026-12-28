@@ -91,30 +91,16 @@ class ThinkingTool(Node):
 
     group: Literal[NodeGroup.TOOLS] = NodeGroup.TOOLS
     name: str = "thinking-tool"
-    description: str = """Analyzes thoughts and reasoning processes to improve decision-making clarity and identify gaps in logic.
+    description: str = """Structured reasoning helper to analyze problems, assumptions, and next steps before acting.
 
-Key Capabilities:
-- Structured analysis of complex thoughts and problems
-- Component breakdown with insights and next steps
-- Context-aware analysis with optional memory support
-- Sequential reasoning validation and action planning
-
-Usage Strategy:
-- Use before making important decisions or actions
-- Analyze complex multi-step problems systematically
-- Validate reasoning logic and identify assumptions
-- Plan next steps in complex workflows with clarity
-
-Parameter Guide:
-- reflection: The idea, reasoning, or problem to analyze (required)
-- context: Background information or constraints
-- focus: Analysis area (planning, problem-solving, decision-making)
-- memory_enabled: Maintain history of previous thoughts
+Parameters:
+- reflection: Idea, reasoning, or problem to analyze (required)
+- context: Relevant background or constraints
+- focus: Analysis area (e.g. planning, problem-solving, decision-making)
 
 Examples:
 - {"reflection": "Should we implement feature X?", "focus": "decision-making"}
-- {"reflection": "API integration failed with 401 error", "context": "OAuth2 auth"}
-- {"reflection": "Choose database solutions", "context": "100k users, scaling"}"""  # noqa E501
+- {"reflection": "API returned 401", "context": "OAuth2 auth"}"""  # noqa E501
 
     llm: BaseLLM = Field(..., description="LLM to use for thinking processes")
 
@@ -152,8 +138,9 @@ Examples:
             self.llm.init_components(connection_manager)
 
     def reset_run_state(self):
-        """Reset the intermediate steps (run_depends) of the node."""
+        """Reset the intermediate steps (run_depends) and thought history of the node."""
         self._run_depends = []
+        self._thought_history = []
 
     @property
     def to_dict_exclude_params(self) -> dict:

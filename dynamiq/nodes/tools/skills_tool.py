@@ -5,6 +5,7 @@ from pydantic import BaseModel, Field
 
 from dynamiq.nodes import Node, NodeGroup
 from dynamiq.nodes.agents.exceptions import ToolExecutionException
+from dynamiq.nodes.node import ensure_config
 from dynamiq.runnables import RunnableConfig
 from dynamiq.skills import BaseSkillRegistry
 from dynamiq.skills.utils import normalize_sandbox_skills_base_path
@@ -38,25 +39,14 @@ class SkillsTool(Node):
     group: Literal[NodeGroup.TOOLS] = NodeGroup.TOOLS
     # Agent machinery, not an outside-world integration: never swept in by MockPolicy.ALL.
     is_mockable: ClassVar[bool] = False
+    is_parallel_execution_allowed: bool = True
     name: str = "skills-tool"
     description: str = (
-        "Manages skills (instructions and optional scripts). "
-        "Available skills are already listed in the system prompt. Use this tool to:\n"
-        "- Get skill content: action='get', skill_name='...' "
-        "— use only when skills are NOT available in the sandbox. "
-        "When a sandbox is available and skills have been "
-        "ingested (e.g. under /home/user/skills/), prefer reading "
-        "skill content from the sandbox via sandbox-shell "
-        "(e.g. cat /home/user/skills/<name>/SKILL.md or grep for a section) "
-        "instead of calling get.\n\n"
-        "When get returns a 'scripts_path', or when using the "
-        "sandbox, scripts are under <skill_dir>/scripts/: "
-        "run them via the sandbox (cd <path> then run scripts).\n\n"
-        "After reading skill content (from sandbox or get), apply"
-        " the instructions yourself and provide the result "
-        "in your final answer. Do not call the tool again with"
-        " user content to transform; the tool only provides "
-        "instructions; you produce the output."
+        "Load skill instructions (skills are already listed in the system prompt). "
+        "Use action='get' with skill_name when skills are not ingested into a sandbox; "
+        "if they are in a sandbox, read them via sandbox-shell using the listed paths "
+        "(prefer targeted head/grep/sed). "
+        "Run any scripts under <skill_dir>/scripts/ via the sandbox, then apply the instructions yourself."
     )
 
     skill_registry: BaseSkillRegistry = Field(
@@ -74,7 +64,9 @@ class SkillsTool(Node):
     def execute(
         self, input_data: SkillsToolInputSchema, config: RunnableConfig | None = None, **kwargs
     ) -> dict[str, Any]:
+        config = ensure_config(config)
         check_cancellation(config)
+        self.run_on_node_execute_run(config.callbacks, **kwargs)
         action = input_data.action
         logger.info("SkillsTool - action=%s", action.value)
 

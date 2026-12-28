@@ -2353,6 +2353,17 @@ class Node(BaseModel, Runnable, DryRunMixin, CheckpointNodeMixin, ABC):
             except Exception as e:
                 logger.error(f"Error running callback {callback.__class__.__name__}: {e}")
 
+    def _minimal_callback_dict(self) -> dict[str, Any]:
+        """Lightweight node metadata for tracing callbacks that do not read the full serialized config."""
+        return {"id": self.id, "group": self.group.value, "type": self.type, "name": self.name}
+
+    def _tracing_callback_dict(self, callback: TracingCallbackHandler, hook_name: str) -> dict[str, Any]:
+        """Node data for a tracing handler's execute hook. The base hooks do not read it, so only a handler
+        that overrides the hook pays for serialization, and it gets it without secrets."""
+        if getattr(type(callback), hook_name) is getattr(TracingCallbackHandler, hook_name):
+            return self._minimal_callback_dict()
+        return self._callback_dict(callback=callback, for_tracing=True)
+
     def run_on_node_execute_start(
         self,
         callbacks: list[BaseCallbackHandler],
@@ -2372,13 +2383,15 @@ class Node(BaseModel, Runnable, DryRunMixin, CheckpointNodeMixin, ABC):
 
         for callback in callbacks + self.callbacks:
             try:
-                dict_kwargs = {}
                 if isinstance(callback, TracingCallbackHandler):
-                    dict_kwargs["for_tracing"] = True
-                    input_data = input_data.to_dict(for_tracing=True) if hasattr(input_data, "to_dict") else input_data
-                callback.on_node_execute_start(
-                    self._callback_dict(callback=callback, **dict_kwargs), input_data, **kwargs
-                )
+                    traced_input = (
+                        input_data.to_dict(for_tracing=True) if hasattr(input_data, "to_dict") else input_data
+                    )
+                    callback.on_node_execute_start(
+                        self._tracing_callback_dict(callback, "on_node_execute_start"), traced_input, **kwargs
+                    )
+                else:
+                    callback.on_node_execute_start(self._callback_dict(callback=callback), input_data, **kwargs)
             except Exception as e:
                 logger.error(f"Error running callback {callback.__class__.__name__}: {e}")
 
@@ -2398,15 +2411,15 @@ class Node(BaseModel, Runnable, DryRunMixin, CheckpointNodeMixin, ABC):
         """
         for callback in callbacks + self.callbacks:
             try:
-                dict_kwargs = {}
                 if isinstance(callback, TracingCallbackHandler):
-                    dict_kwargs["for_tracing"] = True
-                    output_data = (
+                    traced_output = (
                         output_data.to_dict(for_tracing=True) if hasattr(output_data, "to_dict") else output_data
                     )
-                callback.on_node_execute_end(
-                    self._callback_dict(callback=callback, **dict_kwargs), output_data, **kwargs
-                )
+                    callback.on_node_execute_end(
+                        self._tracing_callback_dict(callback, "on_node_execute_end"), traced_output, **kwargs
+                    )
+                else:
+                    callback.on_node_execute_end(self._callback_dict(callback=callback), output_data, **kwargs)
             except Exception as e:
                 logger.error(f"Error running callback {callback.__class__.__name__}: {e}")
 
@@ -2426,10 +2439,12 @@ class Node(BaseModel, Runnable, DryRunMixin, CheckpointNodeMixin, ABC):
         """
         for callback in callbacks + self.callbacks:
             try:
-                dict_kwargs = {}
                 if isinstance(callback, TracingCallbackHandler):
-                    dict_kwargs["for_tracing"] = True
-                callback.on_node_execute_error(self._callback_dict(callback=callback, **dict_kwargs), error, **kwargs)
+                    callback.on_node_execute_error(
+                        self._tracing_callback_dict(callback, "on_node_execute_error"), error, **kwargs
+                    )
+                else:
+                    callback.on_node_execute_error(self._callback_dict(callback=callback), error, **kwargs)
             except Exception as e:
                 logger.error(f"Error running callback {callback.__class__.__name__}: {e}")
 
@@ -2447,10 +2462,10 @@ class Node(BaseModel, Runnable, DryRunMixin, CheckpointNodeMixin, ABC):
         """
         for callback in callbacks + self.callbacks:
             try:
-                dict_kwargs = {}
                 if isinstance(callback, TracingCallbackHandler):
-                    dict_kwargs["for_tracing"] = True
-                callback.on_node_execute_run(self._callback_dict(callback=callback, **dict_kwargs), **kwargs)
+                    callback.on_node_execute_run(self._tracing_callback_dict(callback, "on_node_execute_run"), **kwargs)
+                else:
+                    callback.on_node_execute_run(self._callback_dict(callback=callback), **kwargs)
             except Exception as e:
                 logger.error(f"Error running callback {callback.__class__.__name__}: {e}")
 

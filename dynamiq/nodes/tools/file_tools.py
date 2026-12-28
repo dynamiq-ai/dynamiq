@@ -441,48 +441,15 @@ class FileReadTool(Node):
     action_type: ActionType = ActionType.FILE_OPERATION
     name: str = "file-read"
     is_parallel_execution_allowed: bool = True
-    description: str = """
-        Reads files from storage based on the provided file path with intelligent file processing.
-        Automatically detects file types (PDF, DOCX, PPTX, HTML, TXT, IMAGE, etc.) and extracts text content.
-        For large files (configurable threshold), returns first, middle, and last chunks as bytes with separators.
-        For images and PDFs with instructions, uses LLM processing if the model supports vision/PDF input.
-        Supports reading specific line ranges (text files) or specific page ranges (PDFs).
-
-        Usage Examples:
-            - Read text file: {"file_path": "config.txt"}
-            - Read PDF: {"file_path": "report.pdf"}
-            - Per-page PDF read for downstream searches: {"file_path": "report.pdf", "document_mode": "page"}
-            - Read DOCX: {"file_path": "document.docx"}
-            - Read image: {"file_path": "image.png"} (extracts text using LLM)
-            - Read large file: {"file_path": "large_data.json"}
-            - Force summary preview: {"file_path": "report.pdf", "mode": "summary", "max_preview_bytes": 800}
-            - Always chunk: {"file_path": "server.log", "mode": "chunked", "chunk_size_override": 4000}
-            - Read image with instructions: {"file_path": "image.png", "instructions": "Describe the image in detail"}
-            - Read specific lines: {"file_path": "server.log", "start_line": 100, "end_line": 200}
-            - Read from a line to end: {"file_path": "app.py", "start_line": 50}
-            - Read specific PDF pages: {"file_path": "report.pdf", "start_page": 2, "end_page": 5}
-            - Read single PDF page: {"file_path": "report.pdf", "start_page": 3, "end_page": 3}
-
-        Parameters:
-            - file_path: Path of the file to read
-            - instructions: Optional instructions for LLM processing of images.
-            - mode: "auto" (default), "full", "chunked", or "summary"
-            - chunk_size_override: Optional override for chunk sizes in bytes/chars
-            - max_preview_bytes: Optional cap for summary previews
-            - document_mode: "file" (default) or "page" for per-page PDF extraction
-            - start_line: 1-based inclusive start line (text files). Returns lines start_line..end_line.
-            - end_line: 1-based inclusive end line. If omitted with start_line set, reads to end of file.
-            - start_page: 1-based inclusive start page (PDFs). Implies document_mode="page".
-            - end_page: 1-based inclusive end page. If omitted with start_page set, reads to last page.
-
-        Notes:
-            - Whenever text is extracted from non-text sources (PDF, PPTX, spreadsheets, etc.), it is cached as
-              "<original_path>.extracted.txt" inside the same file store so file-search can reuse it without
-              re-running converters.
-            - When start_line/end_line are used, the response includes total_lines and line_range metadata.
-            - When start_page/end_page are used, the response includes total_pages and page_range metadata.
-            - Line params and page params are mutually exclusive.
-    """
+    description: str = """Read files from storage (text, PDF, DOCX, PPTX, HTML, spreadsheets, images).
+Large text files return head/middle/tail chunks unless mode="full" or line/page ranges are set.
+Use start_line/end_line for text files, start_page/end_page (or document_mode="page") for PDFs; line and page \
+params are mutually exclusive.
+Examples:
+- {"file_path": "config.txt"}
+- {"file_path": "report.pdf", "start_page": 2, "end_page": 5}
+- {"file_path": "app.py", "start_line": 50, "end_line": 120}
+- {"file_path": "image.png", "instructions": "Describe the image"}"""
     llm: BaseLLM = Field(..., description="LLM used for image-aware file processing.")
     file_store: FileStore | Sandbox = Field(..., description="File storage to read from.")
     max_size: int = Field(default=10000, description="Maximum size in bytes before chunking (default: 10000)")
@@ -493,6 +460,9 @@ class FileReadTool(Node):
     )
     spreadsheet_preview_max_chars: int = Field(
         default=8000, description="Maximum characters to emit per sheet preview to avoid massive outputs."
+    )
+    spreadsheet_total_max_chars: int = Field(
+        default=32000, ge=1000, description="Maximum total preview characters across all sheets in a workbook."
     )
     absolute_file_paths_allowed: bool = Field(default=False, description="Whether to allow absolute paths.")
     model_config = ConfigDict(arbitrary_types_allowed=True)
@@ -687,7 +657,16 @@ class FileReadTool(Node):
 
                 pd_options = pd.option_context("display.width", 120, "display.max_colwidth", 200)
                 with pd_options:
-                    for sheet_name in excel_file.sheet_names:
+                    remaining_budget = self.spreadsheet_total_max_chars
+                    sheet_dimensions = self._sheet_dimensions_from_workbook(excel_file)
+                    for sheet_idx, sheet_name in enumerate(excel_file.sheet_names):
+                        if remaining_budget <= 0:
+                            left = len(excel_file.sheet_names) - sheet_idx
+                            preview_segments.append(
+                                f"[{left} remaining sheet(s) omitted due to "
+                                f"{self.spreadsheet_total_max_chars}-char workbook preview cap]"
+                            )
+                            break
                         try:
                             preview_frame = excel_file.parse(sheet_name=sheet_name, nrows=limit)
                         except Exception as exc:
@@ -711,11 +690,12 @@ class FileReadTool(Node):
 
                         markdown = preview_frame.to_markdown(index=False)
                         truncated = False
-                        max_chars = self.spreadsheet_preview_max_chars
+                        max_chars = min(self.spreadsheet_preview_max_chars, remaining_budget)
                         if max_chars and len(markdown) > max_chars:
-                            markdown = f"{markdown[: max_chars - 3]}..."
+                            markdown = f"{markdown[: max(max_chars - 3, 0)]}..."
                             truncated = True
 
+                        remaining_budget -= len(markdown)
                         preview_segments.append(markdown)
                         if truncated:
                             preview_segments.append(f"[Preview truncated to {max_chars} characters]")
@@ -804,6 +784,7 @@ class FileReadTool(Node):
         """
 
         config = ensure_config(config)
+        check_cancellation(config)
         self.run_on_node_execute_run(config.callbacks, **kwargs)
 
         mode = input_data.mode or "auto"
@@ -1338,18 +1319,13 @@ class FileWriteTool(Node):
     action_type: ActionType = ActionType.FILE_OPERATION
     name: str = "file-write"
     description: str = (
-        "Writes or edits files in storage.\n\n"
-        "Actions:\n"
-        "- write: Create or overwrite a file. Requires 'content'. Set 'append: true' to append.\n"
-        "- edit: Atomic find-and-replace on an existing file. Requires 'edits' list with 'find'/'replace' pairs. "
-        "Each 'find' must match exactly one place in the file, so include enough surrounding lines to make it "
-        "unique, or set 'replace_all': true to change every occurrence. "
-        "Edits are applied sequentially; a prior replacement may remove a later find string.\n"
-        "Example:\n"
-        "- Write text: {action: 'write', 'file_path': 'readme.txt', 'content': 'Hello World', "
-        "'brief': 'Create a new file called readme.txt'}\n"
-        "- Edit file: {action: 'edit', 'file_path': 'app.py', 'edits': [{'find': 'old_func()', "
-        "'replace': 'new_func()'}], 'brief': 'Rename function old_func to new_func'}\n"
+        "Write or edit files in storage.\n"
+        "- write: create/overwrite a file (requires 'content'; set 'append': true to append).\n"
+        "- edit: atomic find-and-replace on an existing file (requires 'edits' list of {'find', 'replace'} pairs; "
+        "each 'find' must be unique unless 'replace_all': true).\n"
+        "Examples:\n"
+        '- {"action": "write", "file_path": "readme.txt", "content": "Hello World"}\n'
+        '- {"action": "edit", "file_path": "app.py", "edits": [{"find": "old()", "replace": "new()"}]}'
     )
 
     file_store: FileStore | Sandbox = Field(..., description="File storage to write to.")
@@ -1403,6 +1379,7 @@ class FileWriteTool(Node):
             )
 
         config = ensure_config(config)
+        check_cancellation(config)
         self.run_on_node_execute_run(config.callbacks, **kwargs)
 
         try:
@@ -1632,9 +1609,13 @@ class FileSearchInputSchema(BaseModel):
         default="substring", description="Search mode: plain substring or regular expression."
     )
     case_sensitive: bool = Field(default=False, description="Whether the search should be case sensitive.")
-    max_matches_per_file: int = Field(default=5, description="Maximum matches returned per file.")
-    max_files: int = Field(default=20, description="Maximum number of files to scan when file_path is empty.")
-    context_chars: int = Field(default=120, description="Number of characters of context to include around matches.")
+    max_matches_per_file: int = Field(default=5, ge=1, le=100, description="Maximum matches returned per file.")
+    max_files: int = Field(
+        default=20, ge=1, le=200, description="Maximum number of files to scan when file_path is empty."
+    )
+    context_chars: int = Field(
+        default=120, ge=0, le=2000, description="Number of characters of context to include around matches."
+    )
     max_file_bytes: int = Field(
         default=1_000_000, description="Maximum number of bytes to load from each file while searching."
     )
@@ -1647,24 +1628,15 @@ class FileSearchTool(Node):
 
     group: Literal[NodeGroup.TOOLS] = NodeGroup.TOOLS
     action_type: ActionType = ActionType.FILE_OPERATION
+    is_parallel_execution_allowed: bool = True
     name: str = "file-search"
-    description: str = """
-        Searches stored files for substrings or regular expressions and returns contextual matches.
-        Usage Examples:
-            - {"query": "TODO"} (searches all files, case-insensitive substring)
-            - {"query": "class Agent", "file_path": "dynamiq/nodes/agents/base.py"}
-            - {"query": "error.+timeout", "mode": "regex", "case_sensitive": true}
-            - {"query": "select", "context_chars": 300, "max_matches_per_file": 10}
-        Notes:
-            - When the file-read has already extracted text (e.g., from PDF/PPTX/XLSX/CSV), this tool automatically
-              searches the cached "<original>.extracted.txt" instead of re-reading the binary source.
-            - Start with concrete phrases (e.g., "Global Drug Facility", "KPI tree") and widen or switch to regex
-              only if needed; large, unfocused queries slow the agent down.
-            - When you need page-level attribution, read PDFs with {"document_mode": "page"} so matches reference
-              the same per-page extracts.
-            - `context_chars` controls how much surrounding text is returned; increase it instead of re-running the
-              same search repeatedly.
-    """
+    description: str = """Search stored files for substrings or regexes and return contextual matches.
+Automatically uses cached "<file>.extracted.txt" when available for non-text files.
+Examples:
+- {"query": "TODO"}
+- {"query": "timeout", "file_path": "app.log"}
+- {"query": "error.+timeout", "mode": "regex", "case_sensitive": true}
+- {"query": "revenue", "context_chars": 200, "max_matches_per_file": 10}"""
 
     file_store: FileStore = Field(..., description="File storage to search within.")
     model_config = ConfigDict(arbitrary_types_allowed=True)
@@ -1887,11 +1859,11 @@ class FileSearchTool(Node):
 
         cache_path = f"{file_path}{EXTRACTED_TEXT_SUFFIX}"
         stale_cache = False
+        source_bytes: bytes | None = None
         try:
             if self.file_store.exists(cache_path) and self.file_store.exists(file_path):
-                cached_text = decode_extracted_text(
-                    self.file_store.retrieve(cache_path), self.file_store.retrieve(file_path)
-                )
+                source_bytes = self.file_store.retrieve(file_path)
+                cached_text = decode_extracted_text(self.file_store.retrieve(cache_path), source_bytes)
                 if cached_text:
                     logger.debug(f"Tool {self.name} - {self.id}: using cached extracted text for search: {cache_path}")
                     return cached_text.encode("utf-8")[:max_bytes].decode("utf-8", errors="ignore"), cache_path
@@ -1899,8 +1871,8 @@ class FileSearchTool(Node):
         except Exception as exc:
             logger.warning(f"Tool {self.name} - {self.id}: failed to read {cache_path} for search: {exc}")
         try:
-            if self.file_store.exists(file_path):
-                content = self.file_store.retrieve(file_path)
+            if source_bytes is not None or self.file_store.exists(file_path):
+                content = source_bytes if source_bytes is not None else self.file_store.retrieve(file_path)
                 # The file's own bytes stand in for its out-of-date extracted text only if they are text. A PDF's
                 # are not: searching them finds nothing, which tells the model that the text is not there.
                 if stale_cache and not _is_utf8(content):
@@ -1948,10 +1920,12 @@ class FileListTool(Node):
 
     group: Literal[NodeGroup.TOOLS] = NodeGroup.TOOLS
     action_type: ActionType = ActionType.FILE_OPERATION
+    is_parallel_execution_allowed: bool = True
     name: str = "file-list"
     description: str = """Lists files in storage based on the provided file path."""
 
     file_store: FileStore = Field(..., description="File storage to list from.")
+    max_entries: int = Field(default=500, ge=1, le=5000, description="Maximum number of entries to return.")
     model_config = ConfigDict(arbitrary_types_allowed=True)
     input_schema: ClassVar[type[FileListInputSchema]] = FileListInputSchema
 
@@ -1963,6 +1937,7 @@ class FileListTool(Node):
     ) -> dict[str, Any]:
 
         config = ensure_config(config)
+        check_cancellation(config)
         self.run_on_node_execute_run(config.callbacks, **kwargs)
 
         try:
@@ -1970,9 +1945,13 @@ class FileListTool(Node):
             visible = set(visible_file_paths([file.path for file in files_list]))
             files_list = [file for file in files_list if file.path in visible]
             if files_list:
+                total_files = len(files_list)
+                shown_files = files_list[: self.max_entries]
                 files_string = "Files currently available in the file store:\n"
-                for file in files_list:
+                for file in shown_files:
                     files_string += f"File: {file.name} | Path: {file.path} | Size: {file.size} bytes\n"
+                if total_files > len(shown_files):
+                    files_string += f"... showing {len(shown_files)} of {total_files} files (narrow with file_path).\n"
             elif input_data.file_path:
                 files_string = f"No files are currently available in the file store under '{input_data.file_path}'."
             else:

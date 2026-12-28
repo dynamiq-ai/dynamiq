@@ -385,8 +385,27 @@ class Hook(BaseModel):
         give back what ``before_tool`` took, e.g. a call count."""
 
 
+_BUILTIN_HOOKS_LOADED = False
+_BUILTIN_HOOKS_LOCK = threading.Lock()
+
+
+def _ensure_builtin_hooks_loaded() -> None:
+    """Import built-in hooks on first lookup so lazy package loading does not hide short hook names."""
+    global _BUILTIN_HOOKS_LOADED
+    if _BUILTIN_HOOKS_LOADED:
+        return
+    with _BUILTIN_HOOKS_LOCK:
+        if _BUILTIN_HOOKS_LOADED:
+            return
+        # Deferred import: keeps regex/detector/judgement SDKs off the default Agent import path.
+        import dynamiq.nodes.agents.hooks.builtin  # noqa: F401
+
+        _BUILTIN_HOOKS_LOADED = True
+
+
 def builtin_hook_types() -> list[str]:
     """The import paths of the built-in hooks, for messages and schemas."""
+    _ensure_builtin_hooks_loaded()
     return sorted(hook_class.import_path() for hook_class in HOOK_REGISTRY.values())
 
 
@@ -412,6 +431,9 @@ def hook_class_of(hook_type: str) -> type[Hook]:
     if hook_type in HOOK_REGISTRY:
         return HOOK_REGISTRY[hook_type]
     if "." not in hook_type:
+        _ensure_builtin_hooks_loaded()
+        if hook_type in HOOK_REGISTRY:
+            return HOOK_REGISTRY[hook_type]
         raise ValueError(f"Unknown hook type {hook_type!r}. Built-in types: {builtin_hook_types()}")
     try:
         hook_class = import_type(hook_type)
@@ -515,26 +537,45 @@ class HookRun:
     asked_by: Hook | None = None
 
 
+_HOOK_TIMEOUT_EXECUTOR_LOCK = threading.Lock()
+_HOOK_TIMEOUT_EXECUTOR: ThreadPoolExecutor | None = None
+
+
+def _get_hook_timeout_executor() -> ThreadPoolExecutor:
+    global _HOOK_TIMEOUT_EXECUTOR
+    if _HOOK_TIMEOUT_EXECUTOR is None:
+        with _HOOK_TIMEOUT_EXECUTOR_LOCK:
+            if _HOOK_TIMEOUT_EXECUTOR is None:
+                _HOOK_TIMEOUT_EXECUTOR = ThreadPoolExecutor(max_workers=8, thread_name_prefix="agent-hook")
+    return _HOOK_TIMEOUT_EXECUTOR
+
+
 class HookRunner:
     def __init__(self, hooks: list[Hook], keys: list[str] | None = None):
         """``keys`` name each hook's slice of the run state (default: its position and name)."""
         self.hooks = list(hooks)
         self.keys = keys or [f"{index}:{hook.display_name}" for index, hook in enumerate(self.hooks)]
+        self._points: list[set[HookPoint]] = [hook.points() for hook in self.hooks]
 
     def has(self, *points: HookPoint) -> bool:
-        return any(hook.points() & set(points) for hook in self.hooks)
+        wanted = set(points)
+        return any(pts & wanted for pts in self._points)
 
     def live_answer_filter(self, ctx: HookContext) -> LiveAnswerFilter | None:
         """A filter that masks the answer while it streams, if every hook that touches the answer can do that."""
         if self.has(HookPoint.AFTER_MODEL):
             return None
-        answer_hooks = [(key, hook) for key, hook in zip(self.keys, self.hooks) if HookPoint.ON_OUTPUT in hook.points()]
+        answer_hooks = [
+            (key, hook) for key, hook, pts in zip(self.keys, self.hooks, self._points) if HookPoint.ON_OUTPUT in pts
+        ]
+        answer_hooks.reverse()
+        answer_hooks.sort(key=lambda item: item[1].order(HookPoint.ON_OUTPUT))
         lookbacks = [hook.live_lookback() for _, hook in answer_hooks]
         if not answer_hooks or None in lookbacks:
             return None
         steps = [
             (lambda text, hook=hook, hook_ctx=ctx.for_call(hook_key=key): hook.live_text(hook_ctx, text))
-            for key, hook in reversed(answer_hooks)
+            for key, hook in answer_hooks
         ]
         return LiveAnswerFilter(steps, max(lookbacks))
 
@@ -560,7 +601,7 @@ class HookRunner:
         passed: list[tuple[int, Hook]] = []
 
         for index, hook in indexed:
-            if point not in hook.points():
+            if point not in self._points[index]:
                 continue
             if point in TOOL_POINTS and call is not None and not hook.applies_to(call):
                 continue
@@ -636,14 +677,12 @@ class HookRunner:
         if hook.timeout_seconds is None:
             return method(*args)
 
-        executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="agent-hook")
+        executor = _get_hook_timeout_executor()
         future = executor.submit(contextvars.copy_context().run, method, *args)
         try:
             return future.result(timeout=hook.timeout_seconds)
         except FutureTimeoutError as e:
             raise TimeoutError(f"hook exceeded timeout_seconds={hook.timeout_seconds}") from e
-        finally:
-            executor.shutdown(wait=False)
 
     @staticmethod
     def _handle_error(

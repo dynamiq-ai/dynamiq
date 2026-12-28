@@ -20,30 +20,11 @@ from dynamiq.types.egress import EgressPolicy, get_default_egress_policy
 from dynamiq.utils import egress
 from dynamiq.utils.logger import logger
 
-DESCRIPTION_HTTP = """Makes HTTP API requests with support for all methods and configurable parameters.
-
-Key Capabilities:
-- All HTTP methods: GET, POST, PUT, DELETE, PATCH
-- Custom headers, authentication, and request/response handling
-- JSON, form data, and file upload support
-- Automatic response parsing and error handling
-
-Usage Strategy:
-- Use GET for data retrieval, POST for creation
-- Include authentication headers for secured APIs
-- Handle different content types with appropriate parameters
-- Configure timeouts and retries for reliability
-
-Parameter Guide:
-- url: Target API endpoint (required)
-- method: HTTP method (GET, POST, PUT, DELETE)
-- headers: Custom headers including authentication
-- body/files: Request payload for POST/PUT operations
+DESCRIPTION_HTTP = """Make HTTP API requests (GET, POST, PUT, DELETE, PATCH) with optional headers, body, and files.
 
 Examples:
 - {"url": "https://api.example.com/data", "method": "GET", "headers": {"Authorization": "Bearer token"}}
-- {"url": "https://api.com/users", "method": "POST", "body": {"name": "John"}}
-- {"url": "https://api.com/upload", "method": "PUT", "files": {"file1.txt": "content1", "file2.pdf": "content2"}}"""
+- {"url": "https://api.example.com/users", "method": "POST", "body": {"name": "John"}}"""
 
 # The answers a later attempt can get past, besides a server error: a resource not there yet, a timeout, a conflict with
 # a request still in flight, a request sent too early and a rate limit. Any other answer comes back the same however

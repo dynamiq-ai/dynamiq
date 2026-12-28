@@ -72,7 +72,7 @@ def test_a_recursive_tool_schema_does_not_stop_a_function_calling_agent_from_bui
     query = next(t for t in agent._tools if t["function"]["name"] == "query")
     root = query["function"]["parameters"]["properties"]["root"]
     assert root["type"] == "object"
-    assert root["properties"]["children"]["type"] == "array"
+    assert root["properties"]["children"]["type"] == ["array", "null"]
 
 
 @pytest.mark.parametrize("to_strict", [to_openai_strict_function, to_strict_subset_function])

@@ -35,19 +35,10 @@ class TodoItem(BaseModel):
     """A single todo item."""
 
     id: str
-    content: str
+    content: str = ""
     status: TodoStatus = TodoStatus.PENDING
 
     model_config = ConfigDict(extra="allow")
-
-    def to_display_string(self) -> str:
-        """Format todo item for display with status icon."""
-        icon = {
-            TodoStatus.PENDING: "[ ]",
-            TodoStatus.IN_PROGRESS: "[~]",
-            TodoStatus.COMPLETED: "[+]",
-        }.get(self.status, "[ ]")
-        return f"{icon} {self.id}: {self.content}"
 
 
 class TodoWriteInputSchema(BaseModel):
@@ -56,10 +47,8 @@ class TodoWriteInputSchema(BaseModel):
     todos: list[TodoItem] = Field(
         ...,
         description=(
-            "List of todo items. Each item MUST have 'id', 'content', and 'status'. "
-            "With merge=true on an empty store, the items are stored as the new list. "
-            "With merge=true on a non-empty store, every id must already exist — only status is updated "
-            "(the original content is preserved); an unknown id fails the whole call."
+            "Todo items. Each needs 'id' and 'status'; 'content' is required when creating a list and optional on "
+            "merge=true status updates (existing content is preserved; unknown ids fail the call)."
         ),
     )
     merge: bool = Field(
@@ -82,27 +71,17 @@ class TodoWriteTool(Node):
     # Agent machinery, not an outside-world integration: never swept in by MockPolicy.ALL.
     is_mockable: ClassVar[bool] = False
     name: str = "todo-write"
-    description: str = """Save or update the todo list. Every item requires 'id', 'content', and 'status'.
+    description: str = """Create or update the todo list.
 
-Two modes:
+- Create (merge=false, or merge=true when empty): pass full items with 'id', 'content', and 'status' (first \
+'in_progress', rest 'pending').
+- Update (merge=true on existing list, default): update status by exact existing 'id' ('content' is optional \
+and ignored; unknown ids fail).
+Do not reorder or invent ids when updating status.
 
-CREATE (merge=false, or merge=true when no list exists yet): Build the full todo list.
-  {"todos": [{"id": "1", "content": "Implement auth", "status": "in_progress"},
-  {"id": "2", "content": "Add tests", "status": "pending"}], "merge": false}
-
-UPDATE (merge=true on an existing list, default): Change status of existing items. Content is required but
-ignored for them — the original content is preserved. Every id you send must already exist; an unknown id
-fails the whole call — it does NOT create a new item.
-  {"todos": [{"id": "1", "content": "ignored", "status": "completed"},
-  {"id": "2", "content": "ignored", "status": "in_progress"}], "merge": true}
-
-RULES:
-- Use merge=false (or merge=true on the first call) for initial list creation. First task should be
-  "in_progress", rest "pending".
-- Use merge=true for ALL subsequent updates — only status is applied to existing ids, content stays unchanged.
-- Do NOT restructure, reword, or reorder todos when updating status.
-- Do NOT invent ids for the update call — send back the exact ids from the last todo-write result.
-"""
+Examples:
+- {"todos": [{"id": "1", "content": "Implement auth", "status": "in_progress"}], "merge": false}
+- {"todos": [{"id": "1", "status": "completed"}], "merge": true}"""
 
     error_handling: ErrorHandling = Field(default_factory=lambda: ErrorHandling(timeout_seconds=30))
     file_store: FileStore | Sandbox = Field(..., description="File storage for todos")
@@ -274,11 +253,25 @@ RULES:
                 # merge=true is the default, so models routinely create the first list with
                 # it. There is nothing to conflict with a genuinely empty store, so treat this
                 # call as creating the list.
+                missing_content = [t["id"] for t in new_todos if not str(t.get("content", "")).strip()]
+                if missing_content:
+                    raise ToolExecutionException(
+                        f"Todo items require non-empty 'content' when creating a list "
+                        f"(missing for ids: {missing_content}).",
+                        recoverable=True,
+                    )
                 for todo in new_todos:
                     existing_by_id[todo["id"]] = todo
 
             final_todos = list(existing_by_id.values())
         else:
+            missing_content = [t["id"] for t in new_todos if not str(t.get("content", "")).strip()]
+            if missing_content:
+                raise ToolExecutionException(
+                    f"Todo items require non-empty 'content' when creating a list "
+                    f"(missing for ids: {missing_content}).",
+                    recoverable=True,
+                )
             final_todos = new_todos
 
         self._save_todos(final_todos)

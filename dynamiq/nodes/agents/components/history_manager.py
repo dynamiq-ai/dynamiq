@@ -73,15 +73,27 @@ class HistoryManagerMixin:
 
         tools = 0
         if tool_schemas:
-            tools = token_counter(
-                model=self.llm.model,
-                messages=[],
-                tools=[s if isinstance(s, dict) else s.model_dump() for s in tool_schemas],
-            )
+            schema_key = (self.llm.model, tuple(id(s) for s in tool_schemas))
+            cached_tools = getattr(self, "_cached_tool_tokens", None)
+            if cached_tools is not None and cached_tools[0] == schema_key:
+                tools = cached_tools[1]
+            else:
+                tools = token_counter(
+                    model=self.llm.model,
+                    messages=[],
+                    tools=[s if isinstance(s, dict) else s.model_dump() for s in tool_schemas],
+                )
+                self._cached_tool_tokens = (schema_key, tools)
 
         response_format = 0
         if response_schema:
-            response_format = token_counter(model=self.llm.model, text=json.dumps(response_schema))
+            rf_key = (self.llm.model, id(response_schema))
+            cached_rf = getattr(self, "_cached_rf_tokens", None)
+            if cached_rf is not None and cached_rf[0] == rf_key:
+                response_format = cached_rf[1]
+            else:
+                response_format = token_counter(model=self.llm.model, text=json.dumps(response_schema))
+                self._cached_rf_tokens = (rf_key, response_format)
 
         return {
             "messages": messages,
@@ -128,25 +140,34 @@ class HistoryManagerMixin:
             )
         return exceeded
 
-    def _fixed_context_tokens(self) -> int:
+    def _fixed_context_tokens(self, counts: dict[str, int] | None = None) -> int:
         """Tokens of the system prompt and the tool and response schemas, which compaction cannot shorten."""
-        tokens = self.count_context_tokens()
-        system_tokens = token_counter(
-            model=self.llm.model,
-            messages=[m.model_dump(exclude={"metadata"}) for m in self._prompt.messages[: self._history_offset]],
-        )
+        tokens = counts if counts is not None else self.count_context_tokens()
+        system_msgs = self._prompt.messages[: self._history_offset]
+        sys_key = (self.llm.model, tuple((m.role, extract_message_text(m)) for m in system_msgs))
+        cached_sys = getattr(self, "_cached_system_tokens", None)
+        if cached_sys is not None and cached_sys[0] == sys_key:
+            system_tokens = cached_sys[1]
+        else:
+            system_tokens = token_counter(
+                model=self.llm.model,
+                messages=[m.model_dump(exclude={"metadata"}) for m in system_msgs],
+            )
+            self._cached_system_tokens = (sys_key, system_tokens)
         return system_tokens + tokens["tools"] + tokens["response_format"]
 
-    def is_fixed_context_over_limit(self) -> bool:
+    def is_fixed_context_over_limit(self, counts: dict[str, int] | None = None) -> bool:
         """Whether the system prompt and the tool and response schemas alone exceed the summarization limit.
 
         Compaction only shortens the conversation, so it cannot get such a request under the limit, and it
         would summarize again on every loop.
         """
-        return self._exceeds_compaction_limit(self._fixed_context_tokens())
+        return self._exceeds_compaction_limit(self._fixed_context_tokens(counts))
 
     def _split_history(
         self,
+        counts: dict[str, int] | None = None,
+        fixed_tokens: int | None = None,
     ) -> tuple[list[Message | VisionMessage], list[Message | VisionMessage]]:
         """Split conversation history into messages to summarize and messages to preserve.
 
@@ -157,6 +178,10 @@ class HistoryManagerMixin:
             Tuple of (to_summarize, to_preserve).
         """
         conversation_history = self._prompt.messages[self._history_offset :]
+        if counts is None:
+            counts = self.count_context_tokens()
+        if fixed_tokens is None:
+            fixed_tokens = self._fixed_context_tokens(counts)
 
         n_tokens, preserve_count = 0, 0
         for msg in reversed(conversation_history):
@@ -180,12 +205,12 @@ class HistoryManagerMixin:
             unread_tokens = token_counter(
                 model=self.llm.model, messages=[msg.model_dump(exclude={"metadata"}) for msg in unread]
             ) + self._replayed_reasoning_tokens(unread)
-            if self._fixed_context_tokens() + unread_tokens <= self.llm.get_token_limit():
+            if fixed_tokens + unread_tokens <= self.llm.get_token_limit():
                 preserve_count = max(preserve_count, len(unread))
 
         if preserve_count > 0:
             to_summarize = conversation_history[:-preserve_count]
-            to_preserve = [m.copy() for m in conversation_history[-preserve_count:]]
+            to_preserve = [m.model_copy() for m in conversation_history[-preserve_count:]]
         else:
             to_summarize = conversation_history
             to_preserve = []
@@ -198,18 +223,59 @@ class HistoryManagerMixin:
         # Summarizing everything only helps when the conversation is what fills the context. When the system
         # prompt and tool schemas alone exceed the limit, it would summarize the whole history on every loop, unless
         # the request no longer fits the model's context window, which the provider would reject.
+        total_tokens = counts["total"]
         if (
             to_summarize == []
-            and self.is_token_limit_exceeded()
-            and (
-                not self.is_fixed_context_over_limit()
-                or self.count_context_tokens()["total"] > self.llm.get_token_limit()
-            )
+            and self._exceeds_compaction_limit(total_tokens)
+            and (not self._exceeds_compaction_limit(fixed_tokens) or total_tokens > self.llm.get_token_limit())
         ):
-            to_summarize = conversation_history[:last_reply] if last_reply is not None else conversation_history
-            to_preserve = [m.copy() for m in conversation_history[len(to_summarize) :]]
+            if last_reply is not None and (last_reply > 0 or total_tokens <= self.llm.get_token_limit()):
+                cut = last_reply
+            else:
+                cut = len(conversation_history)
+            to_summarize = conversation_history[:cut]
+            to_preserve = [m.model_copy() for m in conversation_history[len(to_summarize) :]]
 
         return to_summarize, to_preserve
+
+    def _micro_compact_history(self, max_tool_chars: int = 2000) -> int:
+        """Stub oversized older tool outputs in place before invoking LLM summarization.
+
+        Only touches messages in the older ``to_summarize`` slice so the system prompt,
+        original user message, and preserved recent tail remain verbatim.
+        Returns the number of messages compacted.
+        """
+        to_summarize, _ = self._split_history()
+        if not to_summarize:
+            return 0
+        end_idx = self._history_offset + len(to_summarize)
+        head_keep, tail_keep = 400, 200
+        compacted = 0
+        for idx in range(self._history_offset, min(end_idx, len(self._prompt.messages))):
+            msg = self._prompt.messages[idx]
+            if isinstance(msg, VisionMessage) or not isinstance(msg.content, str):
+                continue
+            is_tool_output = msg.role == MessageRole.TOOL or (
+                msg.role == MessageRole.USER
+                and (
+                    (getattr(msg, "metadata", None) or {}).get("tool_output") or msg.content.startswith("Observation:")
+                )
+            )
+            if not is_tool_output or len(msg.content) <= max_tool_chars:
+                continue
+            omitted = len(msg.content) - (head_keep + tail_keep)
+            if omitted <= 0:
+                continue
+            stub = (
+                f"{msg.content[:head_keep]}"
+                f"\n[... {omitted} chars omitted from older tool output ...]\n"
+                f"{msg.content[-tail_keep:]}"
+            )
+            self._prompt.messages[idx] = msg.model_copy(update={"content": stub})
+            compacted += 1
+        if compacted:
+            logger.info(f"Agent {self.name} - {self.id}: micro-compacted {compacted} older tool output(s).")
+        return compacted
 
     def _compact_history(
         self,
@@ -264,31 +330,49 @@ class HistoryManagerMixin:
         )
 
     @staticmethod
-    def aggregate_history(messages: list[Message | VisionMessage]) -> str:
+    def aggregate_history(messages: list[Message | VisionMessage], max_chars: int | None = None) -> str:
         """
         Concatenates multiple history messages into one unified string.
 
         Args:
             messages: List of messages to aggregate
+            max_chars: Optional maximum character budget (keeps newest tail when exceeded)
 
         Returns:
             str: Aggregated content
         """
-        history = ""
+        chunks: list[str] = []
 
         for message in messages:
             if isinstance(message, VisionMessage):
-                for content in message.content:
-                    if isinstance(content, VisionMessageTextContent):
-                        history += content.text
+                text = "".join(
+                    content.text for content in message.content if isinstance(content, VisionMessageTextContent)
+                )
+                if text:
+                    label = "USER MESSAGE" if message.role == MessageRole.USER else "TOOL OUTPUT"
+                    chunks.append(f"-{label} START-\n{text}\n-{label} END-\n")
             else:
                 if message.role == MessageRole.ASSISTANT:
-                    history += f"-TOOL DESCRIPTION START-\n{message.content}\n"
+                    block = f"-TOOL DESCRIPTION START-\n{message.content}\n"
                     for tool_call in message.tool_calls or []:
                         fn = tool_call.get("function", {})
-                        history += f"Tool: {fn.get('name', '')}\nArguments: {fn.get('arguments', '')}\n"
-                    history += "-TOOL DESCRIPTION END-\n"
-                elif message.role in (MessageRole.USER, MessageRole.TOOL):
-                    history += f"-TOOL OUTPUT START-\n{message.content}\n-TOOL OUTPUT END-\n"
+                        block += f"Tool: {fn.get('name', '')}\nArguments: {fn.get('arguments', '')}\n"
+                    block += "-TOOL DESCRIPTION END-\n"
+                    chunks.append(block)
+                elif message.role == MessageRole.TOOL or (
+                    message.role == MessageRole.USER
+                    and (
+                        (getattr(message, "metadata", None) or {}).get("tool_output")
+                        or (isinstance(message.content, str) and message.content.startswith("Observation:"))
+                    )
+                ):
+                    chunks.append(f"-TOOL OUTPUT START-\n{message.content}\n-TOOL OUTPUT END-\n")
+                elif message.role == MessageRole.USER:
+                    chunks.append(f"-USER MESSAGE START-\n{message.content}\n-USER MESSAGE END-\n")
 
+        history = "".join(chunks)
+        if max_chars is not None and len(history) > max_chars:
+            marker = "[... earlier history omitted due to context limit ...]\n"
+            keep = max(max_chars - len(marker), 0)
+            history = marker + history[-keep:] if keep else marker
         return history

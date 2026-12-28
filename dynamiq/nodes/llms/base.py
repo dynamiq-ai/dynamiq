@@ -577,11 +577,17 @@ class BaseLLM(ConnectionNode):
         if self.model_info and self.model_info.supports_response_schema is not None:
             return self.model_info.supports_response_schema
         if "response_format" not in (get_supported_openai_params(model=self.model) or []):
-            return False
+            custom = model_registry.supports_response_schema(self.model)
+            return custom if custom is not None else False
         try:
-            return bool(supports_response_schema(model=self.model))
+            supported = bool(supports_response_schema(model=self.model))
         except Exception:
-            return True
+            supported = True
+        if not supported:
+            custom = model_registry.supports_response_schema(self.model)
+            if custom is not None:
+                return custom
+        return supported
 
     @property
     def is_pdf_input_supported(self) -> bool:

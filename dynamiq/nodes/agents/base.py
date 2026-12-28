@@ -13,7 +13,6 @@ from collections import Counter
 from contextlib import contextmanager
 from contextvars import ContextVar
 from copy import deepcopy
-from enum import Enum
 from typing import Any, BinaryIO, Callable, ClassVar, Union
 from urllib.parse import unquote_to_bytes
 from uuid import uuid4
@@ -39,7 +38,6 @@ from dynamiq.memory.long_term import LongTermMemoryConfig
 from dynamiq.nodes import ErrorHandling, Node, NodeGroup
 from dynamiq.nodes.agents.checkpoint import DEFAULT_HISTORY_OFFSET, USER_UPLOAD_SOURCE, AgentIterativeCheckpointMixin
 from dynamiq.nodes.agents.exceptions import (
-    AgentUnknownToolException,
     HookAnswerException,
     HookBlockedException,
     HookStopException,
@@ -49,6 +47,7 @@ from dynamiq.nodes.agents.exceptions import (
 )
 from dynamiq.nodes.agents.hooks import (
     Ask,
+    BlockAs,
     Hook,
     HookContext,
     HookPoint,
@@ -61,7 +60,6 @@ from dynamiq.nodes.agents.hooks import (
     current_hook_ctx,
     resolve_hook,
 )
-from dynamiq.nodes.agents.hooks.builtin import map_strings
 from dynamiq.nodes.agents.hooks.core import current_tool_call_id, sanitize_tool_name
 from dynamiq.nodes.agents.prompts.manager import AgentPromptManager
 from dynamiq.nodes.agents.prompts.templates import AGENT_PROMPT_TEMPLATE
@@ -315,13 +313,6 @@ def _is_missing_file_error(error: BaseException) -> bool:
     )
 
 
-class AgentStatus(str, Enum):
-    """Represents the status of an agent's execution."""
-
-    SUCCESS = "success"
-    FAIL = "fail"
-
-
 class ToolParams(BaseModel):
     global_params: dict[str, Any] = Field(default_factory=dict, alias="global")
     by_name_params: dict[str, Union[dict[str, Any], "ToolParams"]] = Field(default_factory=dict, alias="by_name")
@@ -514,9 +505,7 @@ class Agent(AgentIterativeCheckpointMixin, Node):
     input_message: Message | VisionMessage | None = None
     role: str | None = Field(
         default=None,
-        description="""Agent basic instructions.
-            Can be used to provide additional context or instructions to the agent.
-            Accepts Jinja templates to provide additional parameters.""",
+        description="Agent persona, tone, style, and additional behavioral guidelines (rendered literally).",
     )
     instructions: str | None = Field(
         default=None,
@@ -570,6 +559,13 @@ class Agent(AgentIterativeCheckpointMixin, Node):
     # when the first is cut, under a lock of its own, as parallel calls may cut theirs at once.
     _kept_outputs: KeptOutputs | None = PrivateAttr(default=None)
     _kept_outputs_lock: threading.Lock = PrivateAttr(default_factory=threading.Lock)
+    _offered_names_cache: tuple | None = PrivateAttr(default=None)
+    _tool_by_names_cache: tuple | None = PrivateAttr(default=None)
+    _effective_schemas_cache: tuple | None = PrivateAttr(default=None)
+    _cached_tool_tokens: tuple | None = PrivateAttr(default=None)
+    _cached_rf_tokens: tuple | None = PrivateAttr(default=None)
+    _cached_system_tokens: tuple | None = PrivateAttr(default=None)
+    _todos_dirty: bool = PrivateAttr(default=False)
     # Loop progress and pending-tool-call state are declared on AgentIterativeCheckpointMixin.
 
     model_config = ConfigDict(arbitrary_types_allowed=True)
@@ -594,7 +590,10 @@ class Agent(AgentIterativeCheckpointMixin, Node):
 
     @classmethod
     def _generate_json_schema(
-        cls, llms: dict[type[BaseLLM], list[str]] = {}, tools=list[type[Node]], **kwargs
+        cls,
+        llms: dict[type[BaseLLM], list[str]] | None = None,
+        tools: list[type[Node]] | None = None,
+        **kwargs,
     ) -> dict[str, Any]:
         """
         Generates full json schema for Agent with provided llms and tools.
@@ -701,19 +700,29 @@ class Agent(AgentIterativeCheckpointMixin, Node):
         if self._skills_should_init():
             self._init_skills()
 
-        if self.parallel_tool_calls_enabled:
-            inference_mode = getattr(self, "inference_mode", None)
-            use_native_parallel = inference_mode == InferenceMode.FUNCTION_CALLING
-            if not use_native_parallel:
-                self.tools = [t for t in self.tools if t.name != PARALLEL_TOOL_NAME]
-                # Nothing to batch without real tools. Runs after _init_skills so a
-                # skills-only agent is not treated as tool-less.
-                if self.tools:
-                    self.tools.append(ParallelToolCallsTool())
+        # Strip any deserialized ParallelToolCallsTool when switching to native FC parallel mode.
+        inference_mode = getattr(self, "inference_mode", None)
+        use_native_parallel = inference_mode == InferenceMode.FUNCTION_CALLING
+        if use_native_parallel:
+            self.tools = [t for t in self.tools if t.name != PARALLEL_TOOL_NAME]
+        elif self.parallel_tool_calls_enabled:
+            self.tools = [t for t in self.tools if t.name != PARALLEL_TOOL_NAME]
+            # Nothing to batch without real tools. Runs after _init_skills so a
+            # skills-only agent is not treated as tool-less.
+            if self.tools:
+                parallel_tool = ParallelToolCallsTool()
+                self.tools.append(parallel_tool)
+                # Recreated from parallel_tool_calls_enabled on load, so exclude from YAML serialization.
+                self._excluded_tool_ids.add(parallel_tool.id)
 
         self._init_prompt_blocks()
         if self._skills_should_init():
             self._apply_skills_to_prompt()
+
+        # Re-validate after auto-appending sandbox/file/skills/MCP tools so Bedrock+STRUCTURED_OUTPUT
+        # downgrades to XML even when tools come only from those configs.
+        if (revalidate := getattr(self, "validate_inference_mode", None)) is not None:
+            revalidate()
 
     @model_validator(mode="after")
     def validate_input_fields(self):
@@ -867,6 +876,8 @@ class Agent(AgentIterativeCheckpointMixin, Node):
         skills_summary = self._format_skills_summary(
             metadata, sandbox_skills_base_path=sandbox_base if sandbox_base else None
         )
+        if skills_summary and ("{% raw %}" not in skills_summary) and ("{% endraw %}" not in skills_summary):
+            skills_summary = f"{{% raw %}}{skills_summary}{{% endraw %}}"
         self.system_prompt_manager.set_block("skills", skills_summary)
         self.system_prompt_manager.set_initial_variable("tool_description", self.tool_description)
         if sandbox_base:
@@ -1066,7 +1077,7 @@ class Agent(AgentIterativeCheckpointMixin, Node):
             # Always set the overlay (even to None, for non-borrowers) so a nested subagent does not
             # inherit this agent's overlay via ContextAwareThreadPoolExecutor.
             sandbox_overlay_token = _shared_sandbox_tools.set(self._maybe_borrow_shared_sandbox())
-            if use_memory:
+            if use_memory and not self.is_resumed:
                 history_messages = self._retrieve_memory(input_data)
                 if len(history_messages) > 0:
                     history_messages.insert(
@@ -1201,6 +1212,8 @@ class Agent(AgentIterativeCheckpointMixin, Node):
                                 f"Agent {self.name} - {self.id}: also failed to save user input "
                                 f"after cancel: {save_error2}",
                             )
+                raise
+            except RunPausedException:
                 raise
             except Exception:
                 if use_memory:
@@ -1722,13 +1735,34 @@ class Agent(AgentIterativeCheckpointMixin, Node):
             check_cancellation(config)
             _model_output_rewritten.set(False)
             messages = self._run_hooks(HookPoint.BEFORE_MODEL, messages, config, **kwargs).value
+            usage_collector = None
+            llm_config = config
+            if getattr(self, "max_total_tokens", None) is not None or getattr(self, "max_cost_usd", None) is not None:
+                from dynamiq.callbacks import BaseCallbackHandler
+
+                captured: list[dict[str, Any]] = []
+
+                class _UsageCaptureHandler(BaseCallbackHandler):
+                    def on_node_execute_run(self, serialized, **cb_kwargs):
+                        if (u := cb_kwargs.get("usage_data")) is not None:
+                            captured.append(u if isinstance(u, dict) else u.model_dump())
+
+                usage_collector = captured
+                base_callbacks = list(config.callbacks) if config and config.callbacks else []
+                llm_config = (
+                    config.model_copy(update={"callbacks": [*base_callbacks, _UsageCaptureHandler()]})
+                    if config is not None
+                    else RunnableConfig(callbacks=[_UsageCaptureHandler()])
+                )
             llm_result = self.llm.run(
                 input_data={},
-                config=config,
+                config=llm_config,
                 prompt=Prompt(messages=messages),
                 run_depends=deepcopy(self._run_depends),
                 **kwargs,
             )
+            if (recorder := getattr(self, "_record_llm_usage", None)) is not None:
+                recorder(llm_result, usage_collector)
             self._run_depends = [NodeDependency(node=self.llm).to_dict(for_tracing=True)]
             if llm_result.status == RunnableStatus.CANCELED:
                 raise CanceledException()
@@ -1736,15 +1770,19 @@ class Agent(AgentIterativeCheckpointMixin, Node):
                 error_message = f"LLM '{self.llm.name}' failed: {llm_result.error.message}"
                 raise ValueError(error_message)
 
-            hooked_output = self._run_hooks(HookPoint.AFTER_MODEL, deepcopy(llm_result.output), config, **kwargs).value
-            if hooked_output != llm_result.output:
-                llm_result.output = hooked_output
-                _model_output_rewritten.set(True)
+            hook_runner = self._hook_runner()
+            if hook_runner.has(HookPoint.AFTER_MODEL):
+                hooked_output = hook_runner.run(
+                    HookPoint.AFTER_MODEL, current_hook_ctx.get() or HookContext(), deepcopy(llm_result.output)
+                ).value
+                if hooked_output != llm_result.output:
+                    llm_result.output = hooked_output
+                    _model_output_rewritten.set(True)
 
             return llm_result
 
-        except Exception as e:
-            raise e
+        except Exception:
+            raise
 
     def stream_content(
         self,
@@ -1812,29 +1850,18 @@ class Agent(AgentIterativeCheckpointMixin, Node):
 
         self._pinned_input = input_message
 
-        try:
-            llm_result = self._run_llm(self._prompt.messages, config=config, **kwargs).output["content"]
-            self._prompt.messages.append(Message(role=MessageRole.ASSISTANT, content=llm_result))
+        llm_result = self._run_llm(self._prompt.messages, config=config, **kwargs).output["content"]
+        self._prompt.messages.append(Message(role=MessageRole.ASSISTANT, content=llm_result))
 
-            if self.streaming.enabled:
-                return self.stream_content(
-                    content=llm_result,
-                    source=self.name,
-                    step="answer",
-                    config=config,
-                    **kwargs,
-                )
-            return llm_result
-
-        except Exception as e:
-            raise e
-
-    def _get_tool(self, action: str) -> Node:
-        """Retrieves the tool corresponding to the given action."""
-        tool = self.tool_by_names.get(self.sanitize_tool_name(action))
-        if not tool:
-            raise AgentUnknownToolException(self._unknown_tool_message(action))
-        return tool
+        if self.streaming.enabled:
+            return self.stream_content(
+                content=llm_result,
+                source=self.name,
+                step="answer",
+                config=config,
+                **kwargs,
+            )
+        return llm_result
 
     def _unknown_tool_message(self, action: str) -> str:
         """What the model is told when it calls a tool it was not offered."""
@@ -2411,6 +2438,9 @@ class Agent(AgentIterativeCheckpointMixin, Node):
         def screen(text: str) -> str:
             return self._run_hooks(HookPoint.ON_INPUT, text, config, runner=screening, **kwargs).value if text else text
 
+        # Deferred import: avoids loading regex/detectors/judgement when an agent uses no hooks.
+        from dynamiq.nodes.agents.hooks.builtin import map_strings
+
         if (hooked := map_strings(context, screen)) != context:
             self.system_prompt_manager.update_variables({"context": hooked})
 
@@ -2594,6 +2624,18 @@ class Agent(AgentIterativeCheckpointMixin, Node):
                     if nested_tp:
                         child_kwargs = child_kwargs | {"tool_params": nested_tp}
 
+            if is_child_agent and resolved_agent is not None and not is_delegation_mocked:
+                parent_tok_limit = getattr(self, "max_total_tokens", None)
+                if parent_tok_limit is not None:
+                    rem_tok = max(parent_tok_limit - getattr(self, "_run_total_tokens", 0), 1)
+                    child_tok = getattr(resolved_agent, "max_total_tokens", None)
+                    resolved_agent.max_total_tokens = min(child_tok, rem_tok) if child_tok is not None else rem_tok
+                parent_cost_limit = getattr(self, "max_cost_usd", None)
+                if parent_cost_limit is not None:
+                    rem_cost = max(parent_cost_limit - getattr(self, "_run_total_cost_usd", 0.0), 1e-6)
+                    child_cost = getattr(resolved_agent, "max_cost_usd", None)
+                    resolved_agent.max_cost_usd = min(child_cost, rem_cost) if child_cost is not None else rem_cost
+
             effective_delegate_final = delegate_final and is_child_agent
             if is_child_agent and isinstance(merged_input, dict) and "delegate_final" in merged_input:
                 effective_delegate_final = effective_delegate_final or bool(merged_input.pop("delegate_final"))
@@ -2633,8 +2675,9 @@ class Agent(AgentIterativeCheckpointMixin, Node):
                 if hooked.ask is not None and skipped is None:
                     approval_ctx = current_hook_ctx.get() or HookContext()
                     reservation_id = uuid4().hex
+                    approval_call = hook_call(merged_input)
                     with approval_ctx.lock:
-                        approval_ctx.pending_calls[reservation_id] = (approval_ctx, hook_call(merged_input))
+                        approval_ctx.pending_calls[reservation_id] = (approval_ctx, approval_call)
                     try:
                         merged_input = self._request_tool_approval(
                             tool.name,
@@ -2648,7 +2691,7 @@ class Agent(AgentIterativeCheckpointMixin, Node):
                         )
                     except BaseException:
                         with approval_ctx.lock:
-                            self._hook_runner().refund(approval_ctx, hook_call(merged_input))
+                            self._hook_runner().refund(approval_ctx, approval_call)
                             approval_ctx.pending_calls.pop(reservation_id, None)
                         raise
                     finally:
@@ -2747,7 +2790,11 @@ class Agent(AgentIterativeCheckpointMixin, Node):
                 tool_result_output_content = "\n\n".join(
                     part for part in (tool_output_text(tool_result.output), files_note) if part
                 )
-            tool_output_meta = {k: v for k, v in tool_result.output.items() if k not in ("content", "files")}
+            tool_output_meta = {
+                k: v
+                for k, v in tool_result.output.items()
+                if k not in ("content", "files") and not (k == "file_info" and isinstance(v, io.BytesIO))
+            }
             if not isinstance(tool, ContextManagerTool):
                 try:
                     hooked_result = self._run_hooks(
@@ -3763,7 +3810,9 @@ class Agent(AgentIterativeCheckpointMixin, Node):
     def _offered_tools(self, tools: list[Node]) -> list[Node]:
         """The tools minus those a hook always refuses (``tool_policy`` ``deny``): the model is not told about them,
         so it does not keep calling a tool that can only be refused."""
-        hiding = [hook for hook in self.hooks if type(hook).hides_tool is not Hook.hides_tool]
+        ctx = current_hook_ctx.get()
+        active_hooks = [hook for _, hook in ctx.hooks] if ctx is not None else self.hooks
+        hiding = [hook for hook in active_hooks if type(hook).hides_tool is not Hook.hides_tool]
         if not hiding:
             return tools
         return [
@@ -3771,9 +3820,24 @@ class Agent(AgentIterativeCheckpointMixin, Node):
             for tool in tools
             if not any(
                 hook.hides_tool(tool.name, getattr(getattr(tool, "_owner_server", None), "name", None))
+                or (
+                    hasattr(hook, "lists_tool_id")
+                    and hook.lists_tool_id(getattr(tool, "authored_id", None))
+                    and getattr(hook, "deny", False)
+                    and getattr(hook, "on_violation", None) == BlockAs.OBSERVATION
+                )
                 for hook in hiding
             )
         ]
+
+    def _tool_cache_key(self, tools: list[Node]) -> tuple:
+        ctx = current_hook_ctx.get()
+        hooks = tuple(id(h) for _, h in ctx.hooks) if ctx is not None else tuple(id(h) for h in self.hooks)
+        return (
+            tuple(id(t) for t in tools),
+            getattr(self, "inference_mode", None),
+            hooks,
+        )
 
     def _offered_tool_names(self, tools: list[Node]) -> list[str]:
         """The name the model is offered each of ``tools`` under, in the same order.
@@ -3785,12 +3849,18 @@ class Agent(AgentIterativeCheckpointMixin, Node):
         tracing and the MCP server go by. The agent's own tools are named first, so tools listed for one run never
         change the names the others get.
         """
+        cache_key = self._tool_cache_key(tools)
+        cached = getattr(self, "_offered_names_cache", None)
+        if cached is not None and cached[0] == cache_key:
+            return cached[1]
         named: dict[int, str] = {}
         taken: set[str] = set()
         for group in (self._offered_tools(self.tools), tools):
             fresh = list({id(tool): tool for tool in group if id(tool) not in named}.values())
             named.update(zip(map(id, fresh), self._assign_offered_names(fresh, taken)))
-        return [named[id(tool)] for tool in tools]
+        result = [named[id(tool)] for tool in tools]
+        self._offered_names_cache = (cache_key, result)
+        return result
 
     def _assign_offered_names(self, tools: list[Node], taken: set[str]) -> list[str]:
         """Names for ``tools`` that differ from each other and from ``taken``, which gets them added."""
@@ -3854,7 +3924,13 @@ class Agent(AgentIterativeCheckpointMixin, Node):
     def tool_by_names(self) -> dict[str, Node]:
         """Returns a dictionary mapping the names the model is offered to their Node objects."""
         tools = self._runtime_tools
-        return dict(zip(self._offered_tool_names(tools), tools))
+        cache_key = self._tool_cache_key(tools)
+        cached = getattr(self, "_tool_by_names_cache", None)
+        if cached is not None and cached[0] == cache_key:
+            return cached[1]
+        mapping = dict(zip(self._offered_tool_names(tools), tools))
+        self._tool_by_names_cache = (cache_key, mapping)
+        return mapping
 
     def _record_artifact(self, tool_output_meta: dict[str, Any]) -> None:
         """Keep the latest ref per artifact created or updated this run; the run output returns them.
@@ -3878,6 +3954,13 @@ class Agent(AgentIterativeCheckpointMixin, Node):
         self._run_artifacts: dict[str, dict[str, Any]] = {}
         self._completed_loops = 0
         self._tool_file_suffixes.clear()
+        self._blocked_tool_run_ids.clear()
+        self._offered_names_cache = None
+        self._tool_by_names_cache = None
+        self._effective_schemas_cache = None
+        self._cached_tool_tokens = None
+        self._cached_rf_tokens = None
+        self._cached_system_tokens = None
         self.system_prompt_manager.reset()
 
         if not self.is_resumed:
@@ -3921,6 +4004,18 @@ class Agent(AgentIterativeCheckpointMixin, Node):
                 "_prompt": (lambda _self: Prompt(messages=[]) if Prompt else None),
                 # A clone keeps its outputs apart from the agent's, so neither's next run drops the other's.
                 "_kept_outputs": lambda _self: None,
+                "system_prompt_manager": lambda _self: _self.system_prompt_manager.clone(),
+                "_blocked_tool_run_ids": lambda _self: set(),
+                "_tool_file_suffixes": lambda _self: {},
+                "_tool_files_in_flight": lambda _self: {},
+                "_renamed_tool_notices": lambda _self: set(),
+                "_excluded_tool_ids": lambda _self: set(_self._excluded_tool_ids),
+                "_offered_names_cache": lambda _self: None,
+                "_tool_by_names_cache": lambda _self: None,
+                "_effective_schemas_cache": lambda _self: None,
+                "_cached_tool_tokens": lambda _self: None,
+                "_cached_rf_tokens": lambda _self: None,
+                "_cached_system_tokens": lambda _self: None,
             }
         )
         return base

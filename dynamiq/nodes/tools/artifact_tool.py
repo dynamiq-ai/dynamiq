@@ -40,32 +40,21 @@ WORKSPACE_DIR = "artifacts"
 # What the tool loaded and published in this workspace, so the next run continues from it.
 STATE_PATH = posixpath.join(WORKSPACE_DIR, ".state.json")
 
-DESCRIPTION = """Publish deliverables the user opens, reviews and shares, and read documents already \
-published, by you or by others. Each artifact gets a version history, and outlives this \
-conversation. Artifacts move as files: you write and change files in your workspace with your file \
-tools, and this tool publishes them and loads them back. Look here with 'list' and 'get' when asked \
-about a report, record or document you do not have in this conversation.
+DESCRIPTION = """Publish versioned deliverables the user can open and share, or load previously published ones. \
+Artifacts move as workspace files.
 
 Actions:
-- create: publish a file from your workspace as a new artifact. Requires 'path' and 'name'. Optional \
-'description' and 'kind'. A site of several files is a zip with kind 'bundle'; 'entry_path' names its \
-page (default 'index.html').
-- update: publish a file from your workspace as an artifact's next version. Requires 'path' and \
-'artifact_id'. Works on an artifact you created, updated or loaded in this conversation, in an \
-earlier turn too; load any other with 'get' first. Optional 'description' (what changed).
-- get: load an artifact into your workspace. Requires 'artifact_id'; optional 'version' (default \
-latest). Says where the file was saved and, for text, shows its content.
-- list: the most recently updated artifacts. Optional 'kind'.
+- create: publish a workspace file as a new artifact (requires 'path', 'name'; optional 'description', 'kind'; \
+use a zip with 'kind': 'bundle' and optional 'entry_path' for multi-file sites).
+- update: publish a file as the next version (requires 'path', 'artifact_id'; optional 'description'). \
+Works on artifacts created, updated, or loaded earlier; call 'get' first otherwise.
+- get: load an artifact into your workspace (requires 'artifact_id'; optional 'version').
+- list: list recent artifacts (optional 'kind').
 
-To change an artifact: edit its file, then 'update' with that file and the 'artifact_id'. 'get' it \
-first only when you do not have its file, or when 'update' says it changed.
-
-Usage examples:
-- {"action": "create", "path": "q3-report.html", "name": "Q3 pipeline report"}
+Examples:
+- {"action": "create", "path": "report.html", "name": "Q3 report"}
 - {"action": "get", "artifact_id": "a1b2"}
-- {"action": "update", "path": "artifacts/a1b2/v2/q3-report.html", "artifact_id": "a1b2", \
-"description": "Fix quarter label"}
-- {"action": "update", "path": "output/chart.png", "artifact_id": "c3d4"}"""
+- {"action": "update", "path": "artifacts/a1b2/v2/report.html", "artifact_id": "a1b2", "description": "Fix label"}"""
 
 
 class ArtifactAction(str, Enum):

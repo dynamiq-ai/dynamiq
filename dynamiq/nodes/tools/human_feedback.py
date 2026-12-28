@@ -200,25 +200,14 @@ class HumanFeedbackTool(Node):
 
     group: Literal[NodeGroup.TOOLS] = NodeGroup.TOOLS
     name: str = "message-sender"
-    description: str = """A tool for gathering approval, confirmation, clarification, or information from user and
-  sending status updates.
+    description: str = """Ask the user for input/approval or send status updates.
 
-Use 'ask' action to request input - workflow WAITS for user response before continuing.
-Use 'info' action to send notification - workflow continues immediately without waiting.
-For 'ask', you may optionally pass 1-4 structured 'questions' instead of (or in addition to) free-text
-'input' - each question can offer 2-4 selectable options (single- or multi-select) plus a free-text
-'Other' answer, so the user can click instead of typing.
+- action='ask': waits for user response (optional 1-4 structured 'questions' with options).
+- action='info': sends notification without waiting.
 
 Examples:
-- {"action": "ask", "input": "Should I proceed? (yes/no)"}
-- {"action": "ask", "questions": [{"question": "Which scope?", "options": [{"label": "Q1 only"}, \
-{"label": "Full year"}]}]}
-- {"action": "info", "input": "Task completed."}
-
-Important:
-- Use 'ask' for approval, confirmation, clarification, or information.
-- This tool should be used to gather information from user and send status updates during agent execution.
-"""
+- {"action": "ask", "input": "Proceed? (yes/no)"}
+- {"action": "info", "input": "Task completed."}"""
     input_method: FeedbackMethod | InputMethodCallable = FeedbackMethod.CONSOLE
     output_method: FeedbackMethod | OutputMethodCallable = FeedbackMethod.CONSOLE
     action: HumanFeedbackAction | None = Field(

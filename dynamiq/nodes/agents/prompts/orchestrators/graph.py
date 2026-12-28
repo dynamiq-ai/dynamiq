@@ -5,13 +5,11 @@ Your role is to delegate to appropriate new state based on description
 Available states:
 {{ states_description }}
 
-Respond with a JSON object representing your next action. Use one of the following formats:
+Respond with a JSON object representing your next action:
 
-For choosing next state:
-"state": "<state_name>"
+{"state": "<state_id>"}
 
 Provide your response in JSON format only, without any additional text.
-For the final answer this means providing the final answer as the value for the "answer" key. But text in answer keep as it is.
 {{ chat_history }}
 """  # noqa: E501
 
@@ -25,7 +23,7 @@ Agent:
 Provide your response in JSON format only, without any additional text.
 
 For providing action:
-"command": "action", "agent": "<agent_name>", "input": "<input_to_agent>"
+{"command": "action", "agent": "<agent_name>", "input": "<input_to_agent>"}
 
 Chat history:
 {{ chat_history }}

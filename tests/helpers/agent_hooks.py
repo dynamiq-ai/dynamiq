@@ -41,7 +41,8 @@ class SearchTool(Node):
     input_schema: ClassVar[type[SearchSchema]] = SearchSchema
 
     def execute(self, input_data: SearchSchema, config: RunnableConfig | None = None, **kwargs) -> dict[str, Any]:
-        TOOL_CALLS.append((self.name, input_data.model_dump()))
+        with _LOCK:
+            TOOL_CALLS.append((self.name, input_data.model_dump()))
         return {"content": self.result if self.result is not None else f"results for {input_data.query}"}
 
 
@@ -57,7 +58,8 @@ class EmailTool(Node):
     input_schema: ClassVar[type[EmailSchema]] = EmailSchema
 
     def execute(self, input_data: EmailSchema, config: RunnableConfig | None = None, **kwargs) -> dict[str, Any]:
-        TOOL_CALLS.append((self.name, input_data.model_dump()))
+        with _LOCK:
+            TOOL_CALLS.append((self.name, input_data.model_dump()))
         return {"content": f"sent to {input_data.to}"}
 
 
@@ -71,7 +73,8 @@ class ExplodingTool(Node):
     body: str = "404 Not Found"
 
     def execute(self, input_data: SearchSchema, config: RunnableConfig | None = None, **kwargs) -> dict[str, Any]:
-        TOOL_CALLS.append((self.name, input_data.model_dump()))
+        with _LOCK:
+            TOOL_CALLS.append((self.name, input_data.model_dump()))
         raise ToolExecutionException(self.body, recoverable=True)
 
 
@@ -211,10 +214,18 @@ def run_scripted(agent: Agent, mode: InferenceMode, steps: list[tuple], question
 
 def observations_in(messages) -> int:
     """How many tool results the conversation already holds (decides which scripted step comes next)."""
+    final_ids = {
+        tc.get("id")
+        for m in messages
+        for tc in (getattr(m, "tool_calls", None) or [])
+        if tc.get("function", {}).get("name") == "provide_final_answer" and tc.get("id")
+    }
     count = 0
     for message in messages:
         content = str(getattr(message, "content", ""))
         role = getattr(getattr(message, "role", None), "value", getattr(message, "role", None))
+        if role == "tool" and getattr(message, "tool_call_id", None) in final_ids:
+            continue
         if role == "tool" or content.startswith("Observation"):
             count += 1
     return count
