@@ -70,6 +70,15 @@ def test_read_manifest_keeps_names_that_yaml_has_another_meaning_for(tmp_path):
     assert local.read_manifest(tmp_path).schedules == ["off", "true"]
 
 
+def test_read_manifest_with_empty_lists(tmp_path):
+    manifest(tmp_path, "connectors: null\nschedules: ~\n")
+
+    m = local.read_manifest(tmp_path)
+
+    assert m.connectors == {}
+    assert m.schedules == []
+
+
 def test_read_manifest_without_a_database(tmp_path):
     (tmp_path / "dynamiq.site.yaml").write_text("version: 1\nruntime:\n  health: /up\n")
 
