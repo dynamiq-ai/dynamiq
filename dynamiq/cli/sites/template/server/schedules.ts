@@ -11,6 +11,9 @@ export const schedules = new Hono<{ Variables: { run: ScheduledRun } }>();
 
 schedules.use("*", requireRun);
 
+// An example, which also needs this import above:
+// import { db } from "./db.js";
+//
 // schedules.post("/clean-up", async (c) => {
 //   await db.query("DELETE FROM items WHERE created_at < now() - interval '1 year'");
 //   return c.body(null, 204);

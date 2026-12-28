@@ -80,11 +80,23 @@ class Manifest:
     schedules: list[str] = field(default_factory=list)
 
 
+class _TextLoader(yaml.SafeLoader):
+    """Keeps every value as the text it was written as, which is how the server reads names. YAML 1.1
+    takes a name such as "off" for false."""
+
+
+_TextLoader.yaml_implicit_resolvers = {
+    first: [(tag, pattern) for tag, pattern in resolvers if tag == "tag:yaml.org,2002:merge"]
+    for first, resolvers in yaml.SafeLoader.yaml_implicit_resolvers.items()
+}
+
+
 def read_manifest(root: Path) -> Manifest:
     """The parts of the manifest a local run needs. Raises DevError when it can't be read; the
     server's checks on push are the complete ones."""
     try:
-        data = yaml.safe_load((root / MANIFEST_FILE).read_text(encoding="utf-8")) or {}
+        text = (root / MANIFEST_FILE).read_text(encoding="utf-8")
+        data = yaml.load(text, Loader=_TextLoader) or {}  # nosec B506 - it is a SafeLoader
     except (OSError, UnicodeDecodeError, yaml.YAMLError) as exc:
         raise DevError(f"Could not read {MANIFEST_FILE}: {exc}") from exc
     try:
