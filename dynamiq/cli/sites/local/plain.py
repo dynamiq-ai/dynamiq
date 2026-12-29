@@ -9,6 +9,7 @@ runs with the rights of the person and reaches the internet. Only its environmen
 import hashlib
 import json
 import os
+import re
 import secrets
 import shutil
 import signal
@@ -28,14 +29,16 @@ import requests
 from dynamiq.cli.sites.link import MANIFEST_FILE
 from dynamiq.cli.sites.local import (
     AUDIENCE,
-    DATABASE_MARK,
     BaseRun,
     DevError,
     Manifest,
     ask_edge,
     migration_script,
     plan_migrations,
+    read_manifest,
+    snapshot,
 )
+from dynamiq.cli.sites.source import SourceError
 
 LOCALHOST = "127.0.0.1"
 DATABASE_ENV = "DYNAMIQ_SITE_DEV_DATABASE"
@@ -45,28 +48,36 @@ POSTGRES_VERSION = 18
 
 STOP_SECONDS = 5
 
+# What the comment on the schema "dynamiq" starts with. The folder of the site follows.
+_MARK = "dynamiq site dev: "
+
 # The only variables of this computer that the site gets. Live it has none of them, and the rest may
 # hold keys and tokens.
 _KEPT_ENV = ("PATH", "HOME", "USER", "LOGNAME", "SHELL", "TERM", "TMPDIR", "LANG", "LC_ALL", "LC_CTYPE")
 
-_STATE_SQL = r"""
+# How long an SQL statement waits for another one that holds its table, such as one of the site.
+_LOCK_TIMEOUT = "10s"
+
+_SCRIPT = "script.sql"
+
+# Whether the database has anything that a reset would drop.
+_IN_USE = r"""
+EXISTS (
+  SELECT FROM pg_namespace
+  WHERE nspname NOT IN ('public', 'information_schema') AND nspname NOT LIKE 'pg\_%'
+) OR EXISTS (
+  SELECT FROM pg_depend WHERE refclassid = 'pg_namespace'::regclass AND refobjid = to_regnamespace('public')
+)"""
+
+_STATE_SQL = f"""
 SELECT current_database(), current_setting('server_version_num')::int / 10000,
-  coalesce(obj_description(to_regnamespace('dynamiq'), 'pg_namespace'), ''),
+  (SELECT rolsuper OR rolcreaterole FROM pg_roles WHERE rolname = current_user),
+  {_IN_USE},
   to_regclass('dynamiq.migration') IS NOT NULL,
-  to_regnamespace('dynamiq') IS NOT NULL OR EXISTS (
-    SELECT FROM (
-      SELECT oid, relnamespace AS namespace FROM pg_class UNION ALL SELECT oid, pronamespace FROM pg_proc
-    ) o
-    JOIN pg_namespace n ON n.oid = o.namespace
-    WHERE n.nspname <> 'information_schema' AND n.nspname NOT LIKE 'pg\_%'
-      AND NOT EXISTS (SELECT FROM pg_depend d WHERE d.objid = o.oid AND d.deptype = 'e')
-  );
-"""
+  coalesce(obj_description(to_regnamespace('dynamiq'), 'pg_namespace'), '');
+"""  # nosec B608
 
 _RESET_SQL = r"""
-BEGIN;
-SET LOCAL client_min_messages = warning;
-SET LOCAL lock_timeout = '10s';
 DO $$
 DECLARE s text;
 BEGIN
@@ -77,17 +88,21 @@ BEGIN
 END $$;
 CREATE SCHEMA public;
 GRANT USAGE ON SCHEMA public TO PUBLIC;
-COMMIT;
 """
 
 
-class Database:
-    """The Postgres database given for the site, reached as its owner through psql.
+class DatabaseError(DevError):
+    """The database given can't be used, which no change of the site's files mends."""
 
-    It must be there for site dev alone: one with anything in it that site dev did not make is refused.
+
+class Database:
+    """The Postgres database given for the site, reached through psql.
+
+    It must be there for this site's runs alone. They mark it as theirs, and one that holds anything
+    without that mark is refused, in the same transaction that would change it.
     """
 
-    def __init__(self, url: str) -> None:
+    def __init__(self, url: str, root: Path) -> None:
         try:
             parts = urlsplit(url)
             valid = parts.scheme in ("postgres", "postgresql") and parts.path.strip("/") != ""
@@ -99,79 +114,144 @@ class Database:
         if self._psql is None:
             raise DevError("--no-docker needs psql, the command line of Postgres, to run the site's SQL files.")
 
-        user, _, self._address = parts.netloc.rpartition("@")
+        user, _, address = parts.netloc.rpartition("@")
         name, _, password = user.partition(":")
-        self._parts = parts
+        self._address = f"{address}{parts.path}" + (f"?{parts.query}" if parts.query else "")
         # Every process of this computer can see the arguments of psql, so the password stays out.
-        self._url = _with_login(parts, self._address, name)
+        self._url = f"postgresql://{name}@{self._address}" if name else f"postgresql://{self._address}"
         self._password = unquote(password)
+        self._login_password = secrets.token_hex(16)
+        self._mark = _MARK + str(root.resolve())
+        self.opened = False
         self.version = 0
         self.login = ""
-        self._login_password = secrets.token_hex(16)
 
     def open(self, reset: bool) -> None:
-        """Checks that the database is fit for site dev, and empties it first when asked to. Raises
-        DevError when it holds something else."""
-        name, version, mark, _, used = self._state()
-        if used == "t" and mark != DATABASE_MARK:
-            raise DevError(
-                f'The database "{name}" holds something that `dynamiq site dev` did not make. '
-                "Give it an empty database that is used for nothing else."
+        """Checks that the database is fit for the site, and empties it when asked to. Raises
+        DatabaseError when it isn't."""
+        name, version, can_make_logins, in_use, _, mark = self._state()
+        if in_use == "t" and mark != self._mark:
+            owner = f"belongs to the site in {mark.removeprefix(_MARK)}" if mark.startswith(_MARK) else "is in use"
+            raise DatabaseError(
+                f'The database "{name}" {owner}. Give this site an empty database of its own, for example one made '
+                "with `createdb`."
             )
-        if used == "t" and reset:
-            self._run(_RESET_SQL)
-        self.version = int(version)
+        if can_make_logins != "t":
+            raise DatabaseError(
+                "--database needs a login that may make others, such as postgres, since the site gets one of its own."
+            )
+        if in_use == "t" and reset:
+            with tempfile.TemporaryDirectory(prefix="dynamiq-site-dev-") as folder:
+                self._transact("BEGIN;" + self._claim() + _RESET_SQL, Path(folder))
         # Logins belong to the whole server, so another site's database there needs another one.
         self.login = "site_dev_" + hashlib.sha256(name.encode()).hexdigest()[:10]
+        self.version = int(version)
+        self.opened = True
 
     def site_url(self) -> str:
         """The address for the site, whose login can't change tables."""
-        return _with_login(self._parts, self._address, f"{self.login}:{self._login_password}")
+        return f"postgresql://{self.login}:{self._login_password}@{self._address}"
 
     def migrate(self, root: Path, folder: str) -> list[str]:
         """Runs the SQL files not run yet, all or none, and returns their names."""
         pending = plan_migrations(root, folder, self._applied())
         with tempfile.TemporaryDirectory(prefix="dynamiq-site-dev-") as copies:
             for m in pending:
-                content = (root / folder / m.name).read_bytes()
+                try:
+                    content = (root / folder / m.name).read_bytes()
+                except OSError as exc:
+                    raise DevError(f'Could not read "{m.name}": {exc.strerror}.') from exc
                 if hashlib.sha256(content).hexdigest() != m.checksum:
                     raise DevError(f'"{m.name}" changed while it was read. Save it again.')
                 (Path(copies) / m.name).write_bytes(content)
+            script = migration_script(".", pending, self.login, self._login_password, first=self._claim())
             try:
-                self._run(migration_script(".", pending, self.login, self._login_password), folder=copies)
+                self._transact(script.removesuffix("COMMIT;\n"), Path(copies))
             except DevError as exc:
-                error = str(exc).replace("psql:./", "")
-                raise DevError(f"The SQL files did not run, and nothing changed:\n{error}") from exc
+                raise DevError(f"The SQL files did not run, and nothing changed:\n{exc}") from exc
         return [m.name for m in pending]
+
+    def _claim(self) -> str:
+        """SQL that marks an empty database as this site's, and fails for one that is neither empty
+        nor marked. Another run waits until the transaction ended."""
+        mark = self._mark.replace("'", "''")
+        return f"""
+SET LOCAL client_min_messages = warning;
+SET LOCAL lock_timeout = '{_LOCK_TIMEOUT}';
+DO $claim$
+BEGIN
+  PERFORM pg_advisory_xact_lock(hashtext('dynamiq site dev'));
+  IF obj_description(to_regnamespace('dynamiq'), 'pg_namespace') = '{mark}' THEN
+    RETURN;
+  ELSIF {_IN_USE} THEN
+    RAISE EXCEPTION 'The database holds something that no run of this site made.';
+  END IF;
+  CREATE SCHEMA dynamiq;
+  COMMENT ON SCHEMA dynamiq IS '{mark}';
+END $claim$;
+"""  # nosec B608
 
     def _applied(self) -> dict[str, str]:
         *_, migrated, _ = self._state()
         if migrated != "t":
             return {}
-        rows = self._run("SELECT name, checksum FROM dynamiq.migration;").splitlines()
+        rows = self._query("SELECT name, checksum FROM dynamiq.migration;").splitlines()
         return dict(row.split("\t") for row in rows)
 
     def _state(self) -> list[str]:
-        return self._run(_STATE_SQL).rstrip("\n").split("\t")
+        try:
+            return self._query(_STATE_SQL).rstrip("\n").split("\t")
+        except DevError as exc:
+            raise DatabaseError(f"The database can't be reached: {exc}") from exc
 
-    def _run(self, script: str, folder: str | None = None) -> str:
-        env = {**os.environ, "PGCONNECT_TIMEOUT": "10"}
-        if self._password:
-            env["PGPASSWORD"] = self._password
-        result = subprocess.run(  # nosec B603
-            [self._psql, "-X", "-w", "-qtA", "-F", "\t", "-v", "ON_ERROR_STOP=1", "-d", self._url],
-            input=script.encode(),
-            capture_output=True,
-            env=env,
-            cwd=folder,
-        )
+    def _query(self, sql: str) -> str:
+        result = subprocess.run(self._command(), input=sql.encode(), capture_output=True, env=self._env())  # nosec B603
         if result.returncode != 0:
-            raise DevError(result.stderr.decode(errors="replace").strip() or "psql failed")
+            raise DevError(_reason(result.stderr))
         return result.stdout.decode(errors="replace")
 
+    def _transact(self, script: str, folder: Path) -> None:
+        """Runs the script in `folder`, which starts a transaction, and commits. When this process is
+        killed before the end, psql finds its input closed, and nothing stays."""
+        (folder / _SCRIPT).write_text(script, encoding="utf-8")
+        done = secrets.token_hex(16)
+        errors = b""
+        process = subprocess.Popen(  # nosec B603
+            self._command(),
+            stdin=subprocess.PIPE,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            env=self._env(),
+            cwd=folder,
+        )
+        try:
+            with suppress(BrokenPipeError):  # Its error output says why it ended.
+                # \warn writes to the error output, and only once the script succeeded.
+                process.stdin.write(f"\\i ./{_SCRIPT}\n\\warn {done}\n".encode())
+                process.stdin.flush()
+            for line in process.stderr:
+                if line.strip() == done.encode():
+                    process.stdin.write(b"COMMIT;\n")
+                    process.stdin.close()
+                else:
+                    errors += line
+            if process.wait() != 0:
+                raise DevError(_reason(errors))
+        finally:
+            process.kill()
+            process.wait()
 
-def _with_login(parts, address: str, login: str) -> str:
-    return parts._replace(netloc=f"{login}@{address}" if login else address).geturl()
+    def _command(self) -> list[str]:
+        return [self._psql, "-X", "-w", "-qtA", "-F", "\t", "-v", "ON_ERROR_STOP=1", "-d", self._url]
+
+    def _env(self) -> dict[str, str]:
+        return {**os.environ, "PGCONNECT_TIMEOUT": "10", **({"PGPASSWORD": self._password} if self._password else {})}
+
+
+def _reason(errors: bytes) -> str:
+    """What psql says went wrong, without the paths of temporary copies."""
+    text = re.sub(rf"^psql:(\./)?({_SCRIPT}:\d+: )?", "", errors.decode(errors="replace"), flags=re.MULTILINE)
+    return text.strip() or "psql failed"
 
 
 @dataclass
@@ -182,6 +262,9 @@ class PlainRun(BaseRun):
     public_url: str | None = None
     database_url: str | None = None
 
+    # Whether to empty the database first, once the manifest asks for one.
+    reset: bool = False
+
     def __post_init__(self) -> None:
         if os.name == "nt":
             raise DevError("--no-docker works on Linux and macOS only. Run `dynamiq site dev` without it.")
@@ -190,10 +273,15 @@ class PlainRun(BaseRun):
         self._node = _program("node")
         self._npm = _program("npm")
         self._check_package()
-        self.database = Database(self.database_url) if self.database_url else None
+        self.database = Database(self.database_url, self.root) if self.database_url else None
         super().__post_init__()
+        self._sql_folder: str | None = None
         self.edge: subprocess.Popen | None = None
         self.site: subprocess.Popen | None = None
+
+    def first_manifest(self) -> Manifest:
+        # The first update reads the real one, whose mistakes can be mended while the edge runs.
+        return Manifest(health="/", migrations=None)
 
     @property
     def url(self) -> str:
@@ -221,11 +309,8 @@ class PlainRun(BaseRun):
         if not any((folder / "node_modules").is_dir() for folder in (self.root, *self.root.parents)):
             raise DevError("The site's packages are not installed. Run `npm install` and try again.")
 
-    def start(self, reset: bool) -> None:
-        """Opens the database and starts the edge. The site itself starts with the first update."""
-        self._check_database(self.manifest)
-        if self.database is not None:
-            self.database.open(reset)
+    def start(self) -> None:
+        """Starts the edge. The site itself starts with the first update."""
         if not _is_free(self.host, self.port):
             raise DevError(f"Port {self.port} is in use. Choose another one with --port.")
         self.site_port, self.gateway_port = _free_ports(2)
@@ -236,8 +321,10 @@ class PlainRun(BaseRun):
     def update(self, manifest: Manifest) -> list[str]:
         """Runs the new SQL files, tells the edge about the manifest and starts the site unless it runs
         already, then returns the names of the files. The site picks up its own code by itself."""
-        self._check_database(manifest)
-        ran = self.database.migrate(self.root, manifest.migrations) if manifest.migrations is not None else []
+        ran = []
+        if manifest.migrations is not None:
+            self._open_database()
+            ran = self.database.migrate(self.root, manifest.migrations)
         same_env = (manifest.migrations is None) == (self.manifest.migrations is None)
         self.manifest = manifest
         if not (same_env and self.running(self.site)):
@@ -246,12 +333,14 @@ class PlainRun(BaseRun):
         self.write_config()
         return ran
 
-    def _check_database(self, manifest: Manifest) -> None:
-        if manifest.migrations is not None and self.database is None:
-            raise DevError(
+    def _open_database(self) -> None:
+        if self.database is None:
+            raise DatabaseError(
                 f"{MANIFEST_FILE} has a database, so --no-docker needs one: an empty Postgres {POSTGRES_VERSION} "
                 f"database that is used for nothing else. Give its address with --database or in {DATABASE_ENV}."
             )
+        if not self.database.opened:
+            self.database.open(self.reset)
 
     def edge_config(self) -> dict[str, Any]:
         return {**super().edge_config(), "site_group": self.site.pid if self.site else None}
@@ -307,10 +396,19 @@ class PlainRun(BaseRun):
                 state[str(path)] = (found.st_mtime_ns, found.st_size)
         return state
 
+    def code_snapshot(self) -> dict[str, float]:
+        """The state of all code, to notice a change of what a site that has ended starts from."""
+        try:
+            return snapshot(self.root)
+        except SourceError:
+            return {}
+
     def _watched(self) -> Iterator[Path]:
+        with suppress(DevError):  # A manifest that is being written keeps the folder it had.
+            self._sql_folder = read_manifest(self.root).migrations
         yield self.root / MANIFEST_FILE
-        if self.manifest.migrations is not None:
-            yield from (self.root / self.manifest.migrations).rglob("*.sql")
+        if self._sql_folder is not None:
+            yield from (self.root / self._sql_folder).rglob("*.sql")
 
     def stop(self) -> None:
         stop_group(self.site)

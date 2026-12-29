@@ -311,8 +311,8 @@ def site_guide():
     "--database",
     envvar=plain.DATABASE_ENV,
     metavar="URL",
-    help="With --no-docker: an empty Postgres database, used for nothing else, as its owner. Can also be given in "
-    f"{plain.DATABASE_ENV}.",
+    help="With --no-docker: an empty Postgres database, used for nothing else, with a login such as postgres that may "
+    f"make others. Can also be given in {plain.DATABASE_ENV}.",
 )
 @click.option("--host", default=None, help="With --no-docker: the address to listen on.  [default: 127.0.0.1]")
 @click.option(
@@ -354,7 +354,9 @@ def dev_site(
             "failures": local.parse_failures(failures),
         }
         if no_docker:
-            run = plain.PlainRun(**shared, host=host or plain.LOCALHOST, public_url=url, database_url=database)
+            run = plain.PlainRun(
+                **shared, host=host or plain.LOCALHOST, public_url=url, database_url=database, reset=reset
+            )
         else:
             run = local.Run(**shared)
         run.lock()
@@ -368,7 +370,7 @@ def dev_site(
     streams: list = []
     try:
         if no_docker:
-            _run_plainly(run, reset)
+            _run_plainly(run)
         else:
             _run_in_docker(run, streams, reset, watch)
     except KeyboardInterrupt:
@@ -413,42 +415,65 @@ def _run_in_docker(run: local.Run, streams: list, reset: bool, watch: bool) -> N
             raise click.ClickException("The site stopped. Its output above says why.")
 
 
-def _run_plainly(run: plain.PlainRun, reset: bool) -> None:
+def _run_plainly(run: plain.PlainRun) -> None:
     """Keeps the site running until it is stopped. A mistake in the code, in an SQL file or in the
     manifest is only shown: whoever works on the site mends it while this goes on."""
-    known = seen = run.snapshot()
-    run.start(reset)
+    run.start()
     _follow(run.edge, "dynamiq")
-    if run.manifest.migrations is not None and run.database.version != plain.POSTGRES_VERSION:
+    settings = _Watch(run.snapshot)
+    code = None
+    try:
+        _update_plainly(run)
+    except plain.DatabaseError:
+        raise
+    except local.DevError as exc:
+        _say(f"{exc}\nWaiting for the next change.")
+    if run.database and run.database.opened and run.database.version != plain.POSTGRES_VERSION:
         _say(f"This is Postgres {run.database.version}, and a live site has Postgres {plain.POSTGRES_VERSION}.")
-    _try_plainly(run)
     _say_where(run)
     while True:
         time.sleep(1)
         if not run.running(run.edge):
             raise click.ClickException("The edge stopped. Its output above says why.")
-        if run.site is not None and not run.running(run.site):
-            raise click.ClickException("The site stopped. Its output above says why.")
-        now = run.snapshot()
-        if now != seen:
-            seen = now  # Somebody may still be writing it, and an SQL file runs only once.
-        elif now != known:
-            known = now
-            _say(f"\n{MANIFEST_FILE} or an SQL file changed")
-            _try_plainly(run)
+        if run.running(run.site):
+            code = None
+        elif run.site is not None and code is None:
+            _say("The site stopped. Its output above says why. It starts again when a file changes.")
+            code = _Watch(run.code_snapshot)
+        if settings.changed() or (code and code.changed()):
+            _say("\nA file changed")
+            try:
+                _update_plainly(run)
+            except local.DevError as exc:
+                _say(f"{exc}\nWaiting for the next change.")
 
 
-def _try_plainly(run: plain.PlainRun) -> None:
+class _Watch:
+    """Notices a change of files once it has settled: an SQL file that somebody is still writing must
+    not run, as it runs only once."""
+
+    def __init__(self, take: Callable[[], dict]) -> None:
+        self._take = take
+        self._known = self._seen = take()
+
+    def changed(self) -> bool:
+        now = self._take()
+        if now != self._seen:
+            self._seen = now
+            return False
+        if now == self._known:
+            return False
+        self._known = now
+        return True
+
+
+def _update_plainly(run: plain.PlainRun) -> None:
     before = run.site
-    try:
-        for name in run.update(local.read_manifest(run.root)):
-            _say(f"Ran {name}")
-        if run.site is not before:
-            _follow(run.site, "site")
-        _wait_until_healthy(run, seconds=60)
-    except local.DevError as exc:
-        _say(str(exc))
-        _say("Waiting for the next change.")
+    for name in run.update(local.read_manifest(run.root)):
+        _say(f"Ran {name}")
+    if run.site is not before:
+        _follow(run.site, "site")
+    _wait_until_healthy(run, seconds=20)
 
 
 def _say_where(run: local.BaseRun) -> None:
@@ -495,7 +520,9 @@ def _follow(process: subprocess.Popen, label: str) -> subprocess.Popen:
 
     def pump():
         for line in process.stdout:
-            click.echo(f"{label} | {line.rstrip()}")
+            # Read on when nobody reads the output any more, or the process would wait for it forever.
+            with contextlib.suppress(OSError):
+                click.echo(f"{label} | {line.rstrip()}")
 
     threading.Thread(target=pump, daemon=True).start()
     return process

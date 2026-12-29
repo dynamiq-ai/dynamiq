@@ -18,6 +18,10 @@ class Statement:
     def starts(self, *words: str) -> bool:
         return self.words[: len(words)] == list(words)
 
+    def makes_function(self) -> bool:
+        words = self.words[3:4] if self.starts("CREATE", "OR", "REPLACE") else self.words[1:2]
+        return self.starts("CREATE") and words in (["FUNCTION"], ["PROCEDURE"])
+
 
 def problems(sql: str) -> list[tuple[int, str]]:
     """The line and the reason of every statement that cannot run in the shared transaction."""
@@ -34,7 +38,7 @@ def _refusal(s: Statement) -> str:
     if s.meta:
         return '"\\" commands work only in psql'
     if s.unclosed:
-        return "a quote or a comment is not closed"
+        return "a quote, a comment or the BEGIN of a function is not closed"
     if s.starts("BEGIN") or s.starts("START", "TRANSACTION"):
         return f"remove {w[0]}, Dynamiq starts the transaction"
     if any(s.starts(*x) for x in (("COMMIT",), ("END",), ("ROLLBACK",), ("ABORT",), ("PREPARE", "TRANSACTION"))):
@@ -87,7 +91,7 @@ class _Lexer:
         self.started = False
         self.parens = 0
         # How many END are missing in a function body of the form BEGIN ATOMIC ... END, whose
-        # semicolons do not end the statement.
+        # semicolons do not end the statement. Counted as psql does, which sends the statements.
         self.body = 0
 
     def run(self) -> list[Statement]:
@@ -121,6 +125,7 @@ class _Lexer:
                 self.word()
             else:
                 self.sign(c)
+        self.current.unclosed = self.current.unclosed or self.body > 0
         self.end()
         return self.statements
 
@@ -142,13 +147,13 @@ class _Lexer:
         word = self.sql[self.pos : self.pos + n].upper()
         self.skip(n)
         if self.body > 0:
-            if word == "CASE":
+            if self.parens == 0 and word in ("BEGIN", "CASE"):
                 self.body += 1
-            elif word == "END":
+            elif self.parens == 0 and word == "END":
                 self.body -= 1
             return
         self.add(word)
-        if word == "ATOMIC" and self.current.starts("CREATE") and self.parens == 0:
+        if word == "BEGIN" and self.parens == 0 and self.current.makes_function():
             self.body = 1
 
     def add(self, word: str) -> None:

@@ -48,15 +48,13 @@ RUN_TIMEOUT_SECONDS = 330
 # Where a run says how `run-schedule --local` reaches it, for as long as it goes on.
 RUN_FILE = "dev.json"
 
-# Tells a database of site dev from any other, which it must not touch.
-DATABASE_MARK = "dynamiq site dev"
-
 AUDIENCE = "local"
 DATABASE = "site"
 OWNER_PASSWORD = "owner"  # nosec B105 - the database is reachable only on the run's own network
 SITE_LOGIN = "site"
 SITE_PASSWORD = "site"  # nosec B105
 
+_HEALTH_PATH = re.compile(r"/(?!/)[^?#\s\\]*")
 _MIGRATION_NAME = re.compile(r"^([0-9]{1,20})[_-][A-Za-z0-9._-]{1,150}\.sql$")
 
 
@@ -128,7 +126,7 @@ def read_manifest(root: Path) -> Manifest:
     for name, connector in connectors.items():
         if connector["account_owner"] not in ("site", "visitor"):
             raise DevError(f'"account_owner" of the connector "{name}" in {MANIFEST_FILE} must be "site" or "visitor".')
-    if not isinstance(health, str) or not health.startswith("/"):
+    if not isinstance(health, str) or not _HEALTH_PATH.fullmatch(health):
         raise DevError(f'{MANIFEST_FILE} needs "runtime.health", a path such as "/healthz".')
     if migrations is not None and not isinstance(migrations, str):
         raise DevError(f'"database.migrations" in {MANIFEST_FILE} must be the name of a folder.')
@@ -168,7 +166,10 @@ def plan_migrations(root: Path, folder: str, applied: dict[str, str]) -> list[Mi
         if number in numbers:
             raise DevError(f'"{numbers[number]}" and "{name}" have the same number.')
         numbers[number] = name
-        content = path.read_bytes()
+        try:
+            content = path.read_bytes()
+        except OSError as exc:
+            raise DevError(f'Could not read "{name}": {exc.strerror}.') from exc
         try:
             text = content.decode("utf-8")
         except UnicodeDecodeError:
@@ -202,19 +203,20 @@ def plan_migrations(root: Path, folder: str, applied: dict[str, str]) -> list[Mi
 
 
 def migration_script(
-    folder: str, pending: list[Migration], login: str = SITE_LOGIN, password: str = SITE_PASSWORD
+    folder: str, pending: list[Migration], login: str = SITE_LOGIN, password: str = SITE_PASSWORD, first: str = ""
 ) -> str:
     """The psql script that runs the files in one transaction and records them, as a publish does,
-    and gives the site's login its rights. Names are safe to quote as they match the pattern of file
-    names; the folder, the login and the password must be safe as they are."""
+    and gives the site's login its rights. `first` is SQL to run before them in the same transaction.
+    Names are safe to quote as they match the pattern of file names; the folder, the login and the
+    password must be safe as they are."""
     lines = [
         "\\set ON_ERROR_STOP on",
         "SET client_min_messages = warning;",
         "BEGIN;",
+        first,
         "CREATE SCHEMA IF NOT EXISTS dynamiq;",
         "CREATE TABLE IF NOT EXISTS dynamiq.migration "
         "(name text PRIMARY KEY, checksum text NOT NULL, applied_at timestamptz NOT NULL);",
-        f"COMMENT ON SCHEMA dynamiq IS '{DATABASE_MARK}';",
     ]
     for m in pending:
         lines.append(f"\\i {folder}/{m.name}")
@@ -313,10 +315,13 @@ class BaseRun:
     run_key: str = field(default_factory=lambda: secrets.token_urlsafe(24))
 
     def __post_init__(self) -> None:
-        self.manifest = read_manifest(self.root)
+        self.manifest = self.first_manifest()
         self.prefix = container_prefix(self.root)
         self.config_dir = Path(tempfile.mkdtemp(prefix="dynamiq-site-dev-"))
         self._lock: Any = None
+
+    def first_manifest(self) -> Manifest:
+        return read_manifest(self.root)
 
     @property
     def url(self) -> str:

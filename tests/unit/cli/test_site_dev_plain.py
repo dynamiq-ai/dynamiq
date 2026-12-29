@@ -1,17 +1,21 @@
+import hashlib
 import json
 import os
+import re
 import shutil
+import subprocess
+import sys
 import time
-from types import SimpleNamespace
+from pathlib import Path
 
 import pytest
 import requests
 from click.testing import CliRunner
 
-from dynamiq.cli.commands.site import site
+from dynamiq.cli.commands.site import _Watch, site
 from dynamiq.cli.sites import local
 from dynamiq.cli.sites.local import DevError, Visitor, plain
-from dynamiq.cli.sites.local.plain import Database, PlainRun
+from dynamiq.cli.sites.local.plain import Database, DatabaseError, PlainRun
 
 URL = "postgres://owner:p%40ss@db.example.com:5433/site_dev?sslmode=require"
 
@@ -55,112 +59,213 @@ def programs(monkeypatch):
     monkeypatch.setattr(shutil, "which", lambda name: f"/bin/{name}")
 
 
-class Psql:
-    """Stands in for psql: gives the state of a database and keeps what it was asked to run."""
+def test_the_password_of_the_database_stays_out_of_the_arguments(programs, tmp_path):
+    database = Database(URL, tmp_path)
 
-    def __init__(self, monkeypatch, mark="", used="f", migrated="f", rows=""):
-        self.state = f"site_dev\t18\t{mark}\t{migrated}\t{used}\n"
-        self.rows = rows
-        self.calls = []
-        self.scripts = []
-        monkeypatch.setattr(plain, "subprocess", SimpleNamespace(run=self.run))
-
-    def run(self, command, input, env, cwd, **_):
-        script = input.decode()
-        self.calls.append((command, env))
-        if script == plain._STATE_SQL:
-            out = self.state
-        elif script.startswith("SELECT name, checksum"):
-            out = self.rows
-        else:
-            self.scripts.append(script)
-            out = ""
-        return SimpleNamespace(returncode=0, stdout=out.encode(), stderr=b"")
+    assert database._command()[-1] == "postgresql://owner@db.example.com:5433/site_dev?sslmode=require"
+    assert database._env()["PGPASSWORD"] == "p@ss"
 
 
-def test_the_password_of_the_database_stays_out_of_the_arguments(programs, monkeypatch):
-    psql = Psql(monkeypatch)
+@pytest.mark.parametrize(
+    ("url", "address"),
+    [
+        (URL, "@db.example.com:5433/site_dev?sslmode=require"),
+        ("postgres:///site_dev", "@/site_dev"),
+        ("postgresql:///site_dev?host=/tmp", "@/site_dev?host=/tmp"),
+    ],
+)
+def test_the_site_gets_a_login_of_its_own(programs, tmp_path, url, address):
+    database = Database(url, tmp_path)
+    database.login = "site_dev_1"
 
-    Database(URL).open(reset=False)
-
-    command, env = psql.calls[0]
-    assert command[-1] == "postgres://owner@db.example.com:5433/site_dev?sslmode=require"
-    assert env["PGPASSWORD"] == "p@ss"
-
-
-def test_the_site_gets_a_login_of_its_own(programs, monkeypatch):
-    Psql(monkeypatch)
-    database = Database(URL)
-
-    database.open(reset=False)
-
-    url = database.site_url()
-    assert url.startswith(f"postgres://{database.login}:")
-    assert url.endswith("@db.example.com:5433/site_dev?sslmode=require")
-    assert "owner" not in url and "p%40ss" not in url
-
-
-@pytest.mark.parametrize("reset", [True, False])
-def test_a_database_with_something_else_in_it_is_refused(programs, monkeypatch, reset):
-    psql = Psql(monkeypatch, used="t")
-
-    with pytest.raises(DevError, match="did not make"):
-        Database(URL).open(reset=reset)
-
-    assert psql.scripts == []
-
-
-@pytest.mark.parametrize(("reset", "scripts"), [(True, [plain._RESET_SQL]), (False, [])])
-def test_only_a_reset_empties_the_database(programs, monkeypatch, reset, scripts):
-    psql = Psql(monkeypatch, mark=local.DATABASE_MARK, used="t", migrated="t")
-
-    Database(URL).open(reset=reset)
-
-    assert psql.scripts == scripts
+    assert database.site_url() == f"postgresql://site_dev_1:{database._login_password}{address}"
 
 
 @pytest.mark.parametrize("url", ["dbname=site", "postgres://localhost", "mysql://localhost/site", "postgres://[a/b"])
-def test_the_address_of_the_database_is_checked(programs, url):
+def test_the_address_of_the_database_is_checked(programs, tmp_path, url):
     with pytest.raises(DevError, match="--database takes an address"):
-        Database(url)
+        Database(url, tmp_path)
 
 
-def test_migrate_runs_only_new_files_and_marks_the_database(folder, programs, monkeypatch):
-    with_database(folder)
-    (folder / "migrations" / "0001_a.sql").write_text("SELECT 1;")
-    (folder / "migrations" / "0002_b.sql").write_text("SELECT 2;")
-    checksum = "17db4fd369edb9244b9f91d9aeed145c3d04ad8ba6e95d06247f07a63527d11a"
-    psql = Psql(monkeypatch, mark=local.DATABASE_MARK, used="t", migrated="t", rows=f"0001_a.sql\t{checksum}\n")
-    database = Database(URL)
-    database.open(reset=False)
+def postgres_programs():
+    """The folder with the newest Postgres of this computer, or None."""
+    found = shutil.which("initdb")
+    if found:
+        return Path(found).resolve().parent
+    folders = [*Path("/usr/lib/postgresql").glob("*/bin"), *Path("/opt/homebrew/opt").glob("postgresql@*/bin")]
+    return max((f for f in folders if (f / "initdb").exists()), default=None, key=lambda f: re.findall(r"\d+", str(f)))
 
-    assert database.migrate(folder, "migrations") == ["0002_b.sql"]
 
-    assert "\\i ./0002_b.sql" in psql.scripts[0]
-    assert "0001_a.sql" not in psql.scripts[0]
-    assert f"COMMENT ON SCHEMA dynamiq IS '{local.DATABASE_MARK}'" in psql.scripts[0]
-    assert f"CREATE ROLE {database.login} LOGIN" in psql.scripts[0]
+@pytest.fixture(scope="session")
+def server(tmp_path_factory):
+    programs = postgres_programs()
+    if programs is None or os.geteuid() == 0:
+        pytest.skip("Needs a Postgres installation, and a user other than root.")
+    data = tmp_path_factory.mktemp("postgres")
+    subprocess.run([programs / "initdb", "-D", data, "-A", "trust", "-U", "postgres", "--no-sync"], check=True)
+    port = plain._free_ports(1)[0]
+    options = f"-p {port} -c listen_addresses=127.0.0.1 -c unix_socket_directories='' -c fsync=off"
+    control = [programs / "pg_ctl", "-D", data, "-w"]
+    subprocess.run([*control, "-l", data / "log", "-o", options, "start"], check=True)
+    yield f"postgres://postgres@127.0.0.1:{port}"
+    subprocess.run([*control, "-m", "immediate", "stop"], check=True)
+
+
+@pytest.fixture
+def database_url(server, request):
+    name = "t" + hashlib.sha256(request.node.name.encode()).hexdigest()[:12]
+    sql(f"{server}/postgres", f'CREATE DATABASE "{name}"')
+    return f"{server}/{name}"
+
+
+def sql(url, statement):
+    command = ["psql", "-X", "-qtA", "-v", "ON_ERROR_STOP=1", "-d", url, "-c", statement]
+    return subprocess.run(command, check=True, capture_output=True, text=True).stdout.strip()
+
+
+def opened(url, root, reset=False):
+    database = Database(url, root)
+    database.open(reset=reset)
+    return database
+
+
+def write_sql(folder, name, text):
+    (folder / "migrations").mkdir(exist_ok=True)
+    (folder / "migrations" / name).write_text(text)
+
+
+def test_migrate_runs_each_file_once_and_gives_the_site_its_rights(folder, database_url):
+    write_sql(folder, "0001_a.sql", "CREATE TABLE a (id int);")
+    database = opened(database_url, folder)
+
+    assert database.migrate(folder, "migrations") == ["0001_a.sql"]
+    assert database.migrate(folder, "migrations") == []
+
+    sql(database.site_url(), "INSERT INTO a VALUES (1)")
+    with pytest.raises(subprocess.CalledProcessError):
+        sql(database.site_url(), "CREATE TABLE b (id int)")
+
+
+def test_a_failed_file_leaves_nothing(folder, database_url):
+    write_sql(folder, "0001_a.sql", "CREATE TABLE a (id int);")
+    write_sql(folder, "0002_b.sql", "SELECT 1/0;")
+    database = opened(database_url, folder)
+
+    with pytest.raises(DevError, match=r"nothing changed:\n0002_b.sql:1: ERROR:  division by zero"):
+        database.migrate(folder, "migrations")
+
+    assert sql(database_url, "SELECT to_regclass('a') IS NULL AND to_regnamespace('dynamiq') IS NULL") == "t"
+
+
+@pytest.mark.parametrize("reset", [True, False])
+@pytest.mark.parametrize(
+    "made",
+    [
+        "CREATE TABLE precious (id int)",
+        "CREATE TYPE mood AS ENUM ('fine')",
+        "CREATE SCHEMA empty",
+        "CREATE SCHEMA dynamiq",
+        "CREATE FUNCTION f() RETURNS int LANGUAGE sql AS 'SELECT 1'",
+    ],
+)
+def test_a_database_with_something_else_in_it_is_refused(folder, database_url, made, reset):
+    sql(database_url, made)
+
+    with pytest.raises(DatabaseError, match="is in use"):
+        opened(database_url, folder, reset=reset)
+
+
+def test_what_somebody_makes_after_the_check_is_not_claimed(folder, database_url):
+    write_sql(folder, "0001_a.sql", "CREATE TABLE a (id int);")
+    database = opened(database_url, folder)
+    sql(database_url, "CREATE TABLE precious (id int)")
+
+    with pytest.raises(DevError, match="no run of this site made"):
+        database.migrate(folder, "migrations")
+
+    with pytest.raises(DatabaseError, match="is in use"):
+        opened(database_url, folder, reset=True)
+
+
+def test_a_reset_empties_the_database_of_this_site_only(folder, database_url):
+    write_sql(folder, "0001_a.sql", "CREATE TABLE a (id int);")
+    opened(database_url, folder).migrate(folder, "migrations")
+    other = folder / "it's another"
+    other.mkdir()
+
+    with pytest.raises(DatabaseError, match="belongs to the site in"):
+        opened(database_url, other, reset=True)
+    assert sql(database_url, "SELECT to_regclass('a') IS NOT NULL") == "t"
+
+    database = opened(database_url, folder, reset=True)
+    assert sql(database_url, "SELECT to_regclass('a') IS NULL") == "t"
+    assert database.migrate(folder, "migrations") == ["0001_a.sql"]
+
+
+def test_the_login_must_be_able_to_make_others(folder, server, database_url):
+    name = database_url.rpartition("/")[2]
+    sql(database_url, f'CREATE ROLE "{name}" LOGIN; ALTER DATABASE "{name}" OWNER TO "{name}"')
+
+    with pytest.raises(DatabaseError, match="may make others"):
+        opened(database_url.replace("postgres@", f"{name}@"), folder)
+
+
+def test_files_that_wait_when_the_cli_is_killed_do_not_run(folder, database_url):
+    write_sql(folder, "0001_a.sql", "CREATE TABLE a (id int);")
+    opened(database_url, folder).migrate(folder, "migrations")
+    write_sql(folder, "0002_b.sql", "ALTER TABLE a ADD COLUMN late int;")
+    holder = subprocess.Popen(["psql", "-X", "-q", "-d", database_url], stdin=subprocess.PIPE, text=True)
+    holder.stdin.write("BEGIN; LOCK TABLE a;\n")
+    holder.stdin.flush()
+    locks = "SELECT count(*) FROM pg_locks WHERE relation = to_regclass('a') AND "
+    assert eventually(lambda: sql(database_url, locks + "granted") == "1")
+    script = (
+        "import sys; from pathlib import Path; from dynamiq.cli.sites.local.plain import Database;"
+        "d = Database(sys.argv[1], Path(sys.argv[2])); d.open(False); d.migrate(Path(sys.argv[2]), 'migrations')"
+    )
+    cli = subprocess.Popen([sys.executable, "-c", script, database_url, str(folder)])
+    assert eventually(lambda: sql(database_url, locks + "NOT granted") == "1")
+
+    cli.kill()
+    cli.wait()
+    holder.communicate("COMMIT;\n")
+
+    others = "SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND pid <> pg_backend_pid()"
+    assert eventually(lambda: sql(database_url, others) == "0")
+    assert sql(database_url, "SELECT count(*) FROM information_schema.columns WHERE column_name = 'late'") == "0"
 
 
 def test_migrate_does_not_run_a_file_that_was_not_checked(folder, programs, monkeypatch):
-    with_database(folder)
-    (folder / "migrations" / "0001_a.sql").write_text("SELECT 1;")
-    psql = Psql(monkeypatch)
+    write_sql(folder, "0001_a.sql", "SELECT 1;")
+    monkeypatch.setattr(Database, "_applied", lambda _: {})
     monkeypatch.setattr(plain, "plan_migrations", lambda *_: [local.Migration("0001_a.sql", "of what it was before")])
 
     with pytest.raises(DevError, match="changed while it was read"):
-        Database(URL).migrate(folder, "migrations")
-
-    assert psql.scripts == []
+        Database(URL, folder).migrate(folder, "migrations")
 
 
 def test_a_site_with_a_database_needs_one(folder, programs):
-    with_database(folder)
     run = plain_run(folder)
 
-    with pytest.raises(DevError, match="--database or in DYNAMIQ_SITE_DEV_DATABASE"):
-        run.start(reset=False)
+    with pytest.raises(DatabaseError, match="--database or in DYNAMIQ_SITE_DEV_DATABASE"):
+        run.update(with_database(folder))
     run.stop()
+
+
+def test_a_database_that_the_site_does_not_use_stays_as_it_is(folder, programs, monkeypatch):
+    run = plain_run(folder, database_url=URL, reset=True)
+    monkeypatch.setattr(Database, "open", lambda *_: pytest.fail("opened the database"))
+    monkeypatch.setattr(run, "_start_site", lambda: None)
+
+    run.update(local.read_manifest(folder))
+    run.stop()
+
+
+def test_a_change_counts_once_it_has_settled():
+    states = iter([0, 1, 2, 2, 2])
+    watch = _Watch(lambda: next(states))
+
+    assert [watch.changed() for _ in range(4)] == [False, False, True, False]
 
 
 @pytest.mark.parametrize(
@@ -205,10 +310,11 @@ def test_the_options_of_a_plain_run_need_it(folder, monkeypatch):
 def test_a_snapshot_notices_the_manifest_and_the_sql_files_only(folder, programs):
     with_database(folder)
     run = plain_run(folder)
-    before = run.snapshot()
+    before, code = run.snapshot(), run.code_snapshot()
 
     (folder / "server.mjs").write_text("changed")
     assert run.snapshot() == before
+    assert run.code_snapshot() != code
 
     (folder / "migrations" / "0001_a.sql").write_text("SELECT 1;")
     after = run.snapshot()
@@ -228,8 +334,8 @@ needs_node = pytest.mark.skipif(
 def running(folder, monkeypatch):
     monkeypatch.setenv("SECRET_OF_THE_BUILDER", "x")
     run = plain_run(folder, public_url="https://8080-box.example.com/")
-    run.start(reset=False)
-    run.update(run.manifest)
+    run.start()
+    run.update(local.read_manifest(folder))
     assert eventually(run.healthy)
     yield run
     run.stop()
@@ -298,7 +404,11 @@ def test_stop_ends_everything_the_run_started(running, folder):
 
 
 @needs_node
-def test_the_site_ends_when_the_cli_is_killed(running):
+def test_the_site_ends_when_the_cli_is_killed(running, folder):
+    (folder / "server.mjs").write_text(SERVER + 'process.on("SIGTERM", () => {});')
+    plain.stop_group(running.site)
+    running.update(local.read_manifest(folder))
+    assert eventually(running.healthy)
     running.edge.stdin.close()  # What the end of the CLI's process does.
 
     assert eventually(lambda: group_is_gone(running.edge) and group_is_gone(running.site))
@@ -310,5 +420,5 @@ def test_a_port_in_use_is_named(running, folder):
     second.port = running.port
 
     with pytest.raises(DevError, match=f"Port {running.port} is in use"):
-        second.start(reset=False)
+        second.start()
     shutil.rmtree(second.config_dir)

@@ -4,13 +4,24 @@
 import { createAdaptorServer, type HttpBindings } from "@hono/node-server";
 import { RESPONSE_ALREADY_SENT } from "@hono/node-server/utils/response";
 import type { Context } from "hono";
-import type { Server } from "node:http";
+import type { IncomingMessage, Server } from "node:http";
 import { createServer } from "vite";
 
 import { app } from "./app.js";
 import { requiredEnv } from "./dynamiq/identity.js";
 
-const server = createAdaptorServer({ fetch: app.fetch }) as Server;
+const server = createAdaptorServer({
+  fetch: async (request, env) => {
+    const response = await app.fetch(request, env);
+    return (env as HttpBindings).outgoing.headersSent ? RESPONSE_ALREADY_SENT : response;
+  },
+  // Vite takes only its own WebSockets. Without this, others would wait for an answer forever, unless
+  // the site listens for them itself.
+  serverOptions: {
+    shouldUpgradeCallback: (req: IncomingMessage) =>
+      /^vite-/.test(req.headers["sec-websocket-protocol"] ?? "") || server.listenerCount("upgrade") > 1,
+  },
+}) as Server;
 
 const vite = await createServer({
   server: {

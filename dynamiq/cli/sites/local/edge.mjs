@@ -244,7 +244,20 @@ function runSchedule(res, name, cfg) {
   request.end();
 }
 
-const edge = http.createServer((req, res) => {
+// answering ends a request whose handling fails with an error page, so that the edge goes on.
+function answering(handle) {
+  return (req, res) => {
+    try {
+      handle(req, res);
+    } catch (err) {
+      console.log(`edge: ${req.method} ${req.url} failed: ${err.message}`);
+      if (!res.headersSent) edgePage(res, 502, "The request could not be passed on.");
+      else res.destroy();
+    }
+  };
+}
+
+const edge = http.createServer(answering((req, res) => {
   const cfg = config();
   const schedule = /^\/_dynamiq\/schedules\/([^/?]+)$/.exec(req.url)?.[1];
   if (schedule && req.method === "POST" && req.headers["dynamiq-run-key"] === cfg.run_key) {
@@ -282,7 +295,7 @@ const edge = http.createServer((req, res) => {
     if (!res.writableFinished) upstream.destroy();
   });
   pipeline(req, upstream, () => {});
-});
+}));
 
 function writeHead(socket, status, message, headers) {
   let head = `HTTP/1.1 ${status} ${message}\r\n`;
@@ -294,6 +307,15 @@ function writeHead(socket, status, message, headers) {
 
 // A WebSocket handshake passes the same rules as any other request, both ways.
 edge.on("upgrade", (req, socket, head) => {
+  try {
+    upgrade(req, socket, head);
+  } catch (err) {
+    console.log(`edge: ${req.url} failed: ${err.message}`);
+    socket.destroy();
+  }
+});
+
+function upgrade(req, socket, head) {
   const headers = siteRequestHeaders(req, config());
   headers.connection = "Upgrade";
   headers.upgrade = req.headers.upgrade;
@@ -335,7 +357,7 @@ edge.on("upgrade", (req, socket, head) => {
   upstream.on("error", () => socket.destroy());
   socket.on("error", () => upstream.destroy());
   upstream.end();
-});
+}
 
 const STATUS = {
   limit_reached: 429,
@@ -495,15 +517,26 @@ const gateway = http.createServer((req, res) => {
   res.end(JSON.stringify({ error: { code: "not_found", message: "Not found." } }));
 });
 
-// Without Docker, nothing else would end the edge and the site when the CLI is killed.
+// Without Docker, nothing else would end the edge and the site when the CLI is killed. The ports are
+// free at once for the next run, while the site has a moment to end by itself.
 if (EDGE_ENDS_WITH_CLI) {
   process.stdin.resume().on("end", () => {
-    try {
-      process.kill(-config().site_group, "SIGTERM");
-    } catch {
-      // The site has ended already, or never started.
+    for (const server of [edge, gateway]) {
+      server.close();
+      server.closeAllConnections();
     }
-    process.exit();
+    const group = config().site_group;
+    if (!group) process.exit();
+    const signal = (name) => {
+      try {
+        process.kill(-group, name);
+      } catch {
+        process.exit(); // The site has ended.
+      }
+    };
+    signal("SIGTERM");
+    setInterval(() => signal(0), 100);
+    setTimeout(() => signal("SIGKILL"), 3000);
   });
 }
 

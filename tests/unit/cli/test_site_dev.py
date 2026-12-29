@@ -114,6 +114,13 @@ def test_plan_runs_new_files_in_order(tmp_path):
         ({"0001_a.sql": "CREATE INDEX CONCURRENTLY i ON t (a);"}, {}, "remove CONCURRENTLY"),
         ({"0001_a.sql": "\\i other.sql"}, {}, "work only in psql"),
         ({"0001_a.sql": "SELECT 'x;"}, {}, "not closed"),
+        (
+            {"0001_a.sql": "CREATE FUNCTION f() RETURNS int BEGIN ATOMIC SELECT 1 AS case; END; COMMIT;"},
+            {},
+            "not closed",
+        ),
+        ({"0001_a.sql": "CREATE TABLE atomic (i int);\nCOMMIT;"}, {}, "line 2: remove COMMIT"),
+        ({"0001_a.sql": "CREATE OR REPLACE VIEW begin AS SELECT 1;\nEND;"}, {}, "line 2: remove END"),
         ({"0001_a.sql": "x", "02_b.sql": "y"}, {}, "as many digits"),
         ({"0001_a.sql": "x", "0001_b.sql": "y"}, {}, "have the same number"),
         ({"0002_a.down.sql": "x"}, {}, "never undone"),
@@ -145,6 +152,25 @@ def test_plan_allows_transaction_words_that_start_no_statement(tmp_path, sql):
     (tmp_path / "migrations" / "0001_a.sql").write_text(sql)
 
     assert [m.name for m in plan_migrations(tmp_path, "migrations", {})] == ["0001_a.sql"]
+
+
+def test_plan_names_a_file_that_cannot_be_read(tmp_path):
+    manifest(tmp_path)
+    (tmp_path / "migrations" / "0001_a.sql").mkdir()
+
+    with pytest.raises(DevError, match='Could not read "0001_a.sql"'):
+        plan_migrations(tmp_path, "migrations", {})
+
+
+@pytest.mark.parametrize("health", ["up", "//up", "/up page", "/up?a", "/"])
+def test_read_manifest_takes_the_health_pages_that_a_push_takes(tmp_path, health):
+    (tmp_path / "dynamiq.site.yaml").write_text(f"version: 1\nruntime:\n  health: {health}\n")
+
+    if health == "/":
+        assert local.read_manifest(tmp_path).health == "/"
+        return
+    with pytest.raises(DevError, match="runtime.health"):
+        local.read_manifest(tmp_path)
 
 
 def test_plan_refuses_files_in_folders(tmp_path):
