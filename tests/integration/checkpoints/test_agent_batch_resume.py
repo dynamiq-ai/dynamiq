@@ -14,8 +14,18 @@ from dynamiq.nodes.agents.hooks import CallLimitHook, ToolPolicyHook
 from dynamiq.nodes.tools.agent_tool import SubAgentTool
 from dynamiq.nodes.types import InferenceMode
 from dynamiq.runnables import RunnableConfig, RunnableStatus
+from dynamiq.types.feedback import ApprovalConfig, ApprovalInputData, FeedbackMethod
 from dynamiq.types.streaming import InputStreamingTimeoutError, StreamingConfig, StreamingMode
-from tests.helpers.agent_hooks import TOOL_CALLS, SearchTool, build_agent, final_step, parallel_step, scripted_stateless
+from tests.helpers.agent_hooks import (
+    TOOL_CALLS,
+    SearchTool,
+    build_agent,
+    final_step,
+    make_llm,
+    parallel_step,
+    scripted_stateless,
+    tool_step,
+)
 
 FLOW_ID = "batch-flow"
 
@@ -45,6 +55,12 @@ class AskPerson(SearchTool):
         raise InputStreamingTimeoutError(node_id=self.id, timeout=1)
 
 
+class Researcher(Agent):
+    def execute(self, input_data, config: RunnableConfig | None = None, **kwargs) -> dict[str, Any]:
+        TOOL_CALLS.append((self.name, {}))
+        return {"content": "findings"}
+
+
 ANSWERS: dict[str, str] = {}
 
 
@@ -56,10 +72,13 @@ def _fresh():
 
 @pytest.fixture
 def run(tmp_path):
-    """Runs one batch, and goes on from the last checkpoint when there is one, each time with a flow built anew."""
+    """Runs one batch, and goes on from the last checkpoint when there is one, each time with a flow built anew.
+
+    The model makes the call ``then`` after the batch, if there is one.
+    """
     backend = FileSystem(base_path=str(tmp_path))
 
-    def _run(tools, *calls, **agent_kwargs):
+    def _run(tools, *calls, then=None, **agent_kwargs):
         agent = build_agent(tools=tools, **agent_kwargs)
         checkpoint = CheckpointConfig(
             enabled=True,
@@ -70,7 +89,7 @@ def run(tmp_path):
         )
         flow = flows.Flow(id=FLOW_ID, nodes=[agent], checkpoint=checkpoint)
         saved = backend.get_latest_by_flow(FLOW_ID)
-        steps = [parallel_step(*calls), *[final_step("done")] * len(calls)]
+        steps = [parallel_step(*calls)] * len(calls) + ([then] if then else []) + [final_step("done")]
         with scripted_stateless(InferenceMode.FUNCTION_CALLING, steps, [agent]) as prompts:
             result = flow.run_sync(input_data={"input": "go"}, resume_from=saved.id if saved else None)
         return result, prompts
@@ -152,13 +171,13 @@ def test_a_failed_or_blocked_call_keeps_its_result(run):
     assert answer == "blue"
 
 
-def test_every_call_of_the_batch_ends_in_the_stream_of_the_resumed_run(run):
+def test_a_finished_call_is_not_streamed_again(run):
     calls = [("shell", {"query": "deploy"}), ("search", {"query": "x"}), ("ask", {"query": "color?"})]
     ends = []
 
     def record(self, content, source, step, config=None, **kwargs):
-        if step == "tool" and content["name"] != "run-parallel":
-            ends.append((content["name"], content["status"], content["result"], content["output"]))
+        if step == "tool":
+            ends.append((content["name"], content["status"], content["result"]))
         return content
 
     def run_batch():
@@ -166,32 +185,75 @@ def test_every_call_of_the_batch_ends_in_the_stream_of_the_resumed_run(run):
             run(
                 [FailingShell(), SearchTool(), AskPerson()],
                 *calls,
-                hooks=[ToolPolicyHook(name="policy", tools=["search"], allow_if={"user_id": "nobody"})],
+                hooks=[ToolPolicyHook(tools=["search"], allow_if={"user_id": "nobody"})],
                 streaming=StreamingConfig(enabled=True, mode=StreamingMode.ALL),
             )
 
     run_batch()
-    first_run, ends[:] = list(ends), []
+    assert [(name, status) for name, status, _ in ends] == [("shell", "failure"), ("search", "skip")]
+    ends.clear()
     ANSWERS["color?"] = "blue"
+
     run_batch()
 
-    assert [(name, status) for name, status, *_ in first_run] == [("shell", "failure"), ("search", "skip")]
-    assert first_run[1][3] == {"blocked": True, "blocked_by": "policy"}
-    assert ends == [*first_run, ("ask", "success", "blue", {})]
+    answer, batch = ends
+    assert answer == ("ask", "success", "blue")
+    assert batch[0] == "run-parallel"
+    assert [(call["name"], call["status"]) for call in batch[2]] == [
+        ("shell", "failure"),
+        ("search", "skip"),
+        ("ask", "success"),
+    ]
 
 
-def test_a_finished_sub_agent_does_not_use_up_its_calls_twice(run):
-    calls = [("researcher", {"input": "q"}), ("ask", {"query": "color?"})]
+def test_an_approval_is_for_one_call(run):
+    calls = [("shell", {"query": "first"}), ("ask", {"query": "color?"})]
+    asked = []
 
-    def tools():
-        researcher = build_agent(id="researcher", name="researcher", tools=[])
-        return [SubAgentTool(name="researcher", description="Researches.", agent=researcher, max_calls=1), AskPerson()]
+    def approve(self, message, input_data, *args, **kwargs):
+        asked.append(input_data["query"])
+        return ApprovalInputData(feedback="", is_approved=True)
 
-    run(tools(), *calls)
+    def run_batch():
+        approval = ApprovalConfig(enabled=True, feedback_method=FeedbackMethod.STREAM)
+        with patch.object(Shell, "send_streaming_approval_message", approve):
+            return run(
+                [FailingShell(id="shell", approval=approval), AskPerson()],
+                *calls,
+                then=tool_step("shell", query="second"),
+            )
+
+    run_batch()
     ANSWERS["color?"] = "blue"
 
-    result, prompts = run(tools(), *calls)
+    result, _ = run_batch()
 
     assert result.status == RunnableStatus.SUCCESS
-    assert ran() == ["ask", "ask"]
-    assert tool_replies(prompts)[1] == "blue"
+    assert ran() == ["shell", "ask", "ask", "shell"]
+    assert asked == ["first", "second"]
+
+
+def test_a_sub_agent_keeps_its_call_limit(run):
+    calls = [("researcher", {"input": "q"}), ("ask", {"query": "color?"})]
+
+    def run_batch():
+        researcher = SubAgentTool(
+            id="researcher-tool",
+            name="researcher",
+            description="Researches.",
+            agent=Researcher(id="researcher", name="researcher", llm=make_llm()),
+            max_calls=1,
+        )
+        return run([researcher, AskPerson()], *calls, then=tool_step("researcher", input="more"))
+
+    run_batch()
+    ANSWERS["color?"] = "blue"
+
+    result, prompts = run_batch()
+
+    assert result.status == RunnableStatus.SUCCESS
+    assert ran() == ["researcher", "ask", "ask"]
+    findings, answer, refusal = tool_replies(prompts)
+    assert findings == "findings"
+    assert answer == "blue"
+    assert "limit exceeded" in refusal

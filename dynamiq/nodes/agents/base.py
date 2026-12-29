@@ -643,7 +643,7 @@ class Agent(AgentIterativeCheckpointMixin, Node):
         super().__init__(**kwargs)
         from dynamiq.nodes.tools.agent_tool import SubAgentTool
         self._run_depends: list[dict] = []
-        self._blocked_tool_run_ids: dict[str, str | None] = {}  # with the hook that blocked each call
+        self._blocked_tool_run_ids: set[str] = set()
         self._prompt = Prompt(messages=[])
         # Added for backward compatibility with old Agent tools
 

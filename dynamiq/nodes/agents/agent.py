@@ -1598,7 +1598,7 @@ class Agent(HistoryManagerMixin, BaseAgent):
             return tool_result, tool_files, False, True, dependency
 
         except ToolBlockedException as e:
-            self._blocked_tool_run_ids[tool_run_id] = e.hook
+            self._blocked_tool_run_ids.add(tool_run_id)
             self._stream_agent_event(
                 AgentToolResultEventMessageData(
                     tool_run_id=tool_run_id,
@@ -1608,7 +1608,7 @@ class Agent(HistoryManagerMixin, BaseAgent):
                     result=str(e),
                     files=[],
                     loop_num=loop_num,
-                    output=self._blocked_output(tool_run_id),
+                    output={"blocked": True, "blocked_by": e.hook},
                     status=RunnableStatus.SKIP,
                 ),
                 "tool",
@@ -2712,48 +2712,17 @@ class Agent(HistoryManagerMixin, BaseAgent):
         tool = self.tool_by_names.get(self.sanitize_tool_name(tool_name))
         return tool.is_parallel_execution_allowed if tool else False
 
-    def _blocked_output(self, tool_run_id: str) -> dict[str, Any]:
-        """What the end event of a call says that a hook blocked."""
-        return {"blocked": True, "blocked_by": self._blocked_tool_run_ids[tool_run_id]}
-
-    def _reuse_finished_tool_calls(
-        self, tool_payloads: list[dict[str, Any]], loop_num: int, config: RunnableConfig, **kwargs
-    ) -> list[dict[str, Any]]:
+    def _reuse_finished_tool_calls(self, tool_payloads: list[dict[str, Any]]) -> list[dict[str, Any]]:
         """Results of the calls that finished before the run paused, as executing them would return.
 
-        The batch is streamed anew when the run goes on, so each of them gets its end event again.
+        Nothing is streamed for them: they got their end events when they finished.
         """
         results = []
         for tool_payload in tool_payloads:
             tool_run_id = tool_payload["tool_run_id"]
             finished = self._finished_tool_calls[tool_run_id]
-            tool = self.tool_by_names.get(self.sanitize_tool_name(tool_payload["name"]))
-            status = RunnableStatus.SUCCESS if finished.success else RunnableStatus.FAILURE
             if finished.blocked:
-                self._blocked_tool_run_ids[tool_run_id] = finished.blocked_by
-                status = RunnableStatus.SKIP
-            if tool:
-                self._stream_agent_event(
-                    AgentToolResultEventMessageData(
-                        tool_run_id=tool_run_id,
-                        name=tool.name,
-                        tool=AgentToolData(
-                            name=tool.name,
-                            type=tool.type,
-                            action_type=tool.action_type.value if tool.action_type else None,
-                            id=tool.id,
-                        ),
-                        input=tool_payload["input"],
-                        result=finished.result,
-                        files=[],
-                        loop_num=loop_num,
-                        output=self._blocked_output(tool_run_id) if finished.blocked else {},
-                        status=status,
-                    ),
-                    "tool",
-                    config,
-                    **kwargs,
-                )
+                self._blocked_tool_run_ids.add(tool_run_id)
             results.append(
                 {
                     "order": tool_payload["order"],
@@ -2894,7 +2863,6 @@ class Agent(HistoryManagerMixin, BaseAgent):
                         result=tool_result,
                         success=success,
                         blocked=tool_run_id in self._blocked_tool_run_ids,
-                        blocked_by=self._blocked_tool_run_ids.get(tool_run_id),
                     )
             return {
                 "order": tool_payload["order"],
@@ -2927,7 +2895,7 @@ class Agent(HistoryManagerMixin, BaseAgent):
                 }
                 finished = [tp for tp in executable if tp["tool_run_id"] in self._finished_tool_calls]
                 executable = [tp for tp in executable if tp["tool_run_id"] not in self._finished_tool_calls]
-                all_results.extend(self._reuse_finished_tool_calls(finished, loop_num, config, **kwargs))
+                all_results.extend(self._reuse_finished_tool_calls(finished))
 
                 parallel_group = [tp for tp in executable if self._is_tool_parallel_eligible(tp["name"])]
                 sequential_group = [tp for tp in executable if not self._is_tool_parallel_eligible(tp["name"])]
