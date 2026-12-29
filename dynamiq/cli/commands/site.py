@@ -433,7 +433,7 @@ def _run_plainly(run: plain.PlainRun) -> None:
     _say_where(run)
     while True:
         time.sleep(1)
-        run.require_copy()
+        run.copy.require()
         if not run.running(run.edge):
             raise click.ClickException("The edge stopped. Its output above says why.")
         if run.running(run.site):

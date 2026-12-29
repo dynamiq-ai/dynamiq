@@ -105,6 +105,20 @@ _ManifestLoader.yaml_implicit_resolvers = {
 }
 
 
+class _Quoted(str):
+    """A text in quotes, which the server takes for no number."""
+
+
+def _construct_text(loader: _ManifestLoader, node: yaml.ScalarNode) -> str:
+    text = loader.construct_scalar(node)
+    return _Quoted(text) if node.style else text
+
+
+_ManifestLoader.add_constructor("tag:yaml.org,2002:str", _construct_text)
+for _tag in ("int", "float"):  # "!!int 30" is as good as 30.
+    _ManifestLoader.add_constructor(f"tag:yaml.org,2002:{_tag}", yaml.SafeLoader.construct_scalar)
+
+
 def read_manifest(root: Path) -> Manifest:
     """The parts of the manifest a local run needs. Raises DevError when it can't be read; the
     server's checks on push are the complete ones."""
@@ -119,7 +133,7 @@ def read_manifest(root: Path) -> Manifest:
         migrations = database.get("migrations") if isinstance(database, dict) else None
         connectors = {}
         for connector in data.get("connectors") or []:
-            tools = {_text(t["name"]): _number(t.get("max_per_minute") or "0") for t in connector.get("tools") or []}
+            tools = {_text(t["name"]): _number(t.get("max_per_minute")) for t in connector.get("tools") or []}
             connectors[_text(connector["name"])] = {
                 "slug": _text(connector.get("connector_slug") or ""),
                 "account_owner": connector.get("account_owner") or "site",
@@ -146,8 +160,12 @@ def _text(value: Any) -> str:
 
 def _number(value: Any) -> int:
     """A number as the server reads it, for which both 010 and 08 are 8, and both 3e1 and 30.7 are 30."""
+    if value is None:
+        return 0
     text = _text(value)
-    digits = text if text.startswith("_") else text.replace("_", "")
+    if isinstance(text, _Quoted):
+        raise TypeError(f"{value!r} is text and not a number")
+    digits = text if text.startswith(("_", ".")) else text.replace("_", "")
     if _OCTAL.fullmatch(digits):
         number = int(digits, 8)
     elif _PREFIXED.fullmatch(digits):

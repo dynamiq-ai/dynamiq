@@ -115,6 +115,8 @@ def test_read_manifest_takes_every_name_as_it_is_written(tmp_path, name):
         ("null", 0),
         ("~", 0),
         ("", 0),
+        ("!!int 30", 30),
+        ("!!float 30.7", 30),
     ],
 )
 def test_read_manifest_reads_numbers_as_the_server_does(tmp_path, limit, want):
@@ -125,8 +127,8 @@ def test_read_manifest_reads_numbers_as_the_server_does(tmp_path, limit, want):
 
 @pytest.mark.parametrize(
     "limit",
-    ["many", "on", "true", "_1", "0o9", "0x", "1:30", "3 0", "2026-12-29", ".inf", ".nan", "1e400", "1e19", "١"]
-    + [str(2**63)],
+    ["many", "on", "true", "_1", ".5_", "0o9", "0x", "1:30", "3 0", "2026-12-29", ".inf", ".nan", "1e400", "1e19", "١"]
+    + [str(2**63), "'30'", '"30"', '""', "[]", "{}"],
 )
 def test_read_manifest_refuses_a_number_that_the_server_refuses(tmp_path, limit):
     manifest(tmp_path, f"connectors:\n  - name: a\n    tools:\n      - name: b\n        max_per_minute: {limit}\n")

@@ -103,11 +103,29 @@ class ReplacedError(DevError):
     """The folder no longer holds the code that the run started with, so nothing in it is this run's."""
 
 
-def _require_copy(root: Path, copy: str) -> None:
-    if known_copy_id(root) != copy:
-        raise ReplacedError(
-            "Something else took the place of the code in this folder, or .dynamiq/local is gone. Start the run again."
-        )
+class Copy:
+    """The code that a run started with. Something else can take its place in the folder meanwhile."""
+
+    def __init__(self, root: Path) -> None:
+        self._root = root
+        self.id = copy_id(root)
+        self._folder = self._find_folder()
+
+    def _find_folder(self) -> tuple[int, int] | None:
+        """What tells the folder from one with a copy of everything in it, the ID too."""
+        try:
+            found = self._root.stat()
+        except OSError:
+            return None
+        return found.st_dev, found.st_ino
+
+    def require(self) -> None:
+        """Raises ReplacedError when the folder no longer holds this code."""
+        if self._find_folder() != self._folder or known_copy_id(self._root) != self.id:
+            raise ReplacedError(
+                "Something else took the place of the code in this folder, or .dynamiq/local is gone. Start the run "
+                "again."
+            )
 
 
 class Database:
@@ -140,7 +158,7 @@ class Database:
         self._password = unquote(password)
         self._login_password = secrets.token_hex(16)
         self._root = root
-        self._copy = copy_id(root)
+        self._copy = Copy(root)
         self._mark = ""
         self.opened = False
         self.version = 0
@@ -149,7 +167,7 @@ class Database:
 
     def open(self) -> None:
         """Checks that the database is fit for the site. Raises DatabaseError when it isn't."""
-        self._mark = f"{_MARK}{self._copy} {self._root.resolve()}"
+        self._mark = f"{_MARK}{self._copy.id} {self._root.resolve()}"
         host, port, name, version, can_make_logins, in_use, _, mark = self._state()
         if in_use == "t" and mark != self._mark:
             owner = "already holds something"
@@ -187,7 +205,7 @@ class Database:
             finally:
                 # Only now is it sure whose files these are: the look at the database may have waited while
                 # another copy of the code took the place of this one.
-                _require_copy(self._root, self._copy)
+                self._copy.require()
             script = migration_script(".", pending, self.login, self._login_password, first=self._claim(reset))
             try:
                 self._transact(script.removesuffix("COMMIT;\n"), Path(copies))
@@ -292,8 +310,10 @@ def _reason(errors: bytes) -> str:
 def _address(parts: SplitResult, host: str, port: str, name: str) -> str:
     """What follows the login in the address of the database `name` that psql reached at this host, for
     a program that knows none of psql's defaults."""
-    if set("?#") & set(name):
-        raise DatabaseError(f'The site can\'t reach the database "{name}": its driver allows no "?" or "#" in a name.')
+    if set("?#") & set(name) or {".", ".."} & set(name.split("/")):
+        raise DatabaseError(
+            f'The driver of the site can\'t read the name of the database "{name}". Give it a plain one.'
+        )
     of_psql = ("host", "port", "user", "password", "dbname")
     query = [(k, v) for k, v in parse_qsl(parts.query, keep_blank_values=True) if k not in of_psql]
     if host.startswith("/"):  # The folder of a Unix socket.
@@ -326,7 +346,7 @@ class PlainRun(BaseRun):
         self._check_package()
         self.database = Database(self.database_url, self.root) if self.database_url else None
         super().__post_init__()
-        self._copy = copy_id(self.root)
+        self.copy = Copy(self.root)
         self._sql_folder: str | None = None
         self._digests: dict[str, tuple[tuple[int, ...], str]] = {}
 
@@ -374,14 +394,9 @@ class PlainRun(BaseRun):
         self._start_edge()
         self.announce()
 
-    def require_copy(self) -> None:
-        """Raises ReplacedError when the folder no longer holds the code that the run started with."""
-        _require_copy(self.root, self._copy)
-
     def update(self, manifest: Manifest) -> list[str]:
         """Runs the new SQL files, tells the edge about the manifest and starts the site unless it runs
         already, then returns the names of the files. The site picks up its own code by itself."""
-        self.require_copy()
         ran = []
         if manifest.migrations is not None:
             self._open_database()
@@ -430,6 +445,7 @@ class PlainRun(BaseRun):
         self.edge = _start([self._node, str(copy)], env, self.config_dir, stdin=subprocess.PIPE)
 
     def _start_site(self) -> None:
+        self.copy.require()  # The SQL files may have run for long.
         gateway = f"http://{LOCALHOST}:{self.gateway_port}"
         env = {
             "PORT": str(self.site_port),
@@ -506,7 +522,12 @@ def _origin(url: str) -> str:
     parts = urlsplit(url)
     if parts.scheme not in ("http", "https") or not parts.hostname or parts.path.strip("/") or parts.query:
         raise DevError(f'--url takes the start of an address, such as "https://8080-sandbox.example.com", not "{url}".')
-    return f"{parts.scheme}://{parts.netloc}"
+    try:
+        # A browser asks for the ASCII form of a name such as "bücher.example".
+        address = parts.netloc.encode("ascii" if parts.netloc.isascii() else "idna").decode()
+    except UnicodeError as exc:
+        raise DevError(f"{parts.hostname} is not the name of a host: {exc}") from exc
+    return f"{parts.scheme}://{address.lower()}"
 
 
 def _start(command: list[str], env: dict[str, str], folder: Path, stdin: int) -> subprocess.Popen:

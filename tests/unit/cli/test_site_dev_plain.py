@@ -90,7 +90,7 @@ def test_the_name_of_the_database_is_written_as_the_driver_of_the_site_reads_it(
     assert plain._address(urlsplit("postgres:///x"), "localhost", "5432", name) == f"localhost:5432/{path}"
 
 
-@pytest.mark.parametrize("name", ["what?", "site#1"])
+@pytest.mark.parametrize("name", ["what?", "site#1", "ada/../dev", "ada/./dev", ".."])
 def test_a_database_that_the_driver_of_the_site_cannot_name_is_refused(name):
     with pytest.raises(DatabaseError, match=re.escape(name)):
         plain._address(urlsplit("postgres:///x"), "localhost", "5432", name)
@@ -439,6 +439,22 @@ def test_the_public_address_is_an_origin(folder, programs, url):
         plain_run(folder, public_url=url)
 
 
+@pytest.mark.parametrize(
+    ("given", "host"), [("BÜCHER.example:8443", "xn--bcher-kva.example:8443"), ("Box.Example.com", "box.example.com")]
+)
+def test_the_public_address_is_the_one_that_a_browser_asks_for(folder, programs, given, host):
+    run = plain_run(folder, public_url=f"https://{given}/")
+
+    assert run.url == f"https://{host}"
+    assert run.edge_config()["host"] == host
+
+
+@pytest.mark.parametrize("host", ["bücher..example", "ü" * 64])
+def test_a_public_address_with_an_impossible_host_is_refused(folder, programs, host):
+    with pytest.raises(DevError, match="not the name of a host"):
+        plain_run(folder, public_url=f"https://{host}")
+
+
 def test_the_options_of_a_plain_run_need_it(folder, monkeypatch):
     monkeypatch.chdir(folder)
 
@@ -578,7 +594,8 @@ def test_a_port_in_use_is_named(running, folder):
 
 
 @needs_node
-def test_the_run_ends_when_other_code_takes_the_place_of_its_own(folder, monkeypatch):
+@pytest.mark.parametrize("with_id", [False, True], ids=["another copy", "a copy with the same ID"])
+def test_the_run_ends_when_other_code_takes_the_place_of_its_own(folder, monkeypatch, with_id):
     site_folder = folder / "site"
     site_folder.mkdir()
     for name in ("dynamiq.site.yaml", "package.json", "server.mjs"):
@@ -590,7 +607,8 @@ def test_the_run_ends_when_other_code_takes_the_place_of_its_own(folder, monkeyp
         assert time.monotonic() < deadline
         if run.healthy():
             site_folder.rename(folder / "moved")
-            shutil.copytree(folder / "moved", site_folder, ignore=shutil.ignore_patterns(".dynamiq"))
+            left_out = shutil.ignore_patterns(*([] if with_id else [".dynamiq"]))
+            shutil.copytree(folder / "moved", site_folder, ignore=left_out)
         time.sleep(seconds)
 
     monkeypatch.setattr(site_commands, "time", SimpleNamespace(monotonic=time.monotonic, sleep=replace_once_healthy))
@@ -599,6 +617,36 @@ def test_the_run_ends_when_other_code_takes_the_place_of_its_own(folder, monkeyp
             _run_plainly(run)
     finally:
         run.stop()
+
+
+def test_code_in_the_same_folder_with_another_id_takes_the_place_of_this_one(tmp_path):
+    copy = plain.Copy(tmp_path)
+    copy.require()
+    shutil.rmtree(tmp_path / ".dynamiq")
+    plain.Copy(tmp_path)
+
+    with pytest.raises(ReplacedError):
+        copy.require()
+
+
+def test_code_that_takes_the_place_of_this_one_while_the_sql_files_run_does_not_start(folder, programs, monkeypatch):
+    site_folder = folder / "site"
+    site_folder.mkdir()
+    for name in ("dynamiq.site.yaml", "package.json", "server.mjs"):
+        shutil.copy(folder / name, site_folder / name)
+    run = plain_run(site_folder, database_url=URL)
+
+    def migrate(*_):
+        site_folder.rename(folder / "moved")
+        shutil.copytree(folder / "moved", site_folder)
+        return []
+
+    monkeypatch.setattr(run, "_open_database", lambda: None)
+    monkeypatch.setattr(run.database, "migrate", migrate)
+    monkeypatch.setattr(plain, "_start", lambda *_, **__: pytest.fail("It started."))
+
+    with pytest.raises(ReplacedError):
+        run.update(local.Manifest(health="/healthz", migrations="migrations"))
 
 
 @needs_node
