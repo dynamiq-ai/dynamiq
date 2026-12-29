@@ -39,6 +39,7 @@ if TYPE_CHECKING:
     from clickhouse_connect.driver.client import Client as ClickHouseClient
     from google.cloud.bigquery import Client as BigQueryClient
     from google.cloud.documentai import DocumentProcessorServiceClient as DocumentAIClient
+    from llama_cloud import LlamaCloud as LlamaCloudClient
     from neo4j import Driver as Neo4jDriver
     from openai import AsyncOpenAI as AsyncOpenAIClient
     from openai import OpenAI as OpenAIClient
@@ -1458,6 +1459,39 @@ class Unstructured(HttpApiKey):
         Connects to the Unstructured API.
         """
         pass
+
+
+class LlamaCloud(BaseApiKeyConnection):
+    """
+    Represents a connection to the LlamaCloud API, which runs LlamaParse.
+
+    LlamaCloud's regions are separate: an API key works only in the region whose account created it.
+
+    Attributes:
+        api_key (str): The LlamaCloud API key, fetched from the environment variable 'LLAMA_CLOUD_API_KEY'.
+        url (str): The API root of the account's region, fetched from the environment variable
+            'LLAMA_CLOUD_BASE_URL'. Defaults to the EU region.
+    """
+
+    api_key: str = Field(default_factory=partial(get_env_var, "LLAMA_CLOUD_API_KEY"))
+    url: str = Field(
+        default_factory=partial(get_env_var, "LLAMA_CLOUD_BASE_URL", "https://api.cloud.eu.llamaindex.ai"), min_length=1
+    )
+
+    def connect(self) -> "LlamaCloudClient":
+        """
+        Connects to the LlamaCloud API.
+
+        Returns:
+            LlamaCloud: A client bound to the connection's region.
+        """
+        # Import in runtime to save memory
+        from llama_cloud import LlamaCloud as LlamaCloudClient
+
+        # Without a base URL the SDK sends requests to the US region.
+        client = LlamaCloudClient(api_key=self.api_key, base_url=self.url)
+        logger.debug("Connected to LlamaCloud")
+        return client
 
 
 class Tavily(Http):

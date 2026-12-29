@@ -1,0 +1,40 @@
+connections:
+  llama-cloud-conn:
+    type: dynamiq.connections.LlamaCloud
+    api_key: ${oc.env:LLAMA_CLOUD_API_KEY}
+    url: ${oc.env:LLAMA_CLOUD_BASE_URL,https://api.cloud.eu.llamaindex.ai}
+
+nodes:
+  llama-parse-converter-1:
+    type: dynamiq.nodes.converters.LlamaParseFileConverter
+    name: LlamaParse File Converter
+    connection: llama-cloud-conn
+    tier: cost_effective
+    version: latest
+    document_creation_mode: one-doc-per-file
+    delete_after_parse_enabled: true
+    error_handling:
+      timeout_seconds: 600
+
+  document-splitter-1:
+    type: dynamiq.nodes.splitters.DocumentSplitter
+    name: Document Splitter
+    split_by: passage
+    split_length: 10
+    split_overlap: 1
+    depends:
+      - node: llama-parse-converter-1
+    input_transformer:
+      path: null
+      selector:
+        "documents": "$.llama-parse-converter-1.output.documents"
+
+flows:
+  llama-parse-flow:
+    nodes:
+      - llama-parse-converter-1
+      - document-splitter-1
+
+workflows:
+  llama-parse-workflow:
+    flow: llama-parse-flow

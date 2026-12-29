@@ -48,7 +48,7 @@ This installs agents, workflows, every LLM provider, the built-in tools and memo
 | Extra | For |
 |---|---|
 | `vectorstores` | Chroma, Elasticsearch, Milvus, OpenSearch, pgvector, Pinecone, Qdrant, Turbopuffer and Weaviate writers, retrievers and memory backends |
-| `files` | HTML and Markdown transformers, Markdown to PDF, PDF page images, the HTML header splitter and the Unstructured converter, plus pdfplumber in the Python tools |
+| `files` | HTML and Markdown transformers, Markdown to PDF, PDF page images, the HTML header splitter, and the LlamaParse and Unstructured converters, plus pdfplumber in the Python tools |
 | `data` | matplotlib and seaborn for charts in the Python tools |
 | `sql` | MySQL, Snowflake, Databricks and BigQuery in the SQL executor |
 | `browser` | The Stagehand browser tool |

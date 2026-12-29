@@ -24,6 +24,7 @@ _IMPORT_ATTEMPTS_ON_DEADLOCK = 3
 OPTIONAL_DEPENDENCIES: dict[str, tuple[str, str]] = {
     "bs4": ("beautifulsoup4", "files"),
     "inscriptis": ("inscriptis", "files"),
+    "llama_cloud": ("llama-cloud", "files"),
     "markdown": ("markdown", "files"),
     "pdf2image": ("pdf2image", "files"),
     "pdfplumber": ("pdfplumber", "files"),

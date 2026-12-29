@@ -8,6 +8,7 @@ if TYPE_CHECKING:
     from .excel import ExcelFileConverter
     from .google_document_ai import GoogleDocumentAIFileConverter
     from .html import HTMLConverter
+    from .llama_parse import LlamaParseFileConverter
     from .llm_text_extractor import LLMImageConverter, LLMPDFConverter
     from .multi_file_type_converter import MultiFileTypeConverter
     from .pptx import PPTXFileConverter
@@ -23,6 +24,7 @@ _LAZY_EXPORTS = {
     "ExcelFileConverter": ".excel",
     "GoogleDocumentAIFileConverter": ".google_document_ai",
     "HTMLConverter": ".html",
+    "LlamaParseFileConverter": ".llama_parse",
     "LLMImageConverter": ".llm_text_extractor",
     "LLMPDFConverter": ".llm_text_extractor",
     "MultiFileTypeConverter": ".multi_file_type_converter",
@@ -42,6 +44,7 @@ __all__ = [
     "ExcelFileConverter",
     "GoogleDocumentAIFileConverter",
     "HTMLConverter",
+    "LlamaParseFileConverter",
     "LLMImageConverter",
     "LLMPDFConverter",
     "MultiFileTypeConverter",

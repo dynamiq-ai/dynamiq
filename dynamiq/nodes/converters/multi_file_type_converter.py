@@ -11,6 +11,7 @@ from uuid import uuid4
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from dynamiq.components.converters.base import FileSkippedError
+from dynamiq.components.converters.llama_parse import LlamaParseTier
 from dynamiq.components.converters.text import detect_text_encoding
 from dynamiq.components.converters.utils import build_source_metadata
 from dynamiq.connections.managers import ConnectionManager
@@ -19,6 +20,7 @@ from dynamiq.nodes.converters.csv import CSVConverter
 from dynamiq.nodes.converters.docx import DOCXFileConverter
 from dynamiq.nodes.converters.excel import ExcelFileConverter
 from dynamiq.nodes.converters.html import HTMLConverter
+from dynamiq.nodes.converters.llama_parse import LlamaParseFileConverter
 from dynamiq.nodes.converters.llm_text_extractor import LLMImageConverter, LLMPDFConverter
 from dynamiq.nodes.converters.pptx import PPTXFileConverter
 from dynamiq.nodes.converters.pypdf import PyPDFConverter
@@ -45,8 +47,8 @@ DEFAULT_FILE_TYPE_TO_CONVERTER_CLASS_MAP = {
 }
 
 FILE_TYPE_TO_SUPPORTED_CONVERTER_CLASS_MAP = {
-    FileType.PDF: (PyPDFConverter, LLMPDFConverter),
-    FileType.IMAGE: (LLMImageConverter,),
+    FileType.PDF: (PyPDFConverter, LLMPDFConverter, LlamaParseFileConverter),
+    FileType.IMAGE: (LLMImageConverter, LlamaParseFileConverter),
     FileType.DOCUMENT: (DOCXFileConverter,),
     FileType.PRESENTATION: (PPTXFileConverter,),
     FileType.SPREADSHEET: (ExcelFileConverter,),
@@ -94,6 +96,7 @@ class MultiFileTypeConverter(Node):
         - LLMImageConverter
         - PyPDFConverter
         - LLMPDFConverter
+        - LlamaParseFileConverter, for PDFs and images
         - DOCXFileConverter
         - PPTXFileConverter
         - ExcelFileConverter
@@ -786,6 +789,8 @@ class MultiFileTypeConverter(Node):
             return "csv"
         if isinstance(converter, ExcelFileConverter):
             return "text" if metadata.get("document_type") == DocumentType.TABLE_ROW.value else "markdown"
+        if isinstance(converter, LlamaParseFileConverter):
+            return "text" if converter.tier == LlamaParseTier.FAST else "markdown"
         # The LLM converters transcribe pages and images as Markdown, so splitters can follow their headings.
         if isinstance(converter, (DOCXFileConverter, HTMLConverter, LLMPDFConverter, LLMImageConverter)):
             return "markdown"
