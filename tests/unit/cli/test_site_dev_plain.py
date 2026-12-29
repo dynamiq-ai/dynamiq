@@ -171,7 +171,7 @@ def test_a_failed_file_leaves_nothing(folder, database_url):
 def test_a_database_with_something_else_in_it_is_refused(folder, database_url, made, reset):
     sql(database_url, made)
 
-    with pytest.raises(DatabaseError, match="is in use"):
+    with pytest.raises(DatabaseError, match="already holds something"):
         opened(database_url, folder, reset=reset)
 
 
@@ -183,7 +183,7 @@ def test_what_somebody_makes_after_the_check_is_not_claimed(folder, database_url
     with pytest.raises(DevError, match="no run of this site made"):
         database.migrate(folder, "migrations")
 
-    with pytest.raises(DatabaseError, match="is in use"):
+    with pytest.raises(DatabaseError, match="already holds something"):
         opened(database_url, folder, reset=True)
 
 

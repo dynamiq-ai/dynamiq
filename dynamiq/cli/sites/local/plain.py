@@ -131,7 +131,11 @@ class Database:
         DatabaseError when it isn't."""
         name, version, can_make_logins, in_use, _, mark = self._state()
         if in_use == "t" and mark != self._mark:
-            owner = f"belongs to the site in {mark.removeprefix(_MARK)}" if mark.startswith(_MARK) else "is in use"
+            owner = (
+                f"belongs to the site in {mark.removeprefix(_MARK)}"
+                if mark.startswith(_MARK)
+                else "already holds something"
+            )
             raise DatabaseError(
                 f'The database "{name}" {owner}. Give this site an empty database of its own, for example one made '
                 "with `createdb`."
