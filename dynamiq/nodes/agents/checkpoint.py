@@ -28,6 +28,17 @@ MAX_CHECKPOINT_FILE_STORE_BYTES = 10 * 1024 * 1024
 USER_UPLOAD_SOURCE = "user_upload"
 
 
+class FinishedToolCall(BaseModel):
+    """What the agent got from a call that finished before another call of the same batch paused the run.
+
+    The files a call returned are left out: they are in the agent's sandbox or file store by then.
+    """
+
+    result: Any = None
+    success: bool = True
+    blocked: bool = False
+
+
 class AgentIterationData(BaseModel):
     """Typed iteration data for Agent loop-level checkpoints."""
 
@@ -42,6 +53,9 @@ class AgentIterationData(BaseModel):
     pending_thought: str | None = None
     pending_tool_run_id: str | None = None
     pending_tool_run_ids: list[str] = Field(default_factory=list)
+    # The calls of a pending batch that are done, by tool run ID. A tool may do something that must not
+    # happen twice, so a resumed run takes their results from here and runs only the others.
+    finished_tool_calls: dict[str, FinishedToolCall] = Field(default_factory=dict)
     hook_state: dict | None = None
     artifacts: dict[str, dict] = Field(default_factory=dict)
 
@@ -89,6 +103,7 @@ class AgentIterativeCheckpointMixin(IterativeCheckpointMixin):
     _pending_thought: str | None = None
     _pending_tool_run_id: str | None = None
     _pending_tool_run_ids: list[str] = []  # only ever reassigned, never mutated in place
+    _finished_tool_calls: dict[str, FinishedToolCall] = {}  # a batch replaces it, and its calls add to the new one
 
     def to_checkpoint_state(self) -> AgentCheckpointState:
         """Extract agent state for checkpointing, including LLM, tool, and loop-level states."""
@@ -233,7 +248,12 @@ class AgentIterativeCheckpointMixin(IterativeCheckpointMixin):
     def set_pending_tool_call(
         self, action: str | None, action_input: Any, thought: str | None, tool_run_id: str | None = None
     ) -> None:
-        """Record the tool call about to run so it can be checkpointed on interruption."""
+        """Record the tool call about to run so it can be checkpointed on interruption.
+
+        Replaying a checkpointed call, which has the same ``tool_run_id``, keeps what its batch has finished.
+        """
+        if tool_run_id is None or tool_run_id != self._pending_tool_run_id:
+            self._finished_tool_calls = {}
         self._pending_action = action
         self._pending_action_input = action_input
         self._pending_thought = thought
@@ -246,6 +266,7 @@ class AgentIterativeCheckpointMixin(IterativeCheckpointMixin):
         self._pending_thought = None
         self._pending_tool_run_id = None
         self._pending_tool_run_ids = []
+        self._finished_tool_calls = {}
 
     def get_iteration_state(self) -> IterationState:
         """Serialize ReAct loop progress for checkpoint persistence."""
@@ -260,6 +281,7 @@ class AgentIterativeCheckpointMixin(IterativeCheckpointMixin):
             pending_thought=self._pending_thought,
             pending_tool_run_id=self._pending_tool_run_id,
             pending_tool_run_ids=list(self._pending_tool_run_ids),
+            finished_tool_calls=dict(self._finished_tool_calls),
             hook_state=self._snapshot_hook_state(),
             artifacts=dict(self._run_artifacts),
         )
@@ -280,6 +302,7 @@ class AgentIterativeCheckpointMixin(IterativeCheckpointMixin):
         self._pending_thought = data.pending_thought
         self._pending_tool_run_id = data.pending_tool_run_id
         self._pending_tool_run_ids = list(data.pending_tool_run_ids)
+        self._finished_tool_calls = dict(data.finished_tool_calls)
         self._restored_hook_state = data.hook_state
         self._run_artifacts = dict(data.artifacts)
         # Mirror the completed-loop count back onto the instance so a snapshot

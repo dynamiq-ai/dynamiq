@@ -13,6 +13,7 @@ from dynamiq.callbacks import AgentStreamingParserCallback, StreamingQueueCallba
 from dynamiq.executors.context import ContextAwareThreadPoolExecutor
 from dynamiq.nodes.agents.base import Agent as BaseAgent
 from dynamiq.nodes.agents.base import _model_output_rewritten, _run_extra_tools, _shared_sandbox_tools
+from dynamiq.nodes.agents.checkpoint import FinishedToolCall
 from dynamiq.nodes.agents.components import parser, schema_generator
 from dynamiq.nodes.agents.components.history_manager import HistoryManagerMixin
 from dynamiq.nodes.agents.exceptions import (
@@ -1951,7 +1952,8 @@ class Agent(HistoryManagerMixin, BaseAgent):
 
             tools_data = action_input if isinstance(action_input, list) else [action_input]
 
-            subagent_error = self._check_subagent_limits(tools_data, action)
+            # A batch that goes on after a pause passed the check when it started, and its finished calls count by now.
+            subagent_error = None if self._finished_tool_calls else self._check_subagent_limits(tools_data, action)
             if subagent_error:
                 # Emitted, not added as a bare observation: every id in the batch needs a reply.
                 self._emit_tool_observations(subagent_error, success=False)
@@ -2710,6 +2712,67 @@ class Agent(HistoryManagerMixin, BaseAgent):
         tool = self.tool_by_names.get(self.sanitize_tool_name(tool_name))
         return tool.is_parallel_execution_allowed if tool else False
 
+    def _reuse_finished_tool_calls(
+        self, tool_payloads: list[dict[str, Any]], loop_num: int, config: RunnableConfig, **kwargs
+    ) -> list[dict[str, Any]]:
+        """Results of the calls that finished before the run paused, as executing them would return.
+
+        The batch is streamed anew when the run goes on, so each of them gets its end event again.
+        """
+        results = []
+        for tool_payload in tool_payloads:
+            tool_run_id = tool_payload["tool_run_id"]
+            finished = self._finished_tool_calls[tool_run_id]
+            tool = self.tool_by_names.get(self.sanitize_tool_name(tool_payload["name"]))
+            status = RunnableStatus.SUCCESS if finished.success else RunnableStatus.FAILURE
+            if finished.blocked:
+                self._blocked_tool_run_ids.add(tool_run_id)
+                status = RunnableStatus.SKIP
+            if tool:
+                self._stream_agent_event(
+                    AgentToolResultEventMessageData(
+                        tool_run_id=tool_run_id,
+                        name=tool.name,
+                        tool=AgentToolData(
+                            name=tool.name,
+                            type=tool.type,
+                            action_type=tool.action_type.value if tool.action_type else None,
+                            id=tool.id,
+                        ),
+                        input=tool_payload["input"],
+                        result=finished.result,
+                        files=[],
+                        loop_num=loop_num,
+                        output={},
+                        status=status,
+                    ),
+                    "tool",
+                    config,
+                    **kwargs,
+                )
+            results.append(
+                {
+                    "order": tool_payload["order"],
+                    "tool_call_id": tool_payload.get("tool_call_id"),
+                    "tool_name": tool_payload["name"],
+                    "tool_run_id": tool_run_id,
+                    "success": finished.success,
+                    "result": finished.result,
+                    "files": [],
+                }
+            )
+        return results
+
+    def _save_input_timeout(self, error: InputStreamingTimeoutError, config: RunnableConfig | None) -> None:
+        """Save the checkpoint of a run that a tool's unanswered input request pauses."""
+        context = config.checkpoint.context if config and config.checkpoint else None
+        if context is None:
+            return
+        try:
+            context.save_on_input_timeout(error.node_id)
+        except Exception as e:
+            logger.warning(f"Agent {self.name} - {self.id}: failed to save the checkpoint of the pause: {e}")
+
     def _execute_tools(
         self,
         tools_data: list[dict[str, Any]],
@@ -2831,6 +2894,11 @@ class Agent(HistoryManagerMixin, BaseAgent):
                     False,
                     None,
                 )
+            else:
+                if tool_run_id := tool_payload.get("tool_run_id"):
+                    self._finished_tool_calls[tool_run_id] = FinishedToolCall(
+                        result=tool_result, success=success, blocked=tool_run_id in self._blocked_tool_run_ids
+                    )
             return {
                 "order": tool_payload["order"],
                 "tool_call_id": tool_payload.get("tool_call_id"),
@@ -2855,6 +2923,15 @@ class Agent(HistoryManagerMixin, BaseAgent):
                     prepared_tools, thought, loop_num, config, **kwargs
                 )
 
+                self._finished_tool_calls = {
+                    tp["tool_run_id"]: self._finished_tool_calls[tp["tool_run_id"]]
+                    for tp in executable
+                    if tp["tool_run_id"] in self._finished_tool_calls
+                }
+                finished = [tp for tp in executable if tp["tool_run_id"] in self._finished_tool_calls]
+                executable = [tp for tp in executable if tp["tool_run_id"] not in self._finished_tool_calls]
+                all_results.extend(self._reuse_finished_tool_calls(finished, loop_num, config, **kwargs))
+
                 parallel_group = [tp for tp in executable if self._is_tool_parallel_eligible(tp["name"])]
                 sequential_group = [tp for tp in executable if not self._is_tool_parallel_eligible(tp["name"])]
 
@@ -2876,24 +2953,29 @@ class Agent(HistoryManagerMixin, BaseAgent):
                             f"queued across {max_workers} workers (max_parallel_tool_calls)."
                         )
                     executor = ContextAwareThreadPoolExecutor(max_workers=max_workers)
-                    # The executor waits for every call before the group's file names are forgotten.
-                    with self._parallel_tool_calls(), executor:
-                        future_map = {}
-                        for tool_payload in parallel_group:
-                            check_cancellation(config)
-                            future = executor.submit(
-                                _execute_single_tool_to_result,
-                                tool_payload,
-                                is_parallel=True,
-                                update_run_depends=False,
-                                tool_run_id=tool_payload["tool_run_id"],
-                            )
-                            future_map[future] = tool_payload
-
-                        for future in as_completed(future_map.keys()):
-                            if not run_failures:
+                    try:
+                        # The executor waits for every call before the group's file names are forgotten.
+                        with self._parallel_tool_calls(), executor:
+                            future_map = {}
+                            for tool_payload in parallel_group:
                                 check_cancellation(config)
-                            all_results.append(future.result())
+                                future = executor.submit(
+                                    _execute_single_tool_to_result,
+                                    tool_payload,
+                                    is_parallel=True,
+                                    update_run_depends=False,
+                                    tool_run_id=tool_payload["tool_run_id"],
+                                )
+                                future_map[future] = tool_payload
+
+                            for future in as_completed(future_map.keys()):
+                                if not run_failures:
+                                    check_cancellation(config)
+                                all_results.append(future.result())
+                    except InputStreamingTimeoutError as e:
+                        # The checkpoint was saved when the wait ended, and other calls have finished since.
+                        self._save_input_timeout(e, config)
+                        raise
                 elif len(parallel_group) == 1:
                     all_results.append(
                         _execute_single_tool_to_result(
