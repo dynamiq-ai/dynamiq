@@ -433,26 +433,20 @@ def test_the_site_needs_its_packages(folder, programs):
         plain_run(folder)
 
 
-@pytest.mark.parametrize("url", ["8080-box.example.com", "ftp://example.com", "https://example.com/page", "https://"])
+@pytest.mark.parametrize(
+    "url",
+    ["8080-box.example.com", "ftp://example.com", "https://example.com/page", "https://", "https://bücher.example"],
+)
 def test_the_public_address_is_an_origin(folder, programs, url):
     with pytest.raises(DevError, match="--url takes"):
         plain_run(folder, public_url=url)
 
 
-@pytest.mark.parametrize(
-    ("given", "host"), [("BÜCHER.example:8443", "xn--bcher-kva.example:8443"), ("Box.Example.com", "box.example.com")]
-)
-def test_the_public_address_is_the_one_that_a_browser_asks_for(folder, programs, given, host):
-    run = plain_run(folder, public_url=f"https://{given}/")
+def test_the_public_address_is_the_one_that_a_browser_asks_for(folder, programs):
+    run = plain_run(folder, public_url="https://Box.Example.com:8443/")
 
-    assert run.url == f"https://{host}"
-    assert run.edge_config()["host"] == host
-
-
-@pytest.mark.parametrize("host", ["bücher..example", "ü" * 64])
-def test_a_public_address_with_an_impossible_host_is_refused(folder, programs, host):
-    with pytest.raises(DevError, match="not the name of a host"):
-        plain_run(folder, public_url=f"https://{host}")
+    assert run.url == "https://box.example.com:8443"
+    assert run.edge_config()["host"] == "box.example.com:8443"
 
 
 def test_the_options_of_a_plain_run_need_it(folder, monkeypatch):

@@ -522,12 +522,9 @@ def _origin(url: str) -> str:
     parts = urlsplit(url)
     if parts.scheme not in ("http", "https") or not parts.hostname or parts.path.strip("/") or parts.query:
         raise DevError(f'--url takes the start of an address, such as "https://8080-sandbox.example.com", not "{url}".')
-    try:
-        # A browser asks for the ASCII form of a name such as "bücher.example".
-        address = parts.netloc.encode("ascii" if parts.netloc.isascii() else "idna").decode()
-    except UnicodeError as exc:
-        raise DevError(f"{parts.hostname} is not the name of a host: {exc}") from exc
-    return f"{parts.scheme}://{address.lower()}"
+    if not parts.netloc.isascii():
+        raise DevError(f'--url takes the host the way browsers send it, such as "xn--bcher-kva.example", not "{url}".')
+    return f"{parts.scheme}://{parts.netloc.lower()}"
 
 
 def _start(command: list[str], env: dict[str, str], folder: Path, stdin: int) -> subprocess.Popen:
