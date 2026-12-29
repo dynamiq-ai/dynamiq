@@ -240,9 +240,9 @@ def undone(files: Digests, replaced: Replaced) -> list[str]:
 
 def left_out(files: Digests, held: Digests, root: Path) -> list[str]:
     """Files of the version `held` that are there but not among those to push, such as ones that git
-    ignores here."""
+    ignores here. One that is pushed with other capital letters was renamed."""
     spelling = Spelling(root)
-    return sorted(n for n in held.keys() - files.keys() if (root / n).is_file() and spelling.of(n) == n)
+    return sorted(n for n in held.keys() - files.keys() if (root / n).is_file() and spelling.of(n) not in files)
 
 
 def digests(folder: Path, held: Mapping[str, str] | None = None) -> Digests:

@@ -12,6 +12,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
 from dynamiq.cli.sites.link import LINK_FILE
+from dynamiq.cli.sites.source import same_file
 
 LOCAL_FOLDER = LINK_FILE.with_name("local")
 VERSION_FILE = LOCAL_FOLDER / "version.json"
@@ -119,6 +120,6 @@ def add_replaced(*several: Replaced, now: Mapping[str, str]) -> Replaced:
         for name, before in replaced.items():
             known = result.setdefault(name, [])
             for digest in before:
-                if digest not in known and digest != now.get(name):
+                if digest not in known and not same_file(digest, now.get(name)):
                     known.append(digest)
     return {name: before for name, before in result.items() if before}

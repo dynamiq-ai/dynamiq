@@ -139,6 +139,14 @@ def test_a_folder_that_got_another_case_here_is_not_renamed_back(tmp_path, ignor
     assert merge.apply() == {"web/ui/a.ts": "same", "web/ui/b.ts": "new", "c.ts": "new"}
 
 
+def test_a_file_that_got_another_case_here_is_left_out_unless_it_is_pushed_under_that_name(tmp_path, ignores_case):
+    root = write(tmp_path / "here", {"web/App.ts": "same"})
+    held = {"web/app.ts": "digest", "deleted.ts": "digest"}
+
+    assert pull.left_out({}, held, root) == ["web/app.ts"]
+    assert pull.left_out({"web/App.ts": "digest"}, held, root) == []
+
+
 @pytest.mark.parametrize("base", [{}, {"WEB/old.ts": "same"}], ids=["made here", "renamed on both sides"])
 def test_a_folder_that_was_named_here_is_not_renamed(tmp_path, ignores_case, base):
     old = {name.replace("WEB", "Web"): content for name, content in base.items()}
@@ -275,6 +283,14 @@ def test_windows_notices_an_undone_file_that_also_became_executable(tmp_path, mo
 
     assert undone(packed.files, replaced) == ["run.sh"]
     assert pull.plan(merge.root, version, version, replaced).undone == ["run.sh"]
+
+
+def test_windows_does_not_miss_that_a_file_could_not_be_run(tmp_path, monkeypatch):
+    monkeypatch.setattr(source, "WINDOWS", True)
+    merge = Merge(tmp_path, here={"run.sh": "same"}, base={"run.sh": "same"}, target={"run.sh": "same"})
+    version = {name: f"{digest}+x" for name, digest in digests(merge.target).items()}
+
+    assert pull.plan(merge.root, merge.base, version).replaced() == {}
 
 
 def test_a_file_as_it_was_before_an_earlier_pull_is_named_and_kept(tmp_path):
