@@ -1,5 +1,7 @@
+import dataclasses
 import hashlib
 import io
+import itertools
 import json
 import os
 import subprocess
@@ -367,7 +369,10 @@ def archive(files):
 
 def pull_api(newest):
     api = FakeApi({("GET", f"/v1/sites/{SITE_ID}/versions"): [response(200, {"data": [NEWER]})]})
-    api.files = {"/v1/site-versions/v-5/download": archive(newest)}
+    api.files = {
+        "/v1/site-versions/v-5/download": archive(newest),
+        "/v1/site-versions/v-3/download": archive(BASE),
+    }
     return api
 
 
@@ -560,7 +565,7 @@ def test_push_undoes_what_a_pull_brought_after_a_yes_and_asks_no_more(folder):
 
 def test_push_does_not_ask_about_own_changes_after_a_pull(folder):
     pulled(folder)
-    write(folder, {"app.ts": "theirs and mine"})
+    write(folder, {"app.ts": "theirs\nmine\n"})
     (folder / "added.ts").unlink()
     write(folder, {"other.ts": "mine"})
 
@@ -570,7 +575,241 @@ def test_push_does_not_ask_about_own_changes_after_a_pull(folder):
     # The pull brought "added.ts", so leaving it out needs a yes, and the others don't.
     assert result.exit_code == 1
     assert "Changed since version 5:\n  added.ts (deleted)\n  app.ts\n  other.ts\n" in result.output
-    assert "undoes what the pull brought:\n  added.ts\nError" in result.output
+    assert "undoes what the pull brought:\n  added.ts (deleted)\nError" in result.output
+
+
+CODE = "".join(f"line {number}\n" for number in range(20))
+THEIRS = CODE.replace("line 7\n", "their line\ntheir other line\n")
+
+
+def pulled_on_a_branch(folder, start, **files):
+    """Pushes `files` from a new branch of a repository that starts with `start`, pulls what a colleague
+    makes of "app.ts" there, commits that and goes back to the first branch."""
+    linked(folder)
+    write(folder, start)
+    git(folder, "init", "-q", "-b", "main")
+    git(folder, "add", ".")
+    git(folder, "commit", "-qm", "Start")
+    git(folder, "switch", "-qc", "feature")
+    write(folder, {"app.ts": CODE, **files})
+    assert run(push_api(), ["push"]).exit_code == 0
+    api = pull_api({**MANIFEST, **files, "app.ts": THEIRS})
+    assert run(api, ["pull"]).exit_code == 0
+    git(folder, "add", ".")
+    git(folder, "commit", "-qm", "Feature")
+    git(folder, "switch", "-q", "main")
+    return api
+
+
+@pytest.mark.parametrize(
+    "start, lost",
+    [
+        pytest.param({}, "app.ts (deleted)", id="the file is not there"),
+        pytest.param({"app.ts": CODE.replace("line 15", "older line")}, "app.ts", id="the file is older"),
+        pytest.param({"app.ts": "all other\n"}, "app.ts", id="the file is another one"),
+    ],
+)
+def test_push_asks_when_another_branch_lacks_what_a_pull_brought(folder, start, lost):
+    api = pulled_on_a_branch(folder, start)
+
+    # Another pull in between brings nothing back by itself.
+    result = run(api, ["pull"])
+    assert result.exit_code == 0, result.output
+    assert "What an earlier pull changed in these files is gone" in result.output
+
+    result = run(push_api(), ["push"])
+    assert result.exit_code == 1
+    assert f"undoes what the pull brought:\n  {lost}\nError" in result.output
+
+    assert run(api, ["pull", "--force"]).exit_code == 0
+    api = push_api()
+    assert run(api, ["push"]).exit_code == 0
+    assert uploaded_files(api)["app.ts"] == THEIRS
+
+
+def pulled_code(folder, theirs, own=CODE, version_id="v-3"):
+    """Has a colleague make `theirs` of the folder's "app.ts", and pulls that."""
+    linked(folder, version_id=version_id, files={**MANIFEST, "app.ts": CODE})
+    write(folder, {"app.ts": own})
+    result = run(pull_api({**MANIFEST, "app.ts": theirs}), ["pull", *([] if version_id else ["--force"])])
+    assert result.exit_code == 0, result.output
+
+
+def asked_about(folder, *args):
+    """Pushes, and returns the files that it asks about because a pull changed them."""
+    result = run(push_api(), ["push", *args])
+    _, found, names = result.output.partition("undoes what the pull brought:\n")
+    assert result.exit_code == (1 if found and not args else 0), result.output
+    listed = itertools.takewhile(lambda line: line.startswith("  "), names.splitlines())
+    return [line.strip() for line in listed]
+
+
+def test_push_asks_when_a_file_that_a_pull_deleted_is_back_in_another_form(folder):
+    pulled(folder)
+    write(folder, {"gone.ts": "older"})
+
+    assert asked_about(folder) == ["gone.ts"]
+
+
+def test_push_asks_when_a_checkout_brings_back_what_the_first_pull_replaced(folder):
+    pulled_code(folder, THEIRS, version_id=None)
+    (folder / "app.ts").write_bytes(CODE.replace("\n", "\r\n").encode())
+
+    assert asked_about(folder) == ["app.ts"]
+
+
+def test_push_looks_for_the_changes_of_each_pull(folder):
+    pulled_code(folder, THEIRS)
+    both = THEIRS.replace("line 12\n", "their third\ntheir fourth\n")
+    api = pull_api({**MANIFEST, "app.ts": both})
+    api.files["/v1/site-versions/v-3/download"] = archive({**MANIFEST, "app.ts": THEIRS})
+    held = read_state(folder).sites[SITE_ID]
+    write_state(folder, State(sites={SITE_ID: dataclasses.replace(held, version_id="v-3")}))
+    assert run(api, ["pull"]).exit_code == 0
+
+    # One pull's change is there, and the other's isn't.
+    write(folder, {"app.ts": both.replace("their line\ntheir other line\n", "line 7\n")})
+    assert asked_about(folder) == ["app.ts"]
+    write(folder, {"app.ts": both.replace("their third\ntheir fourth\n", "line 12\n")})
+    assert asked_about(folder) == ["app.ts"]
+
+
+def test_push_does_not_look_for_lines_that_a_later_version_dropped(folder):
+    pulled_code(folder, THEIRS)
+    later = CODE.replace("line 12\n", "their third\n")
+    held = read_state(folder).sites[SITE_ID]
+    write_state(folder, State(sites={SITE_ID: dataclasses.replace(held, version_id="v-3")}))
+    assert run(pull_api({**MANIFEST, "app.ts": later}), ["pull"]).exit_code == 0
+
+    write(folder, {"app.ts": later + "mine\n"})
+    assert asked_about(folder) == []
+
+
+def test_push_looks_only_for_what_the_last_push_still_had(folder):
+    lines = ["one of theirs\n", "two of theirs\n", "three of theirs\n", "four of theirs\n"]
+    pulled_code(folder, CODE + "".join(lines))
+
+    write(folder, {"app.ts": CODE + lines[0]})
+    assert asked_about(folder) == ["app.ts"]
+    write(folder, {"app.ts": CODE + "".join(lines[:2])})
+    assert asked_about(folder) == []
+    write(folder, {"app.ts": CODE + lines[0]})
+    assert asked_about(folder) == []
+    write(folder, {"app.ts": CODE})
+    assert asked_about(folder) == ["app.ts"]
+
+
+def test_push_asks_no_more_about_a_file_that_it_left_out(folder):
+    write(folder, {".gitignore": "app.ts\n"})
+    git(folder, "init", "-q")
+    pulled_code(folder, THEIRS)
+    assert run(push_api(), ["push", "--allow-undo"]).exit_code == 0
+
+    git(folder, "add", "--force", "app.ts")
+    assert asked_about(folder) == []
+
+
+def test_a_second_try_of_the_first_pull_knows_what_the_first_replaced(folder, monkeypatch):
+    linked(folder)
+    write(folder, {"app.ts": CODE, "other.ts": CODE})
+    api = pull_api({**MANIFEST, "app.ts": THEIRS, "other.ts": THEIRS})
+    with monkeypatch.context() as patched:
+        stop_after(patched, "app.ts")
+        assert run(api, ["pull", "--force"]).exit_code == 1
+    assert run(api, ["pull", "--force"]).exit_code == 0
+
+    (folder / "app.ts").write_bytes(CODE.replace("\n", "\r\n").encode())
+    assert asked_about(folder) == ["app.ts"]
+
+
+def test_push_asks_when_a_file_came_with_git_and_another_branch_lacks_it(folder):
+    linked(folder, version_id="v-3", files={**MANIFEST, "app.ts": CODE})
+    write(folder, {"app.ts": THEIRS})
+    api = pull_api({**MANIFEST, "app.ts": THEIRS})
+    api.files["/v1/site-versions/v-3/download"] = archive({**MANIFEST, "app.ts": CODE})
+    assert run(api, ["pull"]).exit_code == 0
+
+    write(folder, {"app.ts": CODE.replace("line 15", "older line")})
+
+    assert asked_about(folder) == ["app.ts"]
+
+
+def test_push_asks_when_git_gave_a_file_other_line_endings(folder):
+    pulled_code(folder, THEIRS)
+
+    # What `git restore` writes when core.autocrlf is on.
+    (folder / "app.ts").write_bytes(CODE.replace("\n", "\r\n").encode())
+    assert asked_about(folder) == ["app.ts"]
+
+    (folder / "app.ts").write_bytes(THEIRS.replace("\n", "\r\n").encode())
+    assert asked_about(folder) == []
+
+
+def test_push_asks_after_the_first_pull_when_a_checkout_takes_files_out(folder):
+    linked(folder)
+    git(folder, "init", "-q")
+    git(folder, "add", ".")
+    git(folder, "commit", "-qm", "Start")
+    # One file came with git before, and the pull only takes a line out of the other.
+    write(folder, {"app.ts": THEIRS, "main.ts": CODE + "mine\n"})
+    assert run(pull_api({**MANIFEST, "app.ts": THEIRS, "main.ts": CODE}), ["pull", "--force"]).exit_code == 0
+
+    git(folder, "stash", "--include-untracked", "--", "app.ts", "main.ts")
+
+    result = run(push_api(), ["push"])
+    assert "undoes what the pull brought:\n  app.ts (deleted)\n  main.ts (deleted)\nError" in result.output
+
+
+def changed(folder, content):
+    write(folder, {"app.ts": content})
+
+
+def moved(folder, content):
+    (folder / "app.ts").unlink()
+    write(folder, {"main.ts": content})
+
+
+def split(folder, content):
+    write(folder, {"app.ts": CODE.replace("line 7\n", ""), "part.ts": content})
+
+
+@pytest.mark.parametrize(
+    "change, content",
+    [
+        pytest.param(changed, THEIRS.replace("line 3\n", "mine\n"), id="changed elsewhere"),
+        pytest.param(changed, THEIRS.replace("their line\n", "mine\n"), id="a part of it changed"),
+        pytest.param(changed, "  " + THEIRS.replace("\n", "\n  "), id="formatted"),
+        pytest.param(moved, THEIRS, id="moved"),
+        pytest.param(moved, THEIRS.replace("line 3\n", "mine\n"), id="moved and changed"),
+        pytest.param(split, "their line\ntheir other line\n", id="partly moved"),
+    ],
+)
+@pytest.mark.parametrize("own", [CODE, THEIRS], ids=["pulled", "the same at the first pull"])
+def test_push_does_not_ask_about_a_file_that_somebody_goes_on_with(folder, change, content, own):
+    pulled_code(folder, THEIRS, own, version_id="v-3" if own == CODE else None)
+
+    change(folder, content)
+
+    assert asked_about(folder) == []
+
+
+def test_push_asks_no_more_after_a_yes(folder):
+    pulled_code(folder, THEIRS)
+    write(folder, {"app.ts": THEIRS.replace("their line\ntheir other line\n", "mine\n")})
+    assert asked_about(folder) == ["app.ts"]
+    assert asked_about(folder, "--allow-undo") == ["app.ts"]
+
+    write(folder, {"app.ts": CODE})
+    assert asked_about(folder) == []
+
+
+@pytest.mark.parametrize("path", ["app.ts", "other.ts"])
+def test_push_asks_when_lines_that_a_pull_took_out_are_back(folder, path):
+    pulled_code(folder, CODE.replace("line 7\nline 8\n", ""))
+
+    write(folder, {path: CODE.replace("line 15", "older line")})
+
+    assert asked_about(folder) == (["app.ts"] if path == "app.ts" else [])
 
 
 def test_push_judges_the_code_that_it_uploads(folder, monkeypatch):
@@ -661,20 +900,22 @@ def test_a_yes_to_replace_own_files_does_not_count_for_the_next_try(folder, monk
     base, newest = ({**MANIFEST, "a.ts": content, "b.ts": content} for content in ("old", "theirs"))
     linked(folder, version_id="v-3", files=base)
     write(folder, {"a.ts": "mine", "b.ts": "mine"})
+    api = pull_api(newest)
+    api.files["/v1/site-versions/v-3/download"] = archive(base)
     with monkeypatch.context() as patched:
         stop_after(patched, "a.ts")
-        result = run(pull_api(newest), ["pull", "--force"])
+        result = run(api, ["pull", "--force"])
     assert result.exit_code == 1
     assert "Your copies of the files that the version replaces are in" in result.output
 
-    result = run(pull_api(newest), ["pull"])
+    result = run(api, ["pull"])
 
     assert result.exit_code == 1
     assert "wrote nothing:\n  b.ts\n" in result.output
     assert (folder / "b.ts").read_text() == "mine"
 
     # The next push knows the files that the first try replaced.
-    assert run(pull_api(newest), ["pull", "--force"]).exit_code == 0
+    assert run(api, ["pull", "--force"]).exit_code == 0
     write(folder, {"a.ts": "mine"})
     assert "undoes what the pull brought:\n  a.ts\n" in run(push_api(), ["push"]).output
 

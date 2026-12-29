@@ -23,6 +23,9 @@ Digests = dict[str, str]
 # The digests that files had before pulls changed them, with None for a file that wasn't there.
 Replaced = dict[str, list[str | None]]
 
+# Marks of the lines that pulls brought into files, a list for each pull. See dynamiq.cli.sites.lines.
+Brought = dict[str, list[list[str]]]
+
 
 @dataclass
 class Held:
@@ -35,6 +38,9 @@ class Held:
     # A file that has one of these again lost what a pull brought, for example to a git checkout.
     replaced: Replaced = field(default_factory=dict)
 
+    # So did a file that has most of these lines no more, whatever else it holds now.
+    brought: Brought = field(default_factory=dict)
+
 
 @dataclass
 class Pull:
@@ -44,6 +50,7 @@ class Pull:
     version_id: str
     version: int
     replaced: Replaced = field(default_factory=dict)
+    brought: Brought = field(default_factory=dict)
 
 
 @dataclass

@@ -542,25 +542,26 @@ def _push(api: ApiClient, root: Path, site_id: str, force: bool, allow_undo: boo
             _say(f"Left out {len(source.links)} symbolic links, which a site's code can't hold: {shown}")
         if source.submodules:
             _say(f"Left out git submodules, whose code a push doesn't hold: {', '.join(source.submodules)}")
+        dropped = []
         if held:
             _say_changes(held, source.files)
-            _ask_about_undoing(root, held, source.files, allow_undo, at)
+            dropped = _ask_about_undoing(root, held, source.files, allow_undo, at)
         _say(f"Uploading {len(source.files)} files ({max(1, source.size >> 10)} KB) from {root}")
         version = _upload(api, site_id, source.path, held.version_id if held else None, force, at)
     finally:
         source.path.unlink(missing_ok=True)
     # Whatever becomes of the build, this is the version that the folder now holds.
-    replaced = add_replaced(held.replaced if held else {}, now=source.files)
-    state.sites[site_id] = Held(version["id"], version["version"], source.files, replaced)
+    replaced, brought = pull.after_push(held, source.files, dropped, root) if held else ({}, {})
+    state.sites[site_id] = Held(version["id"], version["version"], source.files, replaced, brought)
     write_state(root, state)
     return version
 
 
-def _ask_about_undoing(root: Path, held: Held, files: Digests, allowed: bool, at: str) -> None:
-    """Asks before a push that takes something away from the version that the folder holds without
-    anybody here having deleted or changed it."""
+def _ask_about_undoing(root: Path, held: Held, files: Digests, allowed: bool, at: str) -> list[str]:
+    """Asks before a push that takes something away from the version that the folder holds although
+    maybe nobody here meant to. Returns the files that this is about."""
     left_out = pull.left_out(files, held.files, root)
-    undone = [name for name in pull.undone(files, held.files, held.replaced, root) if name not in left_out]
+    undone = [name for name in pull.undone(files, held, root) if name not in left_out]
     ways = []
     if left_out:
         _say(
@@ -570,13 +571,18 @@ def _ask_about_undoing(root: Path, held: Held, files: Digests, allowed: bool, at
         ways.append("keep a file that git ignores with `git add --force FILE`")
     if undone:
         _say(
-            "These files are as they were before a pull changed them, for example because of a git checkout, so the "
-            f"push undoes what the pull brought:\n{_listed(undone)}"
+            "What a pull changed in these files is gone, for example because of a git checkout, so the push undoes "
+            f"what the pull brought:\n{_listed([_with_fate(name, files) for name in undone])}"
         )
         ways.append(f"get the changes back with `dynamiq site pull{at} --force`")
     if ways and not allowed:
         hint = f"{', '.join(ways)}, or push all the same with `dynamiq site push{at} --allow-undo`."
         _confirm("Push anyway?", hint[0].upper() + hint[1:])
+    return left_out + undone
+
+
+def _with_fate(name: str, files: Digests) -> str:
+    return name if name in files else f"{name} (deleted)"
 
 
 def _say_changes(held: Held, files: Digests) -> None:
@@ -584,8 +590,7 @@ def _say_changes(held: Held, files: Digests) -> None:
     if not changed:
         _say(f"Nothing changed since version {held.version}.")
         return
-    names = [name if name in files else f"{name} (deleted)" for name in changed]
-    _say(f"Changed since version {held.version}:\n{_listed(names)}")
+    _say(f"Changed since version {held.version}:\n{_listed([_with_fate(name, files) for name in changed])}")
 
 
 def _at(site_id: str) -> str:
@@ -699,7 +704,7 @@ def pull_site(
         )
     if result.undone:
         _say(
-            "These files are as they were before an earlier pull changed them, for example because of a git checkout. "
+            "What an earlier pull changed in these files is gone, for example because of a git checkout. "
             f"`dynamiq site pull --version {version['version']}{at} --force` takes the version's copies:\n"
             f"{_listed(result.undone)}"
         )
@@ -732,11 +737,11 @@ def _pull(api: ApiClient, root: Path, site_id: str, version: dict, force: bool) 
     state = read_state(root)
     _refuse_during_a_pull(state, version["id"])
     held = state.sites.get(site_id)
-    before = held.replaced if held else {}
+    started = state.pull or Pull(site_id, version["id"], version["version"])
     aside = None
     with tempfile.TemporaryDirectory(prefix="pull-", dir=local_folder(root)) as folder:
-        target, files = _download(api, version["id"], Path(folder))
-        result = pull.plan(root, held.files if held else None, files, before)
+        target, files = _download(api, version["id"], Path(folder) / "version")
+        result = pull.plan(root, held, files)
         if force:
             own = pull.take_version(result)
             pull.check_folders(result, root)
@@ -747,14 +752,17 @@ def _pull(api: ApiClient, root: Path, site_id: str, version: dict, force: bool) 
         else:
             pull.check_folders(result, root)
 
-        replaced = add_replaced(
-            before, state.pull.replaced if state.pull else {}, result.replaced(), now=result.version
-        )
+        replaced = add_replaced(held.replaced if held else {}, started.replaced, result.replaced(), now=result.version)
+        base = None
+        if held and pull.needs_base(result):
+            base, _ = _download(api, held.version_id, Path(folder) / "base")
+        # The first of several tries saw what the folder had before.
+        brought = pull.brought(result, held, root, target, base) | started.brought
         if result.write or result.delete:
-            state.pull = Pull(site_id, version["id"], version["version"], replaced)
+            state.pull = Pull(site_id, version["id"], version["version"], replaced, brought)
             write_state(root, state)
             pull.apply(result, root, target)
-    state.sites[site_id] = Held(version["id"], version["version"], result.version, replaced)
+    state.sites[site_id] = Held(version["id"], version["version"], result.version, replaced, brought)
     state.pull = None
     write_state(root, state)
     return result, aside
@@ -783,7 +791,7 @@ def _left_out(root: Path, names: Iterable[str]) -> list[str]:
 def _download(api: ApiClient, version_id: str, folder: Path) -> tuple[Path, Digests]:
     """Unpacks the code of the version into a new folder in `folder`."""
     archive, target = folder / "code.tar.gz", folder / "code"
-    target.mkdir()
+    target.mkdir(parents=True)
     try:
         with api.stream(f"/v1/site-versions/{version_id}/download", timeout=UPLOAD_TIMEOUT_SECONDS) as response:
             if not ok(response):
@@ -808,7 +816,7 @@ def _conflict(result: pull.Plan, version: dict, at: str) -> str:
         )
     if result.undone:
         message += (
-            f"These are as they were before an earlier pull changed them, and --force replaces them too:\n"
+            f"What an earlier pull changed in these is gone, and --force replaces them too:\n"
             f"{_listed(result.undone)}\n"
         )
     return message + (

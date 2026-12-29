@@ -6,6 +6,7 @@ import pytest
 
 from dynamiq.cli.sites import pull, source
 from dynamiq.cli.sites.pull import PullError, digests, undone, unpack
+from dynamiq.cli.sites.state import Held
 
 
 def write(folder, files):
@@ -24,15 +25,23 @@ def read(folder):
 class Merge:
     """A folder made from the version `base`, into which the version `target` comes."""
 
-    def __init__(self, tmp_path, here, base, target, replaced=None):
+    def __init__(self, tmp_path, here, base, target, replaced=None, brought=None):
         self.root = write(tmp_path / "here", here)
-        self.base = None if base is None else digests(write(tmp_path / "base", base))
+        self.held = None
+        if base is not None:
+            self.held = Held("v-1", 1, digests(write(tmp_path / "base", base)), replaced or {}, brought or {})
         self.target = write(tmp_path / "target", target)
-        self.replaced = replaced
         self.plan()
 
     def plan(self):
-        self.result = pull.plan(self.root, self.base, digests(self.target), self.replaced)
+        self.result = pull.plan(self.root, self.held, digests(self.target))
+
+    def finish(self):
+        """Has the folder hold the version that came, as the end of a pull does."""
+        self.held = Held("v-2", 2, self.result.version, self.result.replaced())
+
+    def undone(self):
+        return undone(digests(self.root), self.held, self.root)
 
     def take_version(self):
         return pull.take_version(self.result)
@@ -96,7 +105,8 @@ def test_a_file_that_got_another_case_stays(tmp_path):
     merge = Merge(tmp_path, here={"App.tsx": "same"}, base={"App.tsx": "same"}, target={"app.tsx": "same"})
 
     assert merge.apply() == {"app.tsx": "same"}
-    assert undone(digests(merge.root), digests(merge.root), merge.result.replaced(), merge.root) == []
+    merge.finish()
+    assert merge.undone() == []
 
 
 def test_a_file_with_other_capitals_is_not_overwritten(tmp_path, ignores_case):
@@ -179,12 +189,12 @@ def test_a_file_can_become_a_folder_and_a_folder_a_file(tmp_path):
     assert merge.apply() == as_folder
 
     # What the file had before doesn't stand in the way of the next pull.
-    merge.base, merge.replaced = digests(merge.root), merge.result.replaced()
+    merge.finish()
     merge.target = write(tmp_path / "next", {**as_folder, "app/index.ts": "next"})
     merge.plan()
     assert merge.apply() == {**as_folder, "app/index.ts": "next"}
 
-    merge.base = digests(merge.root)
+    merge.finish()
     merge.target = write(tmp_path / "last", as_file)
     (merge.root / "app" / "empty").mkdir()
     merge.plan()
@@ -261,7 +271,7 @@ def test_windows_keeps_what_the_version_says_about_executables(tmp_path, monkeyp
     pull.apply(pull.plan(root, None, files), root, target)
     write(root, {"run.sh": "mine"})
 
-    result = pull.plan(root, files, files)
+    result = pull.plan(root, Held("v-1", 1, files), files)
     packed = source.pack(root, files)
     packed.path.unlink()
 
@@ -273,7 +283,7 @@ def test_windows_notices_an_undone_file_that_also_became_executable(tmp_path, mo
     monkeypatch.setattr(source, "WINDOWS", True)
     merge = Merge(tmp_path, here={"run.sh": "old"}, base={"run.sh": "old"}, target={"run.sh": "new"})
     version = {name: f"{digest}+x" for name, digest in digests(merge.target).items()}
-    result = pull.plan(merge.root, merge.base, version)
+    result = pull.plan(merge.root, merge.held, version)
     replaced = result.replaced()
     pull.apply(result, merge.root, merge.target)
     write(merge.root, {"run.sh": "old"})
@@ -281,8 +291,9 @@ def test_windows_notices_an_undone_file_that_also_became_executable(tmp_path, mo
     packed = source.pack(merge.root, version)
     packed.path.unlink()
 
-    assert undone(packed.files, version, replaced, merge.root) == ["run.sh"]
-    assert pull.plan(merge.root, version, version, replaced).undone == ["run.sh"]
+    held = Held("v-2", 2, version, replaced)
+    assert undone(packed.files, held, merge.root) == ["run.sh"]
+    assert pull.plan(merge.root, held, version).undone == ["run.sh"]
 
 
 def test_windows_does_not_miss_that_a_file_could_not_be_run(tmp_path, monkeypatch):
@@ -290,7 +301,7 @@ def test_windows_does_not_miss_that_a_file_could_not_be_run(tmp_path, monkeypatc
     merge = Merge(tmp_path, here={"run.sh": "same"}, base={"run.sh": "same"}, target={"run.sh": "same"})
     version = {name: f"{digest}+x" for name, digest in digests(merge.target).items()}
 
-    assert pull.plan(merge.root, merge.base, version).replaced() == {}
+    assert pull.plan(merge.root, merge.held, version).replaced() == {}
 
 
 @pytest.mark.parametrize("target", ["old", "mine"], ids=["edited here", "edited on both sides"])
@@ -299,7 +310,7 @@ def test_windows_does_not_take_an_executable_file_for_a_conflict(tmp_path, monke
     merge = Merge(tmp_path, here={"run.sh": "mine"}, base={"run.sh": "old"}, target={"run.sh": target})
     version = {name: f"{digest}+x" for name, digest in digests(merge.target).items()}
 
-    result = pull.plan(merge.root, merge.base, version)
+    result = pull.plan(merge.root, merge.held, version)
 
     assert (result.conflicts, result.write, result.kept) == ([], [], ["run.sh"] if target == "old" else [])
 
@@ -309,12 +320,13 @@ def test_a_file_as_it_was_before_an_earlier_pull_is_named_and_kept(tmp_path):
     merge = Merge(tmp_path, here=first, base=first, target=second)
     merge.apply()
     replaced = merge.result.replaced()
-    assert undone(digests(merge.root), digests(merge.root), replaced, merge.root) == []
+    merge.finish()
+    assert merge.undone() == []
 
     here = {"a.ts": "first", "b.ts": "mine"}
     merge = Merge(tmp_path, here=here, base=second, target=second, replaced=replaced)
 
-    assert undone(digests(merge.root), merge.base, replaced, merge.root) == ["a.ts"]
+    assert merge.undone() == ["a.ts"]
     assert (merge.result.undone, merge.result.kept) == (["a.ts"], ["a.ts", "b.ts"])
     assert merge.apply() == here
 
@@ -329,7 +341,7 @@ def test_a_file_that_came_back_with_its_earlier_capitals_is_undone(tmp_path, ign
     replaced = first.result.replaced()
     merge = Merge(tmp_path, here={"App.ts": "old"}, base=version, target=version, replaced=replaced)
 
-    assert undone(digests(merge.root), merge.base, replaced, merge.root) == ["app.ts"]
+    assert merge.undone() == ["app.ts"]
     assert merge.result.undone == ["app.ts"]
     assert merge.take_version() == ["App.ts"]
     assert merge.apply() == version
@@ -351,7 +363,7 @@ def test_a_file_of_the_version_that_got_other_capitals_is_not_undone(tmp_path, i
     version = {name.replace("a", "A"): "same"}
     merge = Merge(tmp_path, here={"App.ts": "same"}, base=version, target=version, replaced=replaced)
 
-    assert undone(digests(merge.root), merge.base, replaced, merge.root) == []
+    assert merge.undone() == []
     assert merge.result.undone == []
 
 

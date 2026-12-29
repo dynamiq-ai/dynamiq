@@ -11,11 +11,22 @@ import tarfile
 import zlib
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
+from functools import cached_property
 from pathlib import Path, PurePosixPath
 
+from dynamiq.cli.sites import lines
 from dynamiq.cli.sites.link import LINK_FILE
-from dynamiq.cli.sites.source import EXECUTABLE, Spelling, file_digest, folded, same_file, through_link
-from dynamiq.cli.sites.state import Digests, Replaced, add_replaced
+from dynamiq.cli.sites.source import (
+    EXECUTABLE,
+    SourceError,
+    Spelling,
+    file_digest,
+    folded,
+    list_files,
+    same_file,
+    through_link,
+)
+from dynamiq.cli.sites.state import Brought, Digests, Held, Replaced, add_replaced
 
 _REFUSED_FOLDERS = {".git", LINK_FILE.parts[0]}
 
@@ -32,7 +43,7 @@ class Plan:
     # Files that only the folder changed.
     kept: list[str] = field(default_factory=list)
 
-    # Those of them that are again as they were before an earlier pull changed them.
+    # Those of them that lost what an earlier pull brought.
     undone: list[str] = field(default_factory=list)
 
     # Files that the folder and the version changed, each in its own way.
@@ -93,23 +104,24 @@ def _extract(tar: tarfile.TarFile, member: tarfile.TarInfo, target: Path) -> str
     return name.as_posix()
 
 
-def plan(root: Path, base: Digests | None, version: Digests, replaced: Replaced | None = None) -> Plan:
+def plan(root: Path, held: Held | None, version: Digests) -> Plan:
     """Compares the folder `root` with the version it was made from and the one to bring in. Without
-    a `base` every file that differs from the version is a conflict. `replaced` is what earlier pulls
-    replaced."""
-    replaced = replaced or {}
-    before = base or {}
+    the former, every file that differs from the version is a conflict."""
+    before = held.files if held else {}
+    replaced = held.replaced if held else {}
     names = sorted(before.keys() | version.keys() | replaced.keys())
     here, spelled = _digests_here(root, names, before)
     result = Plan(here=here, version=version, spelled=spelled)
+    pulled = _Pulled(root, here, held) if held else None
     for name in names:
-        if base is not None and before.get(name) != version.get(name):
+        # Without a version to compare with, all of this one counts as new.
+        if before.get(name) != version.get(name):
             result.changed[name] = [before.get(name)]
         now = here.get(name)
         same_there = same_file(version.get(name), before.get(name))
         if same_file(now, version.get(name)) and name not in spelled:
             continue
-        if same_there and _is_undone(name, spelled.get(name, name), here, before, replaced):
+        if same_there and pulled and pulled.is_undone(name, spelled.get(name, name)):
             result.kept.append(name)
             result.undone.append(name)
         elif same_file(now, version.get(name)):
@@ -234,25 +246,109 @@ def _identity(path: Path) -> tuple[int, ...] | None:
     return found.st_dev, found.st_ino, found.st_size, found.st_mtime_ns, found.st_ctime_ns
 
 
-def undone(files: Digests, held: Digests, replaced: Replaced, root: Path) -> list[str]:
-    """Those of the files to push that are again as they were before a pull changed them. `held` are
-    the files of the version that the folder holds."""
+def undone(files: Digests, held: Held, root: Path) -> list[str]:
+    """Those of the files to push that lost what a pull brought, and those that a pull deleted and that
+    are here again."""
     spelling = Spelling(root)
-    return sorted(n for n in replaced if _is_undone(n, spelling.of(n) or n, files, held, replaced))
+    pulled = _Pulled(root, files, held)
+    return sorted(n for n in held.replaced if pulled.is_undone(n, spelling.of(n) or n))
 
 
-def _is_undone(name: str, actual: str, files: Digests, held: Digests, replaced: Replaced) -> bool:
-    """Reports whether the file has again what a pull replaced. A git checkout may also give it back the
-    capital letters of then, so `actual` is how the disk spells it."""
-    before = replaced.get(name, ())
-    if any(same_file(files.get(name), earlier) for earlier in before):
-        return True
-    if name in files or actual not in files:
-        return False
-    same = {n for n, digest in held.items() if same_file(digest, files[actual])}
-    if folded(actual) in map(folded, same):  # Only its capital letters differ from the version.
-        return False
-    return any(same_file(files[actual], earlier) for earlier in before)
+class _Pulled:
+    """Finds out whether the folder still has what pulls brought into it. `files` are those of the
+    folder, and `held` is the version that it holds."""
+
+    def __init__(self, root: Path, files: Digests, held: Held) -> None:
+        self._root = root
+        self._files = files
+        self._held = held
+
+    def is_undone(self, name: str, actual: str) -> bool:
+        """Reports whether what pulls did to the file is gone. A git checkout may also give back the
+        capital letters of then, so `actual` is how the disk spells it."""
+        if name not in self._held.replaced:
+            return False
+        version = self._held.files.get(name)
+        if name not in self._files and actual not in self._files:
+            missing = version is not None and not (self._root / name).is_file()
+            return missing and not self._was_moved(name, version)
+        found = name if name in self._files else actual
+        now = self._files[found]
+        if found == name and version is None:  # A pull deleted it.
+            return True
+        same = {n for n, digest in self._held.files.items() if same_file(digest, now)}
+        if folded(found) in map(folded, same):  # At most its capital letters differ from the version.
+            return False
+        before = self._held.replaced[name]
+        return any(same_file(now, earlier) for earlier in before) or self._lost_lines(name, self._root / found)
+
+    def _lost_lines(self, name: str, path: Path) -> bool:
+        changes = self._held.brought.get(name, ())
+        here = lines.marks(path) if changes else set()
+        # The second look is slower, and only needed for code that moved to a new file.
+        return any(lines.is_gone(c, here) and lines.is_gone(c, here | self._new_lines) for c in changes)
+
+    def _was_moved(self, name: str, version: str) -> bool:
+        if any(same_file(file_digest(path, version), version) for path in self._new_files):
+            return True
+        # Lines that a pull took out are missing in every other file too.
+        changes = [c for c in self._held.brought.get(name, ()) if not c[0].startswith(lines.REMOVED)]
+        return bool(changes) and not any(lines.is_gone(c, self._new_lines) for c in changes)
+
+    @cached_property
+    def _new_files(self) -> list[Path]:
+        """Files of the folder that the version doesn't have."""
+        try:
+            names = list_files(self._root)
+        except SourceError:
+            return []
+        paths = (self._root / name for name in names if name not in self._held.files)
+        return [path for path in paths if path.is_file() and not path.is_symlink()]
+
+    @cached_property
+    def _new_lines(self) -> set[str]:
+        return set().union(*map(lines.marks, self._new_files))
+
+
+def brought(result: Plan, held: Held | None, root: Path, target: Path, base: Path | None) -> Brought:
+    """The lines that the pull brings, together with those of earlier ones that the version still has.
+    `base` has the files of the version that the folder was made from, unless `root` still has them."""
+    kept = {name: changes for name, changes in (held.brought if held else {}).items() if name in result.version}
+    for name in result.changed.keys() & result.version.keys():
+        # The folder's own file stands in for one of an unknown version, unless it is the same already.
+        own = not held and name in result.here and not same_file(result.here[name], result.version[name])
+        was_there = own or result.changed[name] != [None]
+        after = lines.marks(target / name)
+        change = lines.brought(lines.marks((base or root) / name) if was_there else set(), after)
+        changes = [*(lines.still(c, after) for c in kept.get(name, ())), change]
+        kept[name] = [c for c in changes if c]
+    return kept
+
+
+def needs_base(result: Plan) -> bool:
+    """Reports whether the folder has other files than the version it was made from where the pull
+    changes them, so that only that version can tell what is new."""
+    return any(
+        name in result.version and before is not None and not same_file(result.here.get(name), before)
+        for name, (before,) in result.changed.items()
+    )
+
+
+def after_push(held: Held, files: Digests, dropped: Iterable[str], root: Path) -> tuple[Replaced, Brought]:
+    """What stays of the pulls' changes to look for once the files are pushed. `dropped` are those that
+    somebody chose to push without them."""
+    dropped = set(dropped)
+    replaced = add_replaced({n: b for n, b in held.replaced.items() if n not in dropped}, now=files)
+    brought = {}
+    for name in held.brought.keys() & replaced.keys():
+        changes = held.brought[name]
+        if name in files and not same_file(files[name], held.files.get(name)):
+            here = lines.marks(root / name)
+            # Lines that somebody went on to change here are not looked for in the next push.
+            changes = [c for c in (lines.still(change, here) for change in changes) if c]
+        if changes:
+            brought[name] = changes
+    return replaced, brought
 
 
 def left_out(files: Digests, held: Digests, root: Path) -> list[str]:
