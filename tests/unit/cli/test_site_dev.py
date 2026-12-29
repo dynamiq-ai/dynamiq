@@ -1,5 +1,8 @@
 import hashlib
+import json
+import threading
 import time
+from http.server import BaseHTTPRequestHandler, HTTPServer
 
 import pytest
 
@@ -279,26 +282,81 @@ def test_only_the_edge_is_published_and_only_on_localhost(tmp_path):
     run.stop()
 
 
-class EdgeDocker(FakeDocker):
-    def __init__(self, running, answer=""):
-        super().__init__()
-        self.answers = {"inspect": "true\n" if running else "", "exec": answer}
+class Edge(BaseHTTPRequestHandler):
+    """Answers as the edge does to somebody who has its key."""
 
-    def run(self, *args, input=None, check=True):
-        super().run(*args)
-        return self.answers[args[0]]
+    def do_POST(self):
+        known = self.headers["Dynamiq-Run-Key"] == "key"
+        self.send_response(200 if known else 404)
+        self.end_headers()
+        answer = json.dumps({"status": "failed", "error": f"why {self.path}"})
+        self.wfile.write(answer.encode() if known else b"Not found")
+
+    def log_message(self, *args):
+        pass
 
 
-def test_run_schedule_asks_the_edge_of_this_folder(tmp_path):
-    docker = EdgeDocker(running=True, answer='{"status": "failed", "error": "why"}')
+@pytest.fixture
+def edge():
+    server = HTTPServer(("127.0.0.1", 0), Edge)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    yield f"http://127.0.0.1:{server.server_port}"
+    server.shutdown()
+    server.server_close()
 
-    assert local.run_schedule(tmp_path, "a/b", docker) == "why"
 
-    args = docker.calls[-1]
-    assert args[:2] == ("exec", local.container_prefix(tmp_path) + "-edge")
-    assert args[-1] == "http://127.0.0.1:8080/_dynamiq/schedules/a%2Fb"
+def announce(root, url, key="key"):
+    folder = root / ".dynamiq" / "local"
+    folder.mkdir(parents=True)
+    (folder / "dev.json").write_text(json.dumps({"url": url, "run_key": key}))
+
+
+def test_run_schedule_asks_the_edge_of_this_folder(tmp_path, edge, monkeypatch):
+    monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:1")
+    announce(tmp_path, edge)
+
+    assert local.run_schedule(tmp_path, "a/b") == "why /_dynamiq/schedules/a%2Fb"
 
 
 def test_run_schedule_needs_a_site_that_runs(tmp_path):
     with pytest.raises(DevError, match="dynamiq site dev"):
-        local.run_schedule(tmp_path, "report", EdgeDocker(running=False))
+        local.run_schedule(tmp_path, "report")
+
+
+def test_run_schedule_does_not_take_another_server_for_the_site(tmp_path, edge):
+    announce(tmp_path, edge, key="the key of a run that was killed")
+
+    with pytest.raises(DevError, match="No site runs"):
+        local.run_schedule(tmp_path, "report")
+
+
+def test_a_run_says_where_it_is_until_it_stops(tmp_path):
+    manifest(tmp_path)
+    run = Run(
+        root=tmp_path, port=9000, visitor=Visitor(email="a@example.com", name="A"), failures={}, docker=FakeDocker()
+    )
+    file = tmp_path / ".dynamiq" / "local" / "dev.json"
+
+    run.start_edge()
+    assert json.loads(file.read_text()) == {"url": "http://127.0.0.1:9000", "run_key": run.run_key}
+
+    run.stop()
+    assert not file.exists()
+
+
+@pytest.mark.parametrize(
+    ("value", "email", "name"),
+    [
+        ("ada@example.com", "ada@example.com", "ada"),
+        ("Ada Lovelace <ada@example.com>", "ada@example.com", "Ada Lovelace"),
+    ],
+)
+def test_parse_visitor(value, email, name):
+    visitor = local.parse_visitor(value)
+
+    assert (visitor.email, visitor.name) == (email, name)
+
+
+def test_parse_visitor_needs_an_address():
+    with pytest.raises(DevError, match="--as takes an email address"):
+        local.parse_visitor("ada")

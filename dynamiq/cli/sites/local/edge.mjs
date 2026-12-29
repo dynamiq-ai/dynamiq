@@ -8,19 +8,29 @@
 //   declared, the visitor's identity is valid and there when a call uses the visitor's account, and
 //   the limit per minute holds.
 //
-// The edge also runs a schedule when `dynamiq site run-schedule --local` asks for it from inside the
-// container. It never does so by itself.
+// The edge also runs a schedule when `dynamiq site run-schedule --local` asks for it, with the key that
+// only the folder of the site holds. It never does so by itself.
 //
-// The configuration comes from /config/config.json, which the CLI writes and rewrites; it is read
-// again for every request.
+// The configuration comes from a file that the CLI writes and rewrites; it is read again for every
+// request. The defaults of the settings below are those of the container; without Docker the CLI sets
+// them all.
 import { createHash, generateKeyPairSync, randomUUID, sign, verify } from "node:crypto";
 import { readFileSync } from "node:fs";
 import http from "node:http";
 import { pipeline } from "node:stream";
 
-const CONFIG_FILE = "/config/config.json";
-const SAMPLES = "/project/samples";
-const SITE = { host: "site", port: 8080 };
+const {
+  EDGE_CONFIG: CONFIG_FILE = "/config/config.json",
+  EDGE_SAMPLES: SAMPLES = "/project/samples",
+  EDGE_SITE_HOST = "site",
+  EDGE_SITE_PORT = "8080",
+  EDGE_HOST,
+  EDGE_PORT = "8080",
+  EDGE_GATEWAY_HOST,
+  EDGE_GATEWAY_PORT = "8081",
+  EDGE_ENDS_WITH_CLI,
+} = process.env;
+const SITE = { host: EDGE_SITE_HOST, port: Number(EDGE_SITE_PORT) };
 const TOKEN_TYPE = "site-identity+jwt";
 const SCHEDULE_TOKEN_TYPE = "site-schedule+jwt";
 const TOKEN_TTL = 60;
@@ -127,9 +137,14 @@ function siteRequestHeaders(req, cfg) {
   if (cookies.length) headers.cookie = cookies.join("; ");
   headers["x-forwarded-for"] = req.socket.remoteAddress ?? "";
   headers["x-forwarded-host"] = req.headers.host ?? "";
-  headers["x-forwarded-proto"] = "http";
+  headers["x-forwarded-proto"] = protocol(cfg);
   headers["dynamiq-identity"] = signIdentity(cfg);
   return headers;
+}
+
+// protocol is the one the browser uses, which is HTTPS when something in front of the edge ends it.
+function protocol(cfg) {
+  return new URL(cfg.site_url).protocol.slice(0, -1);
 }
 
 function isSiteCookie(name) {
@@ -214,7 +229,7 @@ function runSchedule(res, name, cfg) {
       "user-agent": "Dynamiq",
       "content-length": "0",
       "x-forwarded-host": host,
-      "x-forwarded-proto": "http",
+      "x-forwarded-proto": protocol(cfg),
       "dynamiq-schedule": token,
     },
   }, (r) => {
@@ -232,7 +247,7 @@ function runSchedule(res, name, cfg) {
 const edge = http.createServer((req, res) => {
   const cfg = config();
   const schedule = /^\/_dynamiq\/schedules\/([^/?]+)$/.exec(req.url)?.[1];
-  if (schedule && req.method === "POST" && /^(::1|(::ffff:)?127\.)/.test(req.socket.remoteAddress ?? "")) {
+  if (schedule && req.method === "POST" && req.headers["dynamiq-run-key"] === cfg.run_key) {
     runSchedule(res, schedule, cfg);
     return;
   }
@@ -480,6 +495,18 @@ const gateway = http.createServer((req, res) => {
   res.end(JSON.stringify({ error: { code: "not_found", message: "Not found." } }));
 });
 
-edge.listen(8080);
-gateway.listen(8081);
+// Without Docker, nothing else would end the edge and the site when the CLI is killed.
+if (EDGE_ENDS_WITH_CLI) {
+  process.stdin.resume().on("end", () => {
+    try {
+      process.kill(-config().site_group, "SIGTERM");
+    } catch {
+      // The site has ended already, or never started.
+    }
+    process.exit();
+  });
+}
+
+edge.listen(Number(EDGE_PORT), EDGE_HOST);
+gateway.listen(Number(EDGE_GATEWAY_PORT), EDGE_GATEWAY_HOST);
 console.log("edge: ready");

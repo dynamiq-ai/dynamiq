@@ -13,6 +13,7 @@ import queue
 import shlex
 import shutil
 import signal
+import subprocess  # nosec B404
 import tempfile
 import threading
 import time
@@ -31,6 +32,7 @@ from dynamiq.cli.commands.workflow import require_project
 from dynamiq.cli.config import Settings
 from dynamiq.cli.sites import local, pull
 from dynamiq.cli.sites.link import MANIFEST_FILE, find_root, read_site_id, resolve_site_id, write_link
+from dynamiq.cli.sites.local import plain
 from dynamiq.cli.sites.scaffold import TemplateError, copy_template, guide
 from dynamiq.cli.sites.source import SourceError, list_files, pack
 from dynamiq.cli.sites.state import (
@@ -290,68 +292,85 @@ def site_guide():
 @site.command("dev")
 @click.option("--port", type=int, default=8080, show_default=True, help="The port on localhost to open the site at.")
 @click.option(
-    "--as", "as_email", default=None, help="Show the site to this email address. Defaults to git's user.email."
+    "--as",
+    "visitor",
+    default=None,
+    metavar="EMAIL",
+    help='Show the site to this person, as "ada@example.com" or "Ada Lovelace <ada@example.com>". Defaults to you, '
+    "as git knows you.",
 )
 @click.option(
     "--fail", "failures", multiple=True, metavar="CONNECTOR/TOOL=CODE", help="Make a tool's calls fail with this code."
 )
 @click.option("--reset", is_flag=True, help="Start from an empty database.")
 @click.option("--watch", is_flag=True, help="Build and start again when a file changes.")
-def dev_site(port: int, as_email: str | None, failures: tuple[str, ...], reset: bool, watch: bool):
+@click.option(
+    "--no-docker", is_flag=True, help="Run the site's own dev script instead. See above for what it leaves out."
+)
+@click.option(
+    "--database",
+    envvar=plain.DATABASE_ENV,
+    metavar="URL",
+    help="With --no-docker: an empty Postgres database, used for nothing else, as its owner. Can also be given in "
+    f"{plain.DATABASE_ENV}.",
+)
+@click.option("--host", default=None, help="With --no-docker: the address to listen on.  [default: 127.0.0.1]")
+@click.option(
+    "--url", default=None, help="With --no-docker: where browsers open the site, when something passes them on to it."
+)
+def dev_site(
+    port: int,
+    visitor: str | None,
+    failures: tuple[str, ...],
+    reset: bool,
+    watch: bool,
+    no_docker: bool,
+    database: str | None,
+    host: str | None,
+    url: str | None,
+):
     """Run the site on this computer the way Dynamiq runs it. Needs Docker.
 
     The site is built from its Dockerfile out of the files a push uploads, and runs with a live
     site's limits on a network with no way out to the internet. Its SQL files run on a local
     Postgres. A local edge signs Dynamiq-Identity for you and applies the browser policy and the
     cookie rule; calls to connected services are answered from samples/CONNECTOR/TOOL.json.
+
+    With --no-docker, the site runs through the "dev" script of its package.json, and a change shows
+    at once. This needs Node.js and psql, and it leaves out part of what Docker shows: the site is not
+    built from its Dockerfile, runs with your rights, may write files and reaches the internet. So run
+    it once in Docker, or push it, before you rely on it.
     """
     root = find_root()
     if not (root / MANIFEST_FILE).is_file():
         raise click.ClickException(f"There is no {MANIFEST_FILE} in {root}.")
+    if not no_docker and (host or url):
+        raise click.UsageError("--host and --url work only with --no-docker.")
     try:
-        visitor = local.default_visitor()
-        if as_email:
-            visitor = local.Visitor(email=as_email, name=as_email.split("@")[0])
-        run = local.Run(root=root, port=port, visitor=visitor, failures=local.parse_failures(failures))
+        shared = {
+            "root": root,
+            "port": port,
+            "visitor": local.parse_visitor(visitor) if visitor else local.default_visitor(),
+            "failures": local.parse_failures(failures),
+        }
+        if no_docker:
+            run = plain.PlainRun(**shared, host=host or plain.LOCALHOST, public_url=url, database_url=database)
+        else:
+            run = local.Run(**shared)
         run.lock()
     except local.DevError as exc:
         raise click.ClickException(str(exc)) from exc
 
-    # Ctrl+C, closing the terminal or a kill all stop the containers.
+    # Ctrl+C, closing the terminal or a kill all stop what runs.
     for number in _STOP_SIGNALS:
         signal.signal(number, _interrupt)
 
     streams: list = []
     try:
-        if reset:
-            run.reset()
-        _say("Starting the database and the edge")
-        run.start()
-        streams.append(_follow(run, run.edge, "dynamiq"))
-        _start_site(run, streams, run.manifest)
-        _say(f"\nThe site is at http://localhost:{port}, seen by {visitor.email}. Press Ctrl+C to stop.\n")
-        for name in run.manifest.schedules:
-            _say(f"Try the schedule {name} with `dynamiq site run-schedule {name} --local`.")
-        known = local.snapshot(root) if watch else {}
-        while True:
-            time.sleep(1)
-            if not run.running(run.edge):
-                raise click.ClickException("The edge stopped. Its output above says why.")
-            if run.manifest.migrations is not None and not run.running(run.db):
-                raise click.ClickException("The database stopped. Run with --reset to start it over.")
-            if watch:
-                now = local.snapshot(root)
-                if now != known:
-                    known = now
-                    _say("\nA file changed: building again")
-                    try:
-                        _start_site(run, streams, local.read_manifest(root))
-                        _say(f"The site is at http://localhost:{port} again.")
-                    except (local.DevError, SourceError) as exc:
-                        _say(str(exc))
-                        _say("Waiting for the next change.")
-            elif not run.running(run.site):
-                raise click.ClickException("The site stopped. Its output above says why.")
+        if no_docker:
+            _run_plainly(run, reset)
+        else:
+            _run_in_docker(run, streams, reset, watch)
     except KeyboardInterrupt:
         pass
     except (local.DevError, SourceError) as exc:
@@ -362,6 +381,80 @@ def dev_site(port: int, as_email: str | None, failures: tuple[str, ...], reset: 
         for stream in streams:
             stream.terminate()
         run.stop()
+
+
+def _run_in_docker(run: local.Run, streams: list, reset: bool, watch: bool) -> None:
+    if reset:
+        run.reset()
+    _say("Starting the database and the edge")
+    run.start()
+    streams.append(_follow(run.output(run.edge), "dynamiq"))
+    _start_site(run, streams, run.manifest)
+    _say_where(run)
+    known = local.snapshot(run.root) if watch else {}
+    while True:
+        time.sleep(1)
+        if not run.running(run.edge):
+            raise click.ClickException("The edge stopped. Its output above says why.")
+        if run.manifest.migrations is not None and not run.running(run.db):
+            raise click.ClickException("The database stopped. Run with --reset to start it over.")
+        if watch:
+            now = local.snapshot(run.root)
+            if now != known:
+                known = now
+                _say("\nA file changed: building again")
+                try:
+                    _start_site(run, streams, local.read_manifest(run.root))
+                    _say(f"The site is at {run.url} again.")
+                except (local.DevError, SourceError) as exc:
+                    _say(str(exc))
+                    _say("Waiting for the next change.")
+        elif not run.running(run.site):
+            raise click.ClickException("The site stopped. Its output above says why.")
+
+
+def _run_plainly(run: plain.PlainRun, reset: bool) -> None:
+    """Keeps the site running until it is stopped. A mistake in the code, in an SQL file or in the
+    manifest is only shown: whoever works on the site mends it while this goes on."""
+    known = seen = run.snapshot()
+    run.start(reset)
+    _follow(run.edge, "dynamiq")
+    if run.manifest.migrations is not None and run.database.version != plain.POSTGRES_VERSION:
+        _say(f"This is Postgres {run.database.version}, and a live site has Postgres {plain.POSTGRES_VERSION}.")
+    _try_plainly(run)
+    _say_where(run)
+    while True:
+        time.sleep(1)
+        if not run.running(run.edge):
+            raise click.ClickException("The edge stopped. Its output above says why.")
+        if run.site is not None and not run.running(run.site):
+            raise click.ClickException("The site stopped. Its output above says why.")
+        now = run.snapshot()
+        if now != seen:
+            seen = now  # Somebody may still be writing it, and an SQL file runs only once.
+        elif now != known:
+            known = now
+            _say(f"\n{MANIFEST_FILE} or an SQL file changed")
+            _try_plainly(run)
+
+
+def _try_plainly(run: plain.PlainRun) -> None:
+    before = run.site
+    try:
+        for name in run.update(local.read_manifest(run.root)):
+            _say(f"Ran {name}")
+        if run.site is not before:
+            _follow(run.site, "site")
+        _wait_until_healthy(run, seconds=60)
+    except local.DevError as exc:
+        _say(str(exc))
+        _say("Waiting for the next change.")
+
+
+def _say_where(run: local.BaseRun) -> None:
+    _say(f"\nThe site is at {run.url}, seen by {run.visitor.email}. Press Ctrl+C to stop.\n")
+    for name in run.manifest.schedules:
+        _say(f"Try the schedule {name} with `dynamiq site run-schedule {name} --local`.")
 
 
 _STOP_SIGNALS = [s for s in (signal.SIGINT, signal.SIGTERM, getattr(signal, "SIGHUP", None)) if s is not None]
@@ -383,19 +476,22 @@ def _start_site(run, streams: list, manifest) -> None:
     _say("Building the site for linux/amd64")
     for name in run.update(manifest):
         _say(f"Ran {name}")
-    streams.append(_follow(run, run.site, "site"))
-    deadline = time.monotonic() + 120
+    streams.append(_follow(run.output(run.site), "site"))
+    _wait_until_healthy(run, seconds=120)
+
+
+def _wait_until_healthy(run, seconds: int) -> None:
+    deadline = time.monotonic() + seconds
     while not run.healthy():
         if not run.running(run.site):
             raise local.DevError("The site stopped before its health page answered. Its output above says why.")
         if time.monotonic() > deadline:
-            raise local.DevError(f"The health page {run.manifest.health} did not answer within 2 minutes.")
+            raise local.DevError(f"The health page {run.manifest.health} did not answer within {seconds} seconds.")
         time.sleep(1)
 
 
-def _follow(run, container: str, label: str):
-    # From the start: the container is new, and a site that fails at once prints before this runs.
-    process = run.docker.stream("logs", "-f", container)
+def _follow(process: subprocess.Popen, label: str) -> subprocess.Popen:
+    """Prints what the process writes, with the label in front, until it ends."""
 
     def pump():
         for line in process.stdout:
