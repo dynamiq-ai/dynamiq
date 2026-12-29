@@ -33,8 +33,10 @@ from dynamiq.cli.sites.local import (
     BaseRun,
     DevError,
     Manifest,
+    Migration,
     ask_edge,
     copy_id,
+    known_copy_id,
     migration_script,
     plan_migrations,
     read_manifest,
@@ -97,6 +99,17 @@ class DatabaseError(DevError):
     """The database given can't be used, which no change of the site's files mends."""
 
 
+class ReplacedError(DevError):
+    """The folder no longer holds the code that the run started with, so nothing in it is this run's."""
+
+
+def _require_copy(root: Path, copy: str) -> None:
+    if known_copy_id(root) != copy:
+        raise ReplacedError(
+            "Something else took the place of the code in this folder, or .dynamiq/local is gone. Start the run again."
+        )
+
+
 class Database:
     """The Postgres database given for the site, reached through psql.
 
@@ -127,7 +140,7 @@ class Database:
         self._password = unquote(password)
         self._login_password = secrets.token_hex(16)
         self._root = root
-        self._copy = ""
+        self._copy = copy_id(root)
         self._mark = ""
         self.opened = False
         self.version = 0
@@ -136,7 +149,6 @@ class Database:
 
     def open(self) -> None:
         """Checks that the database is fit for the site. Raises DatabaseError when it isn't."""
-        self._copy = copy_id(self._root)
         self._mark = f"{_MARK}{self._copy} {self._root.resolve()}"
         host, port, name, version, can_make_logins, in_use, _, mark = self._state()
         if in_use == "t" and mark != self._mark:
@@ -167,18 +179,15 @@ class Database:
     def migrate(self, root: Path, folder: str, reset: bool = False) -> list[str]:
         """Runs the SQL files not run yet, all or none, and returns their names. A `reset` empties the
         database first, unless one of the files fails."""
-        if copy_id(self._root) != self._copy:
-            raise DatabaseError("This folder has another copy of the code than when the run started. Start it again.")
-        pending = plan_migrations(root, folder, {} if reset else self._applied())
         with tempfile.TemporaryDirectory(prefix="dynamiq-site-dev-") as copies:
-            for m in pending:
-                try:
-                    content = (root / folder / m.name).read_bytes()
-                except OSError as exc:
-                    raise DevError(f'Could not read "{m.name}": {exc.strerror}.') from exc
-                if hashlib.sha256(content).hexdigest() != m.checksum:
-                    raise DevError(f'"{m.name}" changed while it was read. Save it again.')
-                (Path(copies) / m.name).write_bytes(content)
+            try:
+                pending = plan_migrations(root, folder, {} if reset else self._applied())
+                for m in pending:
+                    _copy_file(root / folder, m, Path(copies))
+            finally:
+                # Only now is it sure whose files these are: the look at the database may have waited while
+                # another copy of the code took the place of this one.
+                _require_copy(self._root, self._copy)
             script = migration_script(".", pending, self.login, self._login_password, first=self._claim(reset))
             try:
                 self._transact(script.removesuffix("COMMIT;\n"), Path(copies))
@@ -264,6 +273,16 @@ COMMENT ON SCHEMA dynamiq IS '{mark}';
         return {**os.environ, "PGCONNECT_TIMEOUT": "10", **({"PGPASSWORD": self._password} if self._password else {})}
 
 
+def _copy_file(folder: Path, migration: Migration, target: Path) -> None:
+    try:
+        content = (folder / migration.name).read_bytes()
+    except OSError as exc:
+        raise DevError(f'Could not read "{migration.name}": {exc.strerror}.') from exc
+    if hashlib.sha256(content).hexdigest() != migration.checksum:
+        raise DevError(f'"{migration.name}" changed while it was read. Save it again.')
+    (target / migration.name).write_bytes(content)
+
+
 def _reason(errors: bytes) -> str:
     """What psql says went wrong, without the paths of temporary copies."""
     prefix = rf"^psql:(\./)?(({_SCRIPT}|<stdin>):\d+: )?"
@@ -273,6 +292,8 @@ def _reason(errors: bytes) -> str:
 def _address(parts: SplitResult, host: str, port: str, name: str) -> str:
     """What follows the login in the address of the database `name` that psql reached at this host, for
     a program that knows none of psql's defaults."""
+    if set("?#") & set(name):
+        raise DatabaseError(f'The site can\'t reach the database "{name}": its driver allows no "?" or "#" in a name.')
     of_psql = ("host", "port", "user", "password", "dbname")
     query = [(k, v) for k, v in parse_qsl(parts.query, keep_blank_values=True) if k not in of_psql]
     if host.startswith("/"):  # The folder of a Unix socket.
@@ -280,7 +301,8 @@ def _address(parts: SplitResult, host: str, port: str, name: str) -> str:
         server = ""
     else:
         server = f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
-    return f"{server}/{quote(name, safe='')}" + (f"?{urlencode(query, quote_via=quote)}" if query else "")
+    # The driver of the site, pg, decodes a name with decodeURI, which leaves these as they are.
+    return f"{server}/{quote(name, safe=';/:@&=+$,')}" + (f"?{urlencode(query, quote_via=quote)}" if query else "")
 
 
 @dataclass
@@ -304,6 +326,7 @@ class PlainRun(BaseRun):
         self._check_package()
         self.database = Database(self.database_url, self.root) if self.database_url else None
         super().__post_init__()
+        self._copy = copy_id(self.root)
         self._sql_folder: str | None = None
         self._digests: dict[str, tuple[tuple[int, ...], str]] = {}
 
@@ -351,9 +374,14 @@ class PlainRun(BaseRun):
         self._start_edge()
         self.announce()
 
+    def require_copy(self) -> None:
+        """Raises ReplacedError when the folder no longer holds the code that the run started with."""
+        _require_copy(self.root, self._copy)
+
     def update(self, manifest: Manifest) -> list[str]:
         """Runs the new SQL files, tells the edge about the manifest and starts the site unless it runs
         already, then returns the names of the files. The site picks up its own code by itself."""
+        self.require_copy()
         ran = []
         if manifest.migrations is not None:
             self._open_database()
@@ -377,7 +405,11 @@ class PlainRun(BaseRun):
             self.database.open()
 
     def edge_config(self) -> dict[str, Any]:
-        return {**super().edge_config(), "site_group": self.site.pid if self.site else None}
+        return {
+            **super().edge_config(),
+            "site_group": self.site.pid if self.site else None,
+            "host": urlsplit(self.public_url).netloc if self.public_url else None,
+        }
 
     def _start_edge(self) -> None:
         with resources.as_file(resources.files("dynamiq.cli.sites.local") / "edge.mjs") as script:

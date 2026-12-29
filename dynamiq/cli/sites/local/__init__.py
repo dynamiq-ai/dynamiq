@@ -57,6 +57,9 @@ SITE_LOGIN = "site"
 SITE_PASSWORD = "site"  # nosec B105
 
 _HEALTH_PATH = re.compile(r"/(?!/)[^?#\s\\]*")
+_OCTAL = re.compile(r"[-+]?0[0-7]+")
+_PREFIXED = re.compile(r"[-+]?0([xX][0-9a-fA-F]+|[oO][0-7]+|[bB][01]+)")
+_DECIMAL = re.compile(r"[-+]?(\.[0-9]+|[0-9]+(\.[0-9]*)?)([eE][-+]?[0-9]+)?")
 _MIGRATION_NAME = re.compile(r"^([0-9]{1,20})[_-][A-Za-z0-9._-]{1,150}\.sql$")
 
 
@@ -142,21 +145,36 @@ def _text(value: Any) -> str:
 
 
 def _number(value: Any) -> int:
-    number = yaml.safe_load(_text(value))
-    if type(number) is not int:  # A boolean is an int too.
-        raise TypeError(f"{value!r} is not a whole number")
-    return number
+    """A number as the server reads it, for which both 010 and 08 are 8, and both 3e1 and 30.7 are 30."""
+    text = _text(value)
+    digits = text if text.startswith("_") else text.replace("_", "")
+    if _OCTAL.fullmatch(digits):
+        number = int(digits, 8)
+    elif _PREFIXED.fullmatch(digits):
+        number = int(digits, 0)
+    elif _DECIMAL.fullmatch(digits):
+        number = int(digits) if digits.lstrip("+-").isdigit() else float(digits)
+    else:
+        raise TypeError(f"{value!r} is not a number")
+    if not -(2**63) <= number < 2**63:
+        raise TypeError(f"{value!r} is too large")
+    return int(number)
 
 
 def copy_id(root: Path) -> str:
     """Tells this copy of the code from every other one, also from the next in the same folder."""
-    path = local_folder(root) / COPY_FILE
-    with suppress(FileNotFoundError):
-        if known := path.read_text(encoding="utf-8").strip():
-            return known
+    if known := known_copy_id(root):
+        return known
     made = secrets.token_hex(16)
-    path.write_text(made + "\n", encoding="utf-8")
+    (local_folder(root) / COPY_FILE).write_text(made + "\n", encoding="utf-8")
     return made
+
+
+def known_copy_id(root: Path) -> str | None:
+    """The ID that `copy_id` gave the code in the folder, or None when it gave none."""
+    with suppress(FileNotFoundError, NotADirectoryError):
+        return (root / LOCAL_FOLDER / COPY_FILE).read_text(encoding="utf-8").strip() or None
+    return None
 
 
 def plan_migrations(root: Path, folder: str, applied: dict[str, str]) -> list[Migration]:

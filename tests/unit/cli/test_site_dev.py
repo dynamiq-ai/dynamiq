@@ -88,11 +88,51 @@ def test_read_manifest_takes_every_name_as_it_is_written(tmp_path, name):
     assert m.connectors == {name: {"slug": name, "account_owner": "site", "tools": {name: 30}}}
 
 
-@pytest.mark.parametrize(("limit", "want"), [("30", 30), ("010", 8), ("0x1F", 31), ("1_000", 1000), ("null", 0)])
+@pytest.mark.parametrize(
+    ("limit", "want"),
+    [
+        ("30", 30),
+        ("+5", 5),
+        ("-5", -5),
+        ("010", 8),
+        ("08", 8),
+        ("019", 19),
+        ("0_8", 8),
+        ("0O10", 8),
+        ("-0o7", -7),
+        ("0x1F", 31),
+        ("0b11", 3),
+        ("1_000", 1000),
+        ("1_", 1),
+        ("30.7", 30),
+        ("3.", 3),
+        (".5", 0),
+        ("1_0.5", 10),
+        ("3e1", 30),
+        ("1e-1", 0),
+        ("1e18", 10**18),
+        ("9223372036854775807", 2**63 - 1),
+        ("null", 0),
+        ("~", 0),
+        ("", 0),
+    ],
+)
 def test_read_manifest_reads_numbers_as_the_server_does(tmp_path, limit, want):
     manifest(tmp_path, f"connectors:\n  - name: a\n    tools:\n      - name: b\n        max_per_minute: {limit}\n")
 
     assert local.read_manifest(tmp_path).connectors["a"]["tools"] == {"b": want}
+
+
+@pytest.mark.parametrize(
+    "limit",
+    ["many", "on", "true", "_1", "0o9", "0x", "1:30", "3 0", "2026-12-29", ".inf", ".nan", "1e400", "1e19", "١"]
+    + [str(2**63)],
+)
+def test_read_manifest_refuses_a_number_that_the_server_refuses(tmp_path, limit):
+    manifest(tmp_path, f"connectors:\n  - name: a\n    tools:\n      - name: b\n        max_per_minute: {limit}\n")
+
+    with pytest.raises(DevError, match="dynamiq.site.yaml is not valid"):
+        local.read_manifest(tmp_path)
 
 
 @pytest.mark.parametrize("name", ["!!timestamp 2026-12-29", "!!timestamp 2026-13-45", "!!set {a}", "[a]", "null"])
@@ -218,10 +258,6 @@ def test_plan_refuses_files_in_folders(tmp_path):
     [
         "- a\n",
         "version: 1\nruntime: up\n",
-        "version: 1\nruntime:\n  health: /up\nconnectors:\n  - name: crm\n    tools:\n      - name: a\n"
-        "        max_per_minute: many\n",
-        "version: 1\nruntime:\n  health: /up\nconnectors:\n  - name: crm\n    tools:\n      - name: a\n"
-        "        max_per_minute: on\n",
         "version: 1\nruntime:\n  health: /up\nconnectors:\n  - tools: []\n",
         "version: 1\nruntime:\n  health: /up\ndatabase:\n  migrations: [a]\n",
         "version: 1\nruntime:\n  health: /up\nschedules:\n  - cron: 0 8 * * *\n",

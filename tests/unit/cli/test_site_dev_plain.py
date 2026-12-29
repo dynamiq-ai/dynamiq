@@ -19,7 +19,7 @@ from dynamiq.cli.commands import site as site_commands
 from dynamiq.cli.commands.site import _run_plainly, _Watch, site
 from dynamiq.cli.sites import local
 from dynamiq.cli.sites.local import DevError, Visitor, plain
-from dynamiq.cli.sites.local.plain import Database, DatabaseError, PlainRun
+from dynamiq.cli.sites.local.plain import Database, DatabaseError, PlainRun, ReplacedError
 
 URL = "postgres://owner:p%40ss@db.example.com:5433/site_dev?sslmode=require"
 
@@ -80,6 +80,20 @@ def test_the_password_of_the_database_stays_out_of_the_arguments(programs, tmp_p
 )
 def test_the_address_for_the_site_names_what_psql_reached(url, host, address):
     assert plain._address(urlsplit(url), host, "5433", "site_dev") == address
+
+
+@pytest.mark.parametrize(
+    ("name", "path"),
+    [("test+dev", "test+dev"), ("ada@local/dev", "ada@local/dev"), ("my %2F site", "my%20%252F%20site")],
+)
+def test_the_name_of_the_database_is_written_as_the_driver_of_the_site_reads_it(name, path):
+    assert plain._address(urlsplit("postgres:///x"), "localhost", "5432", name) == f"localhost:5432/{path}"
+
+
+@pytest.mark.parametrize("name", ["what?", "site#1"])
+def test_a_database_that_the_driver_of_the_site_cannot_name_is_refused(name):
+    with pytest.raises(DatabaseError, match=re.escape(name)):
+        plain._address(urlsplit("postgres:///x"), "localhost", "5432", name)
 
 
 def test_a_server_that_only_psql_would_reach_is_refused(programs, tmp_path, monkeypatch):
@@ -239,9 +253,32 @@ def test_code_that_takes_the_place_of_this_one_leaves_the_database_alone(folder,
     site_folder.mkdir()
     write_sql(site_folder, "0002_b.sql", "CREATE TABLE b (id int);")
 
-    with pytest.raises(DatabaseError, match="another copy of the code"):
+    with pytest.raises(ReplacedError):
         database.migrate(site_folder, "migrations", reset)
     assert sql(database_url, "SELECT to_regclass('a') IS NOT NULL AND to_regclass('b') IS NULL") == "t"
+
+
+def test_code_that_takes_the_place_of_this_one_while_the_database_answers_leaves_it_alone(
+    folder, database_url, monkeypatch
+):
+    site_folder = folder / "site"
+    site_folder.mkdir()
+    write_sql(site_folder, "0001_a.sql", "CREATE TABLE a (id int);")
+    database = opened(database_url, site_folder)
+    look = database._applied
+
+    def replaced():
+        applied = look()
+        site_folder.rename(folder / "moved")
+        site_folder.mkdir()
+        write_sql(site_folder, "0001_b.sql", "CREATE TABLE b (id int);")
+        return applied
+
+    monkeypatch.setattr(database, "_applied", replaced)
+
+    with pytest.raises(ReplacedError):
+        database.migrate(site_folder, "migrations")
+    assert sql(database_url, "SELECT to_regclass('a') IS NULL AND to_regclass('b') IS NULL") == "t"
 
 
 def test_a_reset_starts_the_database_over_unless_a_file_fails(folder, database_url):
@@ -337,7 +374,6 @@ def test_migrate_does_not_run_a_file_that_was_not_checked(folder, programs, monk
     write_sql(folder, "0001_a.sql", "SELECT 1;")
     monkeypatch.setattr(Database, "_applied", lambda _: {})
     monkeypatch.setattr(plain, "plan_migrations", lambda *_: [local.Migration("0001_a.sql", "of what it was before")])
-    monkeypatch.setattr(plain, "copy_id", lambda _: "")
 
     with pytest.raises(DevError, match="changed while it was read"):
         Database(URL, folder).migrate(folder, "migrations")
@@ -483,6 +519,7 @@ def test_the_site_runs_behind_the_edge(running, folder):
 
     assert headers["dynamiq-identity"]
     assert headers["x-forwarded-proto"] == "https"
+    assert headers["host"] == headers["x-forwarded-host"] == "8080-box.example.com"
     assert local.run_schedule(folder, "tidy") is None
     assert requests.post(f"{running.edge_url}/_dynamiq/schedules/tidy", timeout=5).status_code == 404
 
@@ -538,6 +575,30 @@ def test_a_port_in_use_is_named(running, folder):
     with pytest.raises(DevError, match=f"Port {running.port} is in use"):
         second.start()
     shutil.rmtree(second.config_dir)
+
+
+@needs_node
+def test_the_run_ends_when_other_code_takes_the_place_of_its_own(folder, monkeypatch):
+    site_folder = folder / "site"
+    site_folder.mkdir()
+    for name in ("dynamiq.site.yaml", "package.json", "server.mjs"):
+        shutil.copy(folder / name, site_folder / name)
+    run = plain_run(site_folder)
+    deadline = time.monotonic() + 20
+
+    def replace_once_healthy(seconds):
+        assert time.monotonic() < deadline
+        if run.healthy():
+            site_folder.rename(folder / "moved")
+            shutil.copytree(folder / "moved", site_folder, ignore=shutil.ignore_patterns(".dynamiq"))
+        time.sleep(seconds)
+
+    monkeypatch.setattr(site_commands, "time", SimpleNamespace(monotonic=time.monotonic, sleep=replace_once_healthy))
+    try:
+        with pytest.raises(ReplacedError, match="Start the run again"):
+            _run_plainly(run)
+    finally:
+        run.stop()
 
 
 @needs_node

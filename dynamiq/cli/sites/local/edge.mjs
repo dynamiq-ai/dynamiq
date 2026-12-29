@@ -135,8 +135,11 @@ function siteRequestHeaders(req, cfg) {
     .map((c) => c.trim())
     .filter((c) => isSiteCookie(c.split("=")[0]));
   if (cookies.length) headers.cookie = cookies.join("; ");
+  // What passes requests on to the edge may name itself here instead of the address in the browser.
+  const host = cfg.host ?? req.headers.host ?? "";
+  headers.host = host;
   headers["x-forwarded-for"] = req.socket.remoteAddress ?? "";
-  headers["x-forwarded-host"] = req.headers.host ?? "";
+  headers["x-forwarded-host"] = host;
   headers["x-forwarded-proto"] = protocol(cfg);
   headers["dynamiq-identity"] = signIdentity(cfg);
   return headers;

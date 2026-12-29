@@ -424,7 +424,7 @@ def _run_plainly(run: plain.PlainRun) -> None:
     code = None
     try:
         _update_plainly(run)
-    except plain.DatabaseError:
+    except (plain.DatabaseError, plain.ReplacedError):
         raise
     except local.DevError as exc:
         _say(f"{exc}\nWaiting for the next change.")
@@ -433,6 +433,7 @@ def _run_plainly(run: plain.PlainRun) -> None:
     _say_where(run)
     while True:
         time.sleep(1)
+        run.require_copy()
         if not run.running(run.edge):
             raise click.ClickException("The edge stopped. Its output above says why.")
         if run.running(run.site):
@@ -444,6 +445,8 @@ def _run_plainly(run: plain.PlainRun) -> None:
             _say("\nA file changed")
             try:
                 _update_plainly(run)
+            except plain.ReplacedError:
+                raise
             except local.DevError as exc:
                 _say(f"{exc}\nWaiting for the next change.")
 
