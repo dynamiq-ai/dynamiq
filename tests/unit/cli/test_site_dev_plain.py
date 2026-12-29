@@ -5,6 +5,7 @@ import re
 import shutil
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 from types import SimpleNamespace
@@ -413,8 +414,13 @@ def test_the_options_of_a_plain_run_need_it(folder, monkeypatch):
 
 def test_a_snapshot_of_the_code_does_not_read_a_named_pipe(folder, programs):
     os.mkfifo(folder / "app.pipe")
+    run, found = plain_run(folder), {}
+    look = threading.Thread(target=lambda: found.update(run.code_snapshot()), daemon=True)
 
-    assert "server.mjs" in plain_run(folder).code_snapshot()
+    look.start()
+    look.join(5)
+
+    assert "server.mjs" in found
 
 
 def test_a_snapshot_notices_the_manifest_and_the_sql_files_only(folder, programs):
