@@ -1,6 +1,5 @@
 """A run that pauses inside a batch of tool calls: the calls that finished must not run again when it goes on."""
 
-import threading
 from typing import Any
 from unittest.mock import patch
 
@@ -33,14 +32,6 @@ class FailingShell(Shell):
         raise ToolExecutionException("exit code 1", recoverable=True)
 
 
-class SlowShell(Shell):
-    """Ends only once the run has saved its pause."""
-
-    def execute(self, input_data, config: RunnableConfig | None = None, **kwargs) -> dict[str, Any]:
-        assert PAUSED.wait(timeout=10)
-        return super().execute(input_data, config, **kwargs)
-
-
 class AskPerson(SearchTool):
     """Pauses the run until there is an answer, as a tool does that waits on the input stream."""
 
@@ -51,19 +42,16 @@ class AskPerson(SearchTool):
         if answer := ANSWERS.get(input_data.query):
             return {"content": answer}
         config.checkpoint.context.save_on_input_timeout(self.id)
-        PAUSED.set()
         raise InputStreamingTimeoutError(node_id=self.id, timeout=1)
 
 
 ANSWERS: dict[str, str] = {}
-PAUSED = threading.Event()
 
 
 @pytest.fixture(autouse=True)
 def _fresh():
     TOOL_CALLS.clear()
     ANSWERS.clear()
-    PAUSED.clear()
 
 
 @pytest.fixture
@@ -125,35 +113,12 @@ def test_answers_are_kept_over_several_pauses(run):
     assert tool_replies(prompts) == ["blue", "results for deploy", "big"]
 
 
-def test_a_call_that_finishes_after_the_pause_is_not_run_again(run):
-    calls = [("shell", {"query": "deploy"}), ("ask", {"query": "color?"})]
-
-    def tools():
-        return [SlowShell(is_parallel_execution_allowed=True), AskPerson(is_parallel_execution_allowed=True)]
-
-    result, _ = run(tools(), *calls, parallel_tool_calls_enabled=True)
-    assert result.status == RunnableStatus.FAILURE
-    assert sorted(ran()) == ["ask", "shell"]
-
-    ANSWERS["color?"] = "blue"
-    result, prompts = run(tools(), *calls, parallel_tool_calls_enabled=True)
-
-    assert result.status == RunnableStatus.SUCCESS
-    assert sorted(ran()) == ["ask", "ask", "shell"]
-    assert tool_replies(prompts) == ["results for deploy", "blue"]
-
-
-@pytest.mark.parametrize("parallel", [False, True])
-def test_a_call_limit_counts_a_paused_call_once(run, parallel):
+def test_a_call_limit_counts_every_call_once(run):
     calls = [("shell", {"query": "deploy"}), ("ask", {"query": "color?"})]
 
     def run_batch():
-        return run(
-            [Shell(is_parallel_execution_allowed=True), AskPerson(is_parallel_execution_allowed=True)],
-            *calls,
-            hooks=[CallLimitHook(tools=["shell"], max_per_run=1), CallLimitHook(tools=["ask"], max_per_run=1)],
-            parallel_tool_calls_enabled=parallel,
-        )
+        hooks = [CallLimitHook(tools=[name], max_per_run=1) for name in ("shell", "ask")]
+        return run([Shell(), AskPerson()], *calls, hooks=hooks)
 
     run_batch()
     ANSWERS["color?"] = "blue"
@@ -161,7 +126,7 @@ def test_a_call_limit_counts_a_paused_call_once(run, parallel):
     result, prompts = run_batch()
 
     assert result.status == RunnableStatus.SUCCESS
-    assert sorted(ran()) == ["ask", "ask", "shell"]
+    assert ran() == ["shell", "ask", "ask"]
     assert tool_replies(prompts) == ["results for deploy", "blue"]
 
 

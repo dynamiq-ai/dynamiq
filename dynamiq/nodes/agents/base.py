@@ -2192,12 +2192,6 @@ class Agent(AgentIterativeCheckpointMixin, Node):
         }
         return {**dumped, **nodes} if nodes else dumped
 
-    @staticmethod
-    def _is_input_timeout(result: RunnableResult) -> bool:
-        """Whether the call ended because nobody answered in time, which pauses the run."""
-        error = result.error
-        return error is not None and not error.recoverable and issubclass(error.type, InputStreamingTimeoutError)
-
     def _snapshot_hook_state(self) -> dict | None:
         """JSON-safe copy of the run's hook state for checkpoints."""
         ctx = _agent_hook_contexts.get().get(id(self))
@@ -2690,11 +2684,6 @@ class Agent(AgentIterativeCheckpointMixin, Node):
                             run_depends=deepcopy(self._run_depends),
                             **child_kwargs,
                         )
-                    if run_ctx is not None and self._is_input_timeout(tool_result):
-                        # The run may be saved again before it ends, so the slots are given back for good.
-                        with run_ctx.lock:
-                            self._hook_runner().refund(run_ctx, hook_call(merged_input))
-                            run_ctx.pending_calls.pop(reservation_id, None)
                 finally:
                     current_tool_call_id.reset(call_token)
                     if run_ctx is not None:
@@ -2731,7 +2720,7 @@ class Agent(AgentIterativeCheckpointMixin, Node):
                     )
                 elif issubclass(tool_result.error.type, HookStopException):
                     raise HookStopException(error_message)
-                elif self._is_input_timeout(tool_result):
+                elif issubclass(tool_result.error.type, InputStreamingTimeoutError):
                     # Kept as a timeout, it is what pauses the run. Retrying the agent would run every earlier
                     # tool again to reach the same wait, so it is not retried; the inner wait's message is kept.
                     override = ensure_config(config).nodes_override.get(tool.id)

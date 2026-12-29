@@ -2767,16 +2767,6 @@ class Agent(HistoryManagerMixin, BaseAgent):
             )
         return results
 
-    def _save_input_timeout(self, error: InputStreamingTimeoutError, config: RunnableConfig | None) -> None:
-        """Save the checkpoint of a run that a tool's unanswered input request pauses."""
-        context = config.checkpoint.context if config and config.checkpoint else None
-        if context is None:
-            return
-        try:
-            context.save_on_input_timeout(error.node_id)
-        except Exception as e:
-            logger.warning(f"Agent {self.name} - {self.id}: failed to save the checkpoint of the pause: {e}")
-
     def _execute_tools(
         self,
         tools_data: list[dict[str, Any]],
@@ -2960,29 +2950,24 @@ class Agent(HistoryManagerMixin, BaseAgent):
                             f"queued across {max_workers} workers (max_parallel_tool_calls)."
                         )
                     executor = ContextAwareThreadPoolExecutor(max_workers=max_workers)
-                    try:
-                        # The executor waits for every call before the group's file names are forgotten.
-                        with self._parallel_tool_calls(), executor:
-                            future_map = {}
-                            for tool_payload in parallel_group:
-                                check_cancellation(config)
-                                future = executor.submit(
-                                    _execute_single_tool_to_result,
-                                    tool_payload,
-                                    is_parallel=True,
-                                    update_run_depends=False,
-                                    tool_run_id=tool_payload["tool_run_id"],
-                                )
-                                future_map[future] = tool_payload
+                    # The executor waits for every call before the group's file names are forgotten.
+                    with self._parallel_tool_calls(), executor:
+                        future_map = {}
+                        for tool_payload in parallel_group:
+                            check_cancellation(config)
+                            future = executor.submit(
+                                _execute_single_tool_to_result,
+                                tool_payload,
+                                is_parallel=True,
+                                update_run_depends=False,
+                                tool_run_id=tool_payload["tool_run_id"],
+                            )
+                            future_map[future] = tool_payload
 
-                            for future in as_completed(future_map.keys()):
-                                if not run_failures:
-                                    check_cancellation(config)
-                                all_results.append(future.result())
-                    except InputStreamingTimeoutError as e:
-                        # The checkpoint was saved when the wait ended, and other calls have finished since.
-                        self._save_input_timeout(e, config)
-                        raise
+                        for future in as_completed(future_map.keys()):
+                            if not run_failures:
+                                check_cancellation(config)
+                            all_results.append(future.result())
                 elif len(parallel_group) == 1:
                     all_results.append(
                         _execute_single_tool_to_result(
