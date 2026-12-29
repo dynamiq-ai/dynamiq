@@ -14,6 +14,7 @@ import secrets
 import shutil
 import signal
 import socket
+import stat
 import subprocess  # nosec B404
 import tempfile
 from collections.abc import Iterator
@@ -111,6 +112,9 @@ class Database:
             valid = False
         if not valid:
             raise DevError("--database takes an address such as postgres://postgres:PASSWORD@localhost:5432/site_dev.")
+        if "PGHOSTADDR" in os.environ or any(k == "hostaddr" for k, _ in parse_qsl(parts.query)):
+            # The driver of the site knows no such setting, and would connect to the host instead.
+            raise DevError("Give the address of the database's server as the host, not as hostaddr or PGHOSTADDR.")
         self._psql = shutil.which("psql")
         if self._psql is None:
             raise DevError("--no-docker needs psql, the command line of Postgres, to run the site's SQL files.")
@@ -123,6 +127,7 @@ class Database:
         self._password = unquote(password)
         self._login_password = secrets.token_hex(16)
         self._root = root
+        self._copy = ""
         self._mark = ""
         self.opened = False
         self.version = 0
@@ -131,7 +136,8 @@ class Database:
 
     def open(self) -> None:
         """Checks that the database is fit for the site. Raises DatabaseError when it isn't."""
-        self._mark = f"{_MARK}{copy_id(self._root)} {self._root.resolve()}"
+        self._copy = copy_id(self._root)
+        self._mark = f"{_MARK}{self._copy} {self._root.resolve()}"
         host, port, name, version, can_make_logins, in_use, _, mark = self._state()
         if in_use == "t" and mark != self._mark:
             owner = "already holds something"
@@ -150,7 +156,7 @@ class Database:
             )
         # Logins belong to the whole server, so another site's database there needs another one.
         self.login = "site_dev_" + hashlib.sha256(name.encode()).hexdigest()[:10]
-        self.address = _address(self._parts, host, port)
+        self.address = _address(self._parts, host, port, name)
         self.version = int(version)
         self.opened = True
 
@@ -161,6 +167,8 @@ class Database:
     def migrate(self, root: Path, folder: str, reset: bool = False) -> list[str]:
         """Runs the SQL files not run yet, all or none, and returns their names. A `reset` empties the
         database first, unless one of the files fails."""
+        if copy_id(self._root) != self._copy:
+            raise DatabaseError("This folder has another copy of the code than when the run started. Start it again.")
         pending = plan_migrations(root, folder, {} if reset else self._applied())
         with tempfile.TemporaryDirectory(prefix="dynamiq-site-dev-") as copies:
             for m in pending:
@@ -262,17 +270,17 @@ def _reason(errors: bytes) -> str:
     return re.sub(prefix, "", errors.decode(errors="replace"), flags=re.MULTILINE).strip() or "psql failed"
 
 
-def _address(parts: SplitResult, host: str, port: str) -> str:
-    """What follows the login in the address of the database that psql reached at this host, for a
-    program that knows none of psql's defaults."""
-    of_psql = ("host", "hostaddr", "port", "user", "password", "dbname")
+def _address(parts: SplitResult, host: str, port: str, name: str) -> str:
+    """What follows the login in the address of the database `name` that psql reached at this host, for
+    a program that knows none of psql's defaults."""
+    of_psql = ("host", "port", "user", "password", "dbname")
     query = [(k, v) for k, v in parse_qsl(parts.query, keep_blank_values=True) if k not in of_psql]
     if host.startswith("/"):  # The folder of a Unix socket.
         query += [("host", host), ("port", port)]
         server = ""
     else:
         server = f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
-    return f"{server}{parts.path}" + (f"?{urlencode(query, quote_via=quote)}" if query else "")
+    return f"{server}/{quote(name, safe='')}" + (f"?{urlencode(query, quote_via=quote)}" if query else "")
 
 
 @dataclass
@@ -434,6 +442,8 @@ class PlainRun(BaseRun):
         for name in names:
             with suppress(OSError):
                 found = (self.root / name).stat()
+                if not stat.S_ISREG(found.st_mode):  # Reading a named pipe would wait for its writer.
+                    continue
                 stamp = (found.st_ino, found.st_size, found.st_mtime_ns, found.st_ctime_ns)
                 if self._digests.get(name, ((), ""))[0] != stamp:
                     self._digests[name] = (stamp, file_digest(self.root / name))

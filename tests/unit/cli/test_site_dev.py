@@ -88,6 +88,13 @@ def test_read_manifest_takes_every_name_as_it_is_written(tmp_path, name):
     assert m.connectors == {name: {"slug": name, "account_owner": "site", "tools": {name: 30}}}
 
 
+@pytest.mark.parametrize(("limit", "want"), [("30", 30), ("010", 8), ("0x1F", 31), ("1_000", 1000), ("null", 0)])
+def test_read_manifest_reads_numbers_as_the_server_does(tmp_path, limit, want):
+    manifest(tmp_path, f"connectors:\n  - name: a\n    tools:\n      - name: b\n        max_per_minute: {limit}\n")
+
+    assert local.read_manifest(tmp_path).connectors["a"]["tools"] == {"b": want}
+
+
 @pytest.mark.parametrize("name", ["!!timestamp 2026-12-29", "!!timestamp 2026-13-45", "!!set {a}", "[a]", "null"])
 def test_read_manifest_refuses_a_name_that_is_not_text(tmp_path, name):
     manifest(tmp_path, f"schedules:\n  - name: {name}\n    cron: 0 8 * * *\n")
@@ -144,6 +151,7 @@ def test_plan_runs_new_files_in_order(tmp_path):
         ),
         ({"0001_a.sql": "CREATE TABLE atomic (i int);\nCOMMIT;"}, {}, "line 2: remove COMMIT"),
         ({"0001_a.sql": "CREATE OR REPLACE VIEW begin AS SELECT 1;\nEND;"}, {}, "line 2: remove END"),
+        ({"0001_a.sql": "\ufeffCOMMIT;"}, {}, "without a byte order mark"),
         ({"0001_a.sql": "x", "02_b.sql": "y"}, {}, "as many digits"),
         ({"0001_a.sql": "x", "0001_b.sql": "y"}, {}, "have the same number"),
         ({"0002_a.down.sql": "x"}, {}, "never undone"),
@@ -212,6 +220,8 @@ def test_plan_refuses_files_in_folders(tmp_path):
         "version: 1\nruntime: up\n",
         "version: 1\nruntime:\n  health: /up\nconnectors:\n  - name: crm\n    tools:\n      - name: a\n"
         "        max_per_minute: many\n",
+        "version: 1\nruntime:\n  health: /up\nconnectors:\n  - name: crm\n    tools:\n      - name: a\n"
+        "        max_per_minute: on\n",
         "version: 1\nruntime:\n  health: /up\nconnectors:\n  - tools: []\n",
         "version: 1\nruntime:\n  health: /up\ndatabase:\n  migrations: [a]\n",
         "version: 1\nruntime:\n  health: /up\nschedules:\n  - cron: 0 8 * * *\n",

@@ -74,11 +74,20 @@ def test_the_password_of_the_database_stays_out_of_the_arguments(programs, tmp_p
     [
         (URL, "db.example.com", "db.example.com:5433/site_dev?sslmode=require"),
         ("postgres:///site_dev", "/tmp", "/site_dev?host=%2Ftmp&port=5433"),
-        ("postgres:///site_dev?host=/a&port=1&user=me&sslmode=disable", "::1", "[::1]:5433/site_dev?sslmode=disable"),
+        ("postgres:///other?host=/a&dbname=site_dev&sslmode=disable", "::1", "[::1]:5433/site_dev?sslmode=disable"),
     ],
 )
 def test_the_address_for_the_site_names_what_psql_reached(url, host, address):
-    assert plain._address(urlsplit(url), host, "5433") == address
+    assert plain._address(urlsplit(url), host, "5433", "site_dev") == address
+
+
+def test_a_server_that_only_psql_would_reach_is_refused(programs, tmp_path, monkeypatch):
+    with pytest.raises(DevError, match="hostaddr"):
+        Database("postgres://db.example.com/site_dev?hostaddr=127.0.0.1", tmp_path)
+
+    monkeypatch.setenv("PGHOSTADDR", "127.0.0.1")
+    with pytest.raises(DevError, match="hostaddr"):
+        Database(URL, tmp_path)
 
 
 def test_the_site_reaches_the_database_that_psql_finds_by_its_variables(folder, database_url, monkeypatch):
@@ -218,6 +227,22 @@ def test_the_database_of_a_site_that_was_in_the_same_folder_is_refused(folder, d
         opened(database_url, site_folder)
 
 
+@pytest.mark.parametrize("reset", [True, False])
+def test_code_that_takes_the_place_of_this_one_leaves_the_database_alone(folder, database_url, reset):
+    site_folder = folder / "site"
+    site_folder.mkdir()
+    write_sql(site_folder, "0001_a.sql", "CREATE TABLE a (id int);")
+    database = opened(database_url, site_folder)
+    database.migrate(site_folder, "migrations")
+    site_folder.rename(folder / "moved")
+    site_folder.mkdir()
+    write_sql(site_folder, "0002_b.sql", "CREATE TABLE b (id int);")
+
+    with pytest.raises(DatabaseError, match="another copy of the code"):
+        database.migrate(site_folder, "migrations", reset)
+    assert sql(database_url, "SELECT to_regclass('a') IS NOT NULL AND to_regclass('b') IS NULL") == "t"
+
+
 def test_a_reset_starts_the_database_over_unless_a_file_fails(folder, database_url):
     write_sql(folder, "0001_a.sql", "CREATE TABLE a (id int); INSERT INTO a VALUES (1);")
     database = opened(database_url, folder)
@@ -311,6 +336,7 @@ def test_migrate_does_not_run_a_file_that_was_not_checked(folder, programs, monk
     write_sql(folder, "0001_a.sql", "SELECT 1;")
     monkeypatch.setattr(Database, "_applied", lambda _: {})
     monkeypatch.setattr(plain, "plan_migrations", lambda *_: [local.Migration("0001_a.sql", "of what it was before")])
+    monkeypatch.setattr(plain, "copy_id", lambda _: "")
 
     with pytest.raises(DevError, match="changed while it was read"):
         Database(URL, folder).migrate(folder, "migrations")
@@ -383,6 +409,12 @@ def test_the_options_of_a_plain_run_need_it(folder, monkeypatch):
 
     assert result.exit_code == 2
     assert "only with --no-docker" in result.output
+
+
+def test_a_snapshot_of_the_code_does_not_read_a_named_pipe(folder, programs):
+    os.mkfifo(folder / "app.pipe")
+
+    assert "server.mjs" in plain_run(folder).code_snapshot()
 
 
 def test_a_snapshot_notices_the_manifest_and_the_sql_files_only(folder, programs):

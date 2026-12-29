@@ -116,7 +116,7 @@ def read_manifest(root: Path) -> Manifest:
         migrations = database.get("migrations") if isinstance(database, dict) else None
         connectors = {}
         for connector in data.get("connectors") or []:
-            tools = {_text(t["name"]): int(t.get("max_per_minute", 0)) for t in connector.get("tools") or []}
+            tools = {_text(t["name"]): _number(t.get("max_per_minute") or "0") for t in connector.get("tools") or []}
             connectors[_text(connector["name"])] = {
                 "slug": _text(connector.get("connector_slug") or ""),
                 "account_owner": connector.get("account_owner") or "site",
@@ -139,6 +139,13 @@ def _text(value: Any) -> str:
     if not isinstance(value, str):
         raise TypeError(f"{value!r} is not text")
     return value
+
+
+def _number(value: Any) -> int:
+    number = yaml.safe_load(_text(value))
+    if type(number) is not int:  # A boolean is an int too.
+        raise TypeError(f"{value!r} is not a whole number")
+    return number
 
 
 def copy_id(root: Path) -> str:
@@ -195,6 +202,8 @@ def plan_migrations(root: Path, folder: str, applied: dict[str, str]) -> list[Mi
             text = None
         if text is None or "\0" in text:
             raise DevError(f'"{name}" is not UTF-8 text.')
+        if text.startswith("\ufeff"):
+            raise DevError(f'Save "{name}" as UTF-8 without a byte order mark, which Postgres takes for SQL.')
         problems += [f"{name}, line {line}: {reason}" for line, reason in sql.problems(text)]
         files.append(Migration(name=name, checksum=hashlib.sha256(content).hexdigest()))
     if problems:
