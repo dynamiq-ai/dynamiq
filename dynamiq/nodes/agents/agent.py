@@ -1598,7 +1598,7 @@ class Agent(HistoryManagerMixin, BaseAgent):
             return tool_result, tool_files, False, True, dependency
 
         except ToolBlockedException as e:
-            self._blocked_tool_run_ids.add(tool_run_id)
+            self._blocked_tool_run_ids[tool_run_id] = e.hook
             self._stream_agent_event(
                 AgentToolResultEventMessageData(
                     tool_run_id=tool_run_id,
@@ -1608,7 +1608,7 @@ class Agent(HistoryManagerMixin, BaseAgent):
                     result=str(e),
                     files=[],
                     loop_num=loop_num,
-                    output={"blocked": True, "blocked_by": e.hook},
+                    output=self._blocked_output(tool_run_id),
                     status=RunnableStatus.SKIP,
                 ),
                 "tool",
@@ -2712,6 +2712,10 @@ class Agent(HistoryManagerMixin, BaseAgent):
         tool = self.tool_by_names.get(self.sanitize_tool_name(tool_name))
         return tool.is_parallel_execution_allowed if tool else False
 
+    def _blocked_output(self, tool_run_id: str) -> dict[str, Any]:
+        """What the end event of a call says that a hook blocked."""
+        return {"blocked": True, "blocked_by": self._blocked_tool_run_ids[tool_run_id]}
+
     def _reuse_finished_tool_calls(
         self, tool_payloads: list[dict[str, Any]], loop_num: int, config: RunnableConfig, **kwargs
     ) -> list[dict[str, Any]]:
@@ -2726,7 +2730,7 @@ class Agent(HistoryManagerMixin, BaseAgent):
             tool = self.tool_by_names.get(self.sanitize_tool_name(tool_payload["name"]))
             status = RunnableStatus.SUCCESS if finished.success else RunnableStatus.FAILURE
             if finished.blocked:
-                self._blocked_tool_run_ids.add(tool_run_id)
+                self._blocked_tool_run_ids[tool_run_id] = finished.blocked_by
                 status = RunnableStatus.SKIP
             if tool:
                 self._stream_agent_event(
@@ -2743,7 +2747,7 @@ class Agent(HistoryManagerMixin, BaseAgent):
                         result=finished.result,
                         files=[],
                         loop_num=loop_num,
-                        output={},
+                        output=self._blocked_output(tool_run_id) if finished.blocked else {},
                         status=status,
                     ),
                     "tool",
@@ -2897,7 +2901,10 @@ class Agent(HistoryManagerMixin, BaseAgent):
             else:
                 if tool_run_id := tool_payload.get("tool_run_id"):
                     self._finished_tool_calls[tool_run_id] = FinishedToolCall(
-                        result=tool_result, success=success, blocked=tool_run_id in self._blocked_tool_run_ids
+                        result=tool_result,
+                        success=success,
+                        blocked=tool_run_id in self._blocked_tool_run_ids,
+                        blocked_by=self._blocked_tool_run_ids.get(tool_run_id),
                     )
             return {
                 "order": tool_payload["order"],

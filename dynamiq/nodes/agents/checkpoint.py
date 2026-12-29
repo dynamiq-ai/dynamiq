@@ -37,6 +37,7 @@ class FinishedToolCall(BaseModel):
     result: Any = None
     success: bool = True
     blocked: bool = False
+    blocked_by: str | None = None
 
 
 class AgentIterationData(BaseModel):

@@ -11,7 +11,7 @@ from dynamiq.checkpoints.backends.filesystem import FileSystem
 from dynamiq.checkpoints.config import CheckpointConfig
 from dynamiq.nodes.agents import Agent
 from dynamiq.nodes.agents.exceptions import ToolExecutionException
-from dynamiq.nodes.agents.hooks import ToolPolicyHook
+from dynamiq.nodes.agents.hooks import CallLimitHook, ToolPolicyHook
 from dynamiq.nodes.tools.agent_tool import SubAgentTool
 from dynamiq.nodes.types import InferenceMode
 from dynamiq.runnables import RunnableConfig, RunnableStatus
@@ -143,6 +143,28 @@ def test_a_call_that_finishes_after_the_pause_is_not_run_again(run):
     assert tool_replies(prompts) == ["results for deploy", "blue"]
 
 
+@pytest.mark.parametrize("parallel", [False, True])
+def test_a_call_limit_counts_a_paused_call_once(run, parallel):
+    calls = [("shell", {"query": "deploy"}), ("ask", {"query": "color?"})]
+
+    def run_batch():
+        return run(
+            [Shell(is_parallel_execution_allowed=True), AskPerson(is_parallel_execution_allowed=True)],
+            *calls,
+            hooks=[CallLimitHook(tools=["shell"], max_per_run=1), CallLimitHook(tools=["ask"], max_per_run=1)],
+            parallel_tool_calls_enabled=parallel,
+        )
+
+    run_batch()
+    ANSWERS["color?"] = "blue"
+
+    result, prompts = run_batch()
+
+    assert result.status == RunnableStatus.SUCCESS
+    assert sorted(ran()) == ["ask", "ask", "shell"]
+    assert tool_replies(prompts) == ["results for deploy", "blue"]
+
+
 def test_a_failed_or_blocked_call_keeps_its_result(run):
     calls = [("shell", {"query": "deploy"}), ("search", {"query": "x"}), ("ask", {"query": "color?"})]
 
@@ -150,7 +172,7 @@ def test_a_failed_or_blocked_call_keeps_its_result(run):
         return [FailingShell(), SearchTool(), AskPerson()]
 
     def hooks():
-        return [ToolPolicyHook(tools=["search"], deny=True)]
+        return [ToolPolicyHook(tools=["search"], allow_if={"user_id": "nobody"}, message="not allowed")]
 
     run(tools(), *calls, hooks=hooks())
     ANSWERS["color?"] = "blue"
@@ -161,7 +183,7 @@ def test_a_failed_or_blocked_call_keeps_its_result(run):
     assert ran() == ["shell", "ask", "ask"]
     failed, blocked, answer = tool_replies(prompts)
     assert "exit code 1" in failed
-    assert "blue" not in blocked
+    assert "not allowed" in blocked
     assert answer == "blue"
 
 
@@ -171,7 +193,7 @@ def test_every_call_of_the_batch_ends_in_the_stream_of_the_resumed_run(run):
 
     def record(self, content, source, step, config=None, **kwargs):
         if step == "tool" and content["name"] != "run-parallel":
-            ends.append((content["name"], content["status"], content["result"]))
+            ends.append((content["name"], content["status"], content["result"], content["output"]))
         return content
 
     def run_batch():
@@ -179,6 +201,7 @@ def test_every_call_of_the_batch_ends_in_the_stream_of_the_resumed_run(run):
             run(
                 [FailingShell(), SearchTool(), AskPerson()],
                 *calls,
+                hooks=[ToolPolicyHook(name="policy", tools=["search"], allow_if={"user_id": "nobody"})],
                 streaming=StreamingConfig(enabled=True, mode=StreamingMode.ALL),
             )
 
@@ -187,8 +210,9 @@ def test_every_call_of_the_batch_ends_in_the_stream_of_the_resumed_run(run):
     ANSWERS["color?"] = "blue"
     run_batch()
 
-    assert [(name, status) for name, status, _ in first_run] == [("shell", "failure"), ("search", "success")]
-    assert ends == [*first_run, ("ask", "success", "blue")]
+    assert [(name, status) for name, status, *_ in first_run] == [("shell", "failure"), ("search", "skip")]
+    assert first_run[1][3] == {"blocked": True, "blocked_by": "policy"}
+    assert ends == [*first_run, ("ask", "success", "blue", {})]
 
 
 def test_a_finished_sub_agent_does_not_use_up_its_calls_twice(run):
