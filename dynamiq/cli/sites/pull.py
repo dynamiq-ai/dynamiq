@@ -9,6 +9,7 @@ import shutil
 import stat
 import tarfile
 import zlib
+from collections import Counter
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from functools import cached_property
@@ -284,7 +285,7 @@ class _Pulled:
 
     def _lost_lines(self, name: str, path: Path) -> bool:
         changes = self._held.brought.get(name, ())
-        here = lines.marks(path) if changes else set()
+        here = lines.count(path) if changes else Counter()
         # The second look is slower, and only needed for code that moved to a new file.
         return any(lines.is_gone(c, here) and lines.is_gone(c, here | self._new_lines) for c in changes)
 
@@ -306,8 +307,11 @@ class _Pulled:
         return [path for path in paths if path.is_file() and not path.is_symlink()]
 
     @cached_property
-    def _new_lines(self) -> set[str]:
-        return set().union(*map(lines.marks, self._new_files))
+    def _new_lines(self) -> Counter[str]:
+        found: Counter[str] = Counter()
+        for path in self._new_files:
+            found |= lines.count(path)
+        return found
 
 
 def brought(result: Plan, held: Held | None, root: Path, target: Path, base: Path | None) -> Brought:
@@ -318,8 +322,8 @@ def brought(result: Plan, held: Held | None, root: Path, target: Path, base: Pat
         # The folder's own file stands in for one of an unknown version, unless it is the same already.
         own = not held and name in result.here and not same_file(result.here[name], result.version[name])
         was_there = own or result.changed[name] != [None]
-        after = lines.marks(target / name)
-        change = lines.brought(lines.marks((base or root) / name) if was_there else set(), after)
+        after = lines.count(target / name)
+        change = lines.brought(lines.count((base or root) / name) if was_there else Counter(), after)
         changes = [*(lines.still(c, after) for c in kept.get(name, ())), change]
         kept[name] = [c for c in changes if c]
     return kept
@@ -339,16 +343,32 @@ def after_push(held: Held, files: Digests, dropped: Iterable[str], root: Path) -
     somebody chose to push without them."""
     dropped = set(dropped)
     replaced = add_replaced({n: b for n, b in held.replaced.items() if n not in dropped}, now=files)
-    brought = {}
-    for name in held.brought.keys() & replaced.keys():
-        changes = held.brought[name]
-        if name in files and not same_file(files[name], held.files.get(name)):
-            here = lines.marks(root / name)
+    brought: Brought = {}
+    new = [name for name in files if name not in held.files]
+    for name in sorted(replaced):
+        version = held.files.get(name)
+        if name in files and same_file(files[name], version):
+            brought[name] = held.brought.get(name, [])
+            continue
+        here = lines.count(root / name) if name in files else Counter()
+        for change in held.brought.get(name, []):
             # Lines that somebody went on to change here are not looked for in the next push.
-            changes = [c for c in (lines.still(change, here) for change in changes) if c]
-        if changes:
-            brought[name] = changes
-    return replaced, brought
+            brought.setdefault(name, []).append(lines.still(change, here))
+            if not lines.is_gone(change, here):
+                continue
+            for other in new:  # The code may have moved there.
+                there = lines.count(root / other)
+                if not lines.is_gone(change, there):
+                    brought.setdefault(other, []).append(lines.still(change, there))
+                    replaced.setdefault(other, [None])
+        if version and name not in files:
+            replaced |= {other: [None] for other in new if same_file(files[other], version)}
+    return replaced, {name: kept for name, changes in brought.items() if (kept := [c for c in changes if c])}
+
+
+def changed_since(files: Digests, root: Path) -> list[str]:
+    """Those of the packed files that the folder no longer has like this."""
+    return sorted(n for n, d in files.items() if not (root / n).is_file() or file_digest(root / n, d) != d)
 
 
 def left_out(files: Digests, held: Digests, root: Path) -> list[str]:

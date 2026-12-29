@@ -546,12 +546,12 @@ def _push(api: ApiClient, root: Path, site_id: str, force: bool, allow_undo: boo
         if held:
             _say_changes(held, source.files)
             dropped = _ask_about_undoing(root, held, source.files, allow_undo, at)
+        replaced, brought = pull.after_push(held, source.files, dropped, root) if held else ({}, {})
         _say(f"Uploading {len(source.files)} files ({max(1, source.size >> 10)} KB) from {root}")
         version = _upload(api, site_id, source.path, held.version_id if held else None, force, at)
     finally:
         source.path.unlink(missing_ok=True)
     # Whatever becomes of the build, this is the version that the folder now holds.
-    replaced, brought = pull.after_push(held, source.files, dropped, root) if held else ({}, {})
     state.sites[site_id] = Held(version["id"], version["version"], source.files, replaced, brought)
     write_state(root, state)
     return version
@@ -562,6 +562,9 @@ def _ask_about_undoing(root: Path, held: Held, files: Digests, allowed: bool, at
     maybe nobody here meant to. Returns the files that this is about."""
     left_out = pull.left_out(files, held.files, root)
     undone = [name for name in pull.undone(files, held, root) if name not in left_out]
+    # What pulls changed was looked for in the folder, so the package must hold the same files.
+    if held.replaced and (changed := pull.changed_since(files, root)):
+        raise click.ClickException(f"These files changed while they were packed. Push again:\n{_listed(changed)}")
     ways = []
     if left_out:
         _say(

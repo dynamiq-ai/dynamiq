@@ -734,6 +734,42 @@ def test_push_asks_when_a_file_came_with_git_and_another_branch_lacks_it(folder)
     assert asked_about(folder) == ["app.ts"]
 
 
+FUNCTIONS = "function submit() {\n  save();\n}\nfunction close() {\n  check();\n  save();\n}\n"
+
+
+@pytest.mark.parametrize("new", [{}, {"other.ts": "check();\n"}], ids=["alone", "and in a new file"])
+def test_push_asks_about_a_line_that_the_file_has_elsewhere_too(folder, new):
+    linked(folder, version_id="v-3", files={**MANIFEST, "app.ts": FUNCTIONS})
+    write(folder, {"app.ts": FUNCTIONS})
+    theirs = FUNCTIONS.replace("submit() {\n", "submit() {\n  check();\n")
+    assert run(pull_api({**MANIFEST, "app.ts": theirs}), ["pull"]).exit_code == 0
+
+    write(folder, {"app.ts": "// mine\n" + FUNCTIONS, **new})
+    assert asked_about(folder) == ["app.ts"]
+
+
+@pytest.mark.parametrize(
+    "theirs, push",
+    [
+        pytest.param(THEIRS, {"main.ts": THEIRS}, id="renamed"),
+        pytest.param(THEIRS, {"main.ts": THEIRS.replace("line 3\n", "mine\n")}, id="renamed and changed"),
+        pytest.param("\n", {"main.ts": "\n"}, id="renamed without a line in it"),
+        pytest.param(
+            THEIRS, {"app.ts": CODE + "mine\n", "main.ts": "their line\ntheir other line\n"}, id="partly moved"
+        ),
+    ],
+)
+def test_push_looks_for_what_a_pull_brought_where_it_moved_to(folder, theirs, push):
+    pulled_code(folder, theirs)
+    (folder / "app.ts").unlink()
+    write(folder, push)
+    assert asked_about(folder) == []
+
+    (folder / "main.ts").unlink()
+    write(folder, {"app.ts": CODE.replace("line 15", "older line")})
+    assert "main.ts (deleted)" in asked_about(folder)
+
+
 def test_push_asks_when_git_gave_a_file_other_line_endings(folder):
     pulled_code(folder, THEIRS)
 
@@ -812,13 +848,34 @@ def test_push_asks_when_lines_that_a_pull_took_out_are_back(folder, path):
     assert asked_about(folder) == (["app.ts"] if path == "app.ts" else [])
 
 
-def test_push_judges_the_code_that_it_uploads(folder, monkeypatch):
-    pulled(folder)
-    write(folder, {"app.ts": "old"})
+def test_push_looks_for_the_lines_of_a_pull_in_a_renamed_file(folder):
+    pulled_code(folder, THEIRS)
+    (folder / "app.ts").rename(folder / "main.ts")
+    assert asked_about(folder) == []
+
+    write(folder, {"main.ts": CODE.replace("line 15", "older line")})
+    assert asked_about(folder) == ["main.ts"]
+
+
+@pytest.mark.parametrize("moved", [False, True], ids=["a copy", "next to a renamed file"])
+def test_push_does_not_ask_about_an_own_file_that_is_gone_again(folder, moved):
+    pulled_code(folder, THEIRS)
+    write(folder, {"app.ts": THEIRS + "mine\n", "own.ts": "mine\n" if moved else THEIRS})
+    if moved:
+        (folder / "app.ts").rename(folder / "main.ts")
+    assert asked_about(folder) == []
+
+    (folder / "own.ts").unlink()
+    assert asked_about(folder) == []
+
+
+def test_push_uploads_nothing_when_files_change_while_they_are_packed(folder, monkeypatch):
+    pulled_code(folder, THEIRS)
+    write(folder, {"app.ts": CODE.replace("line 15", "older line")})
 
     def packing(root, held):
         source = pack(root, held)
-        write(root, {"app.ts": "theirs"})
+        write(root, {"app.ts": THEIRS})
         return source
 
     monkeypatch.setattr(site_module, "pack", packing)
@@ -827,7 +884,7 @@ def test_push_judges_the_code_that_it_uploads(folder, monkeypatch):
     result = run(api, ["push"])
 
     assert result.exit_code == 1
-    assert "undoes what the pull brought:\n  app.ts\n" in result.output
+    assert "changed while they were packed. Push again:\n  app.ts\n" in result.output
     assert api.calls_of("POST") == []
 
 
