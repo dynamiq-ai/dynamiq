@@ -848,6 +848,30 @@ def test_push_asks_when_lines_that_a_pull_took_out_are_back(folder, path):
     assert asked_about(folder) == (["app.ts"] if path == "app.ts" else [])
 
 
+def test_push_looks_for_a_file_that_a_pull_added_under_its_new_name(folder):
+    linked(folder, version_id="v-3", files=MANIFEST)
+    assert run(pull_api({**MANIFEST, "added.ts": THEIRS}), ["pull"]).exit_code == 0
+    (folder / "added.ts").rename(folder / "main.ts")
+    assert asked_about(folder) == []
+
+    (folder / "main.ts").unlink()
+    write(folder, {"own.ts": "mine\n"})
+    assert asked_about(folder) == ["main.ts (deleted)"]
+
+
+def test_push_looks_for_moved_code_only_in_what_it_uploads(folder, monkeypatch):
+    pulled_code(folder, THEIRS)
+    write(folder, {"app.ts": CODE + "mine\n"})
+
+    def packing(root, held):
+        source = pack(root, held)
+        write(root, {"part.ts": "their line\ntheir other line\n"})
+        return source
+
+    monkeypatch.setattr(site_module, "pack", packing)
+    assert asked_about(folder) == ["app.ts"]
+
+
 def test_push_looks_for_the_lines_of_a_pull_in_a_renamed_file(folder):
     pulled_code(folder, THEIRS)
     (folder / "app.ts").rename(folder / "main.ts")

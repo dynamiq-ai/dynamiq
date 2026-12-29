@@ -251,18 +251,20 @@ def undone(files: Digests, held: Held, root: Path) -> list[str]:
     """Those of the files to push that lost what a pull brought, and those that a pull deleted and that
     are here again."""
     spelling = Spelling(root)
-    pulled = _Pulled(root, files, held)
+    pulled = _Pulled(root, files, held, code=files)
     return sorted(n for n in held.replaced if pulled.is_undone(n, spelling.of(n) or n))
 
 
 class _Pulled:
     """Finds out whether the folder still has what pulls brought into it. `files` are those of the
-    folder, and `held` is the version that it holds."""
+    folder, and `held` is the version that it holds. What moved is looked for in the files that `code`
+    names, or in all that the folder has now."""
 
-    def __init__(self, root: Path, files: Digests, held: Held) -> None:
+    def __init__(self, root: Path, files: Digests, held: Held, code: Iterable[str] | None = None) -> None:
         self._root = root
         self._files = files
         self._held = held
+        self._code = code
 
     def is_undone(self, name: str, actual: str) -> bool:
         """Reports whether what pulls did to the file is gone. A git checkout may also give back the
@@ -300,7 +302,7 @@ class _Pulled:
     def _new_files(self) -> list[Path]:
         """Files of the folder that the version doesn't have."""
         try:
-            names = list_files(self._root)
+            names = list_files(self._root) if self._code is None else self._code
         except SourceError:
             return []
         paths = (self._root / name for name in names if name not in self._held.files)
@@ -345,7 +347,7 @@ def after_push(held: Held, files: Digests, dropped: Iterable[str], root: Path) -
     replaced = add_replaced({n: b for n, b in held.replaced.items() if n not in dropped}, now=files)
     brought: Brought = {}
     new = [name for name in files if name not in held.files]
-    for name in sorted(replaced):
+    for name in sorted(held.replaced.keys() - dropped):
         version = held.files.get(name)
         if name in files and same_file(files[name], version):
             brought[name] = held.brought.get(name, [])
