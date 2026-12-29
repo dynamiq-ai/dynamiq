@@ -1549,6 +1549,7 @@ class Node(BaseModel, Runnable, DryRunMixin, CheckpointNodeMixin, ABC):
             human_feedback=getattr(e, "human_feedback", None),
             **merged_kwargs,
         )
+        self._pending_approval_response = None
         logger.info(self._node_run_log("execution skipped."))
         return RunnableResult(
             status=RunnableStatus.SKIP,
@@ -1606,6 +1607,9 @@ class Node(BaseModel, Runnable, DryRunMixin, CheckpointNodeMixin, ABC):
                 )
             )
         recoverable = isinstance(e, RecoverableAgentException)
+        if recoverable:
+            # The agent goes on, and its next call of the tool needs an approval of its own.
+            self._pending_approval_response = None
         return RunnableResult(
             status=RunnableStatus.FAILURE,
             input=transformed_input,

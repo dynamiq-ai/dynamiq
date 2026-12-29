@@ -13,6 +13,7 @@ from dynamiq.callbacks import AgentStreamingParserCallback, StreamingQueueCallba
 from dynamiq.executors.context import ContextAwareThreadPoolExecutor
 from dynamiq.nodes.agents.base import Agent as BaseAgent
 from dynamiq.nodes.agents.base import _model_output_rewritten, _run_extra_tools, _shared_sandbox_tools
+from dynamiq.nodes.agents.checkpoint import FinishedToolCall
 from dynamiq.nodes.agents.components import parser, schema_generator
 from dynamiq.nodes.agents.components.history_manager import HistoryManagerMixin
 from dynamiq.nodes.agents.exceptions import (
@@ -1951,7 +1952,8 @@ class Agent(HistoryManagerMixin, BaseAgent):
 
             tools_data = action_input if isinstance(action_input, list) else [action_input]
 
-            subagent_error = self._check_subagent_limits(tools_data, action)
+            # A batch that goes on after a pause passed the check when it started, and its finished calls count by now.
+            subagent_error = None if self._finished_tool_calls else self._check_subagent_limits(tools_data, action)
             if subagent_error:
                 # Emitted, not added as a bare observation: every id in the batch needs a reply.
                 self._emit_tool_observations(subagent_error, success=False)
@@ -2710,6 +2712,30 @@ class Agent(HistoryManagerMixin, BaseAgent):
         tool = self.tool_by_names.get(self.sanitize_tool_name(tool_name))
         return tool.is_parallel_execution_allowed if tool else False
 
+    def _reuse_finished_tool_calls(self, tool_payloads: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """Results of the calls that finished before the run paused, as executing them would return.
+
+        Nothing is streamed for them: they got their end events when they finished.
+        """
+        results = []
+        for tool_payload in tool_payloads:
+            tool_run_id = tool_payload["tool_run_id"]
+            finished = self._finished_tool_calls[tool_run_id]
+            if finished.blocked:
+                self._blocked_tool_run_ids.add(tool_run_id)
+            results.append(
+                {
+                    "order": tool_payload["order"],
+                    "tool_call_id": tool_payload.get("tool_call_id"),
+                    "tool_name": tool_payload["name"],
+                    "tool_run_id": tool_run_id,
+                    "success": finished.success,
+                    "result": finished.result,
+                    "files": [],
+                }
+            )
+        return results
+
     def _execute_tools(
         self,
         tools_data: list[dict[str, Any]],
@@ -2831,6 +2857,13 @@ class Agent(HistoryManagerMixin, BaseAgent):
                     False,
                     None,
                 )
+            else:
+                if tool_run_id := tool_payload.get("tool_run_id"):
+                    self._finished_tool_calls[tool_run_id] = FinishedToolCall(
+                        result=tool_result,
+                        success=success,
+                        blocked=tool_run_id in self._blocked_tool_run_ids,
+                    )
             return {
                 "order": tool_payload["order"],
                 "tool_call_id": tool_payload.get("tool_call_id"),
@@ -2854,6 +2887,15 @@ class Agent(HistoryManagerMixin, BaseAgent):
                 batch_tool_run_id = self._stream_batch_reasoning_event(
                     prepared_tools, thought, loop_num, config, **kwargs
                 )
+
+                self._finished_tool_calls = {
+                    tp["tool_run_id"]: self._finished_tool_calls[tp["tool_run_id"]]
+                    for tp in executable
+                    if tp["tool_run_id"] in self._finished_tool_calls
+                }
+                finished = [tp for tp in executable if tp["tool_run_id"] in self._finished_tool_calls]
+                executable = [tp for tp in executable if tp["tool_run_id"] not in self._finished_tool_calls]
+                all_results.extend(self._reuse_finished_tool_calls(finished))
 
                 parallel_group = [tp for tp in executable if self._is_tool_parallel_eligible(tp["name"])]
                 sequential_group = [tp for tp in executable if not self._is_tool_parallel_eligible(tp["name"])]
