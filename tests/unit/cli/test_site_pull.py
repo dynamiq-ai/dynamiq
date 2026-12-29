@@ -9,7 +9,7 @@ from dynamiq.cli.sites.pull import PullError, digests, undone, unpack
 
 
 def write(folder, files):
-    folder.mkdir(exist_ok=True)
+    folder.mkdir(parents=True, exist_ok=True)
     for name, content in files.items():
         path = folder / name
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -96,7 +96,7 @@ def test_a_file_that_got_another_case_stays(tmp_path):
     merge = Merge(tmp_path, here={"App.tsx": "same"}, base={"App.tsx": "same"}, target={"app.tsx": "same"})
 
     assert merge.apply() == {"app.tsx": "same"}
-    assert undone(digests(merge.root), merge.result.replaced()) == []
+    assert undone(digests(merge.root), digests(merge.root), merge.result.replaced(), merge.root) == []
 
 
 def test_a_file_with_other_capitals_is_not_overwritten(tmp_path, ignores_case):
@@ -281,7 +281,7 @@ def test_windows_notices_an_undone_file_that_also_became_executable(tmp_path, mo
     packed = source.pack(merge.root, version)
     packed.path.unlink()
 
-    assert undone(packed.files, replaced) == ["run.sh"]
+    assert undone(packed.files, version, replaced, merge.root) == ["run.sh"]
     assert pull.plan(merge.root, version, version, replaced).undone == ["run.sh"]
 
 
@@ -293,23 +293,66 @@ def test_windows_does_not_miss_that_a_file_could_not_be_run(tmp_path, monkeypatc
     assert pull.plan(merge.root, merge.base, version).replaced() == {}
 
 
+@pytest.mark.parametrize("target", ["old", "mine"], ids=["edited here", "edited on both sides"])
+def test_windows_does_not_take_an_executable_file_for_a_conflict(tmp_path, monkeypatch, target):
+    monkeypatch.setattr(source, "WINDOWS", True)
+    merge = Merge(tmp_path, here={"run.sh": "mine"}, base={"run.sh": "old"}, target={"run.sh": target})
+    version = {name: f"{digest}+x" for name, digest in digests(merge.target).items()}
+
+    result = pull.plan(merge.root, merge.base, version)
+
+    assert (result.conflicts, result.write, result.kept) == ([], [], ["run.sh"] if target == "old" else [])
+
+
 def test_a_file_as_it_was_before_an_earlier_pull_is_named_and_kept(tmp_path):
     first, second = {"a.ts": "first", "b.ts": "same"}, {"a.ts": "second", "b.ts": "same"}
     merge = Merge(tmp_path, here=first, base=first, target=second)
     merge.apply()
     replaced = merge.result.replaced()
-    assert undone(digests(merge.root), replaced) == []
+    assert undone(digests(merge.root), digests(merge.root), replaced, merge.root) == []
 
     here = {"a.ts": "first", "b.ts": "mine"}
     merge = Merge(tmp_path, here=here, base=second, target=second, replaced=replaced)
 
-    assert undone(digests(merge.root), replaced) == ["a.ts"]
+    assert undone(digests(merge.root), merge.base, replaced, merge.root) == ["a.ts"]
     assert (merge.result.undone, merge.result.kept) == (["a.ts"], ["a.ts", "b.ts"])
     assert merge.apply() == here
 
     # Only a yes takes it, and leaves the files that the folder changed otherwise.
     assert merge.take_version() == ["a.ts"]
     assert merge.apply() == {"a.ts": "second", "b.ts": "mine"}
+
+
+@pytest.mark.parametrize("version", [{"app.ts": "peer"}, {}], ids=["changed there", "deleted there"])
+def test_a_file_that_came_back_with_its_earlier_capitals_is_undone(tmp_path, ignores_case, version):
+    first = Merge(tmp_path / "first", here={"app.ts": "old"}, base={"app.ts": "old"}, target=version)
+    replaced = first.result.replaced()
+    merge = Merge(tmp_path, here={"App.ts": "old"}, base=version, target=version, replaced=replaced)
+
+    assert undone(digests(merge.root), merge.base, replaced, merge.root) == ["app.ts"]
+    assert merge.result.undone == ["app.ts"]
+    assert merge.take_version() == ["App.ts"]
+    assert merge.apply() == version
+
+
+@pytest.mark.parametrize("name", ["App.ts", "app.ts"])
+def test_the_file_of_the_version_comes_where_one_with_other_capitals_goes(tmp_path, ignores_case, name):
+    version, other = {name: "peer"}, {"App.ts": "app.ts", "app.ts": "App.ts"}[name]
+    replaced = {other: list(digests(write(tmp_path / "old", {"a": "old"})).values())}
+    merge = Merge(tmp_path, here={"App.ts": "old"}, base=version, target=version, replaced=replaced)
+
+    assert merge.take_version() == ["App.ts"]
+    assert merge.apply() == version
+
+
+@pytest.mark.parametrize("name", ["app.ts", "APP.ts"])
+def test_a_file_of_the_version_that_got_other_capitals_is_not_undone(tmp_path, ignores_case, name):
+    replaced = {"app.ts": list(digests(write(tmp_path / "same", {"a": "same"})).values())}
+    version = {name.replace("a", "A"): "same"}
+    merge = Merge(tmp_path, here={"App.ts": "same"}, base=version, target=version, replaced=replaced)
+
+    assert undone(digests(merge.root), merge.base, replaced, merge.root) == []
+    assert merge.result.undone == []
 
 
 def test_plan_does_not_write_through_a_link(tmp_path):

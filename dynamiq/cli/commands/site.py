@@ -560,7 +560,7 @@ def _ask_about_undoing(root: Path, held: Held, files: Digests, allowed: bool, at
     """Asks before a push that takes something away from the version that the folder holds without
     anybody here having deleted or changed it."""
     left_out = pull.left_out(files, held.files, root)
-    undone = [name for name in pull.undone(files, held.replaced) if name not in left_out]
+    undone = [name for name in pull.undone(files, held.files, held.replaced, root) if name not in left_out]
     ways = []
     if left_out:
         _say(

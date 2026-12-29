@@ -14,7 +14,7 @@ from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 
 from dynamiq.cli.sites.link import LINK_FILE
-from dynamiq.cli.sites.source import EXECUTABLE, Spelling, file_digest, same_file, through_link
+from dynamiq.cli.sites.source import EXECUTABLE, Spelling, file_digest, folded, same_file, through_link
 from dynamiq.cli.sites.state import Digests, Replaced, add_replaced
 
 _REFUSED_FOLDERS = {".git", LINK_FILE.parts[0]}
@@ -106,16 +106,18 @@ def plan(root: Path, base: Digests | None, version: Digests, replaced: Replaced 
         if base is not None and before.get(name) != version.get(name):
             result.changed[name] = [before.get(name)]
         now = here.get(name)
-        if now == version.get(name):
+        same_there = same_file(version.get(name), before.get(name))
+        if same_file(now, version.get(name)) and name not in spelled:
             continue
-        if now == before.get(name):
-            (result.write if name in version else result.delete).append(name)
-        elif version.get(name) != before.get(name):
-            result.conflicts.append(name)
-        else:
+        if same_there and _is_undone(name, spelled.get(name, name), here, before, replaced):
             result.kept.append(name)
-            if any(same_file(now, earlier) for earlier in replaced.get(name, ())):
-                result.undone.append(name)
+            result.undone.append(name)
+        elif same_file(now, version.get(name)):
+            continue
+        elif same_file(now, before.get(name)):
+            (result.write if name in version else result.delete).append(name)
+        else:
+            (result.kept if same_there else result.conflicts).append(name)
 
     # Writing "app.tsx" over an "App.tsx" that stays would lose the latter.
     lost = [name for name in result.write if name in spelled and spelled[name] not in result.delete]
@@ -142,15 +144,16 @@ def _folders(name: str) -> list[str]:
 def take_version(result: Plan) -> list[str]:
     """Settles the conflicts and the undone files of the plan for the version, and returns the files
     of the folder that this replaces."""
-    settled = result.conflicts + result.undone
-    write = [name for name in settled if name in result.version]
-    others = [result.spelled[name] for name in write if name in result.spelled]
-    delete = [name for name in settled if name not in result.version]
-    result.write += write
-    result.delete = list(dict.fromkeys(result.delete + delete + others))
-    result.kept = [name for name in result.kept if name not in result.undone]
+    spelled, settled = result.spelled, {*result.conflicts, *result.undone}
+    replaced = {spelled.get(name, name) for name in settled}
+    # The version's file also comes when only the disk takes the two names for one.
+    settled |= {name for name in result.version if spelled.get(name, name) in replaced}
+    write = settled & result.version.keys()
+    result.write += sorted(write)
+    result.delete = list(dict.fromkeys(result.delete + sorted(replaced - write)))
+    result.kept = [name for name in result.kept if name not in settled]
     result.conflicts, result.undone = [], []
-    return sorted(name for name in {*settled, *others} if name in result.here)
+    return sorted(name for name in settled | replaced if name in result.here)
 
 
 def check_folders(result: Plan, root: Path) -> None:
@@ -231,11 +234,25 @@ def _identity(path: Path) -> tuple[int, ...] | None:
     return found.st_dev, found.st_ino, found.st_size, found.st_mtime_ns, found.st_ctime_ns
 
 
-def undone(files: Digests, replaced: Replaced) -> list[str]:
-    """Those of the files that are again as they were before a pull changed them."""
-    return sorted(
-        name for name, before in replaced.items() if any(same_file(files.get(name), earlier) for earlier in before)
-    )
+def undone(files: Digests, held: Digests, replaced: Replaced, root: Path) -> list[str]:
+    """Those of the files to push that are again as they were before a pull changed them. `held` are
+    the files of the version that the folder holds."""
+    spelling = Spelling(root)
+    return sorted(n for n in replaced if _is_undone(n, spelling.of(n) or n, files, held, replaced))
+
+
+def _is_undone(name: str, actual: str, files: Digests, held: Digests, replaced: Replaced) -> bool:
+    """Reports whether the file has again what a pull replaced. A git checkout may also give it back the
+    capital letters of then, so `actual` is how the disk spells it."""
+    before = replaced.get(name, ())
+    if any(same_file(files.get(name), earlier) for earlier in before):
+        return True
+    if name in files or actual not in files:
+        return False
+    same = {n for n, digest in held.items() if same_file(digest, files[actual])}
+    if folded(actual) in map(folded, same):  # Only its capital letters differ from the version.
+        return False
+    return any(same_file(files[actual], earlier) for earlier in before)
 
 
 def left_out(files: Digests, held: Digests, root: Path) -> list[str]:

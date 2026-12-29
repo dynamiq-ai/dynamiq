@@ -132,13 +132,13 @@ class Spelling:
             if folder not in self._names:
                 listed = os.listdir(folder)
                 # A name's own spelling goes before what another one is taken for.
-                self._names[folder] = {_folded(n): n for n in listed} | {n: n for n in listed}
+                self._names[folder] = {folded(n): n for n in listed} | {n: n for n in listed}
             names = self._names[folder]
-            folder = folder / names.get(part, names.get(_folded(part), part))
+            folder = folder / names.get(part, names.get(folded(part), part))
         return folder.relative_to(self._root).as_posix()
 
 
-def _folded(name: str) -> str:
+def folded(name: str) -> str:
     """What names have in common that macOS and Windows take for one: capital letters don't count,
     and an accent may be a character of its own."""
     return unicodedata.normalize("NFC", unicodedata.normalize("NFC", name).casefold())
