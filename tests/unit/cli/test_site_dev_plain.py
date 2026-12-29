@@ -442,11 +442,20 @@ def test_the_public_address_is_an_origin(folder, programs, url):
         plain_run(folder, public_url=url)
 
 
-def test_the_public_address_is_the_one_that_a_browser_asks_for(folder, programs):
-    run = plain_run(folder, public_url="https://Box.Example.com:8443/")
+@pytest.mark.parametrize(
+    ("url", "host"),
+    [
+        ("https://Box.Example.com:8443/", "box.example.com:8443"),
+        ("https://box.example.com:443", "box.example.com"),
+        ("http://box.example.com:80", "box.example.com"),
+        ("http://box.example.com:443", "box.example.com:443"),
+    ],
+)
+def test_the_public_address_is_the_one_that_a_browser_asks_for(folder, programs, url, host):
+    run = plain_run(folder, public_url=url)
 
-    assert run.url == "https://box.example.com:8443"
-    assert run.edge_config()["host"] == "box.example.com:8443"
+    assert run.url == f"{url.split(':')[0]}://{host}"
+    assert run.edge_config()["host"] == host
 
 
 def test_the_options_of_a_plain_run_need_it(folder, monkeypatch):
