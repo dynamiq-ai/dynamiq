@@ -8,30 +8,12 @@ from typing import Any
 from pydantic import BaseModel, Field
 
 from dynamiq.checkpoints.types import utc_now
-from dynamiq.nodes.agents.prompts.react import (
-    REACT_BLOCK_AUTONOMY,
-    REACT_BLOCK_INSTRUCTIONS_FUNCTION_CALLING,
-    REACT_BLOCK_INSTRUCTIONS_NO_TOOLS,
-    REACT_BLOCK_INSTRUCTIONS_SINGLE,
-    REACT_BLOCK_INSTRUCTIONS_STRUCTURED_OUTPUT,
-    REACT_BLOCK_OUTPUT_FORMAT,
-    REACT_BLOCK_OUTPUT_FORMAT_FUNCTION_CALLING,
-    REACT_BLOCK_TOOLS,
-    REACT_BLOCK_TOOLS_BRIEF,
-    REACT_BLOCK_XML_INSTRUCTIONS_NO_TOOLS,
-    REACT_BLOCK_XML_INSTRUCTIONS_SINGLE,
-    REACT_MAX_LOOPS_PROMPT,
-)
-from dynamiq.nodes.agents.prompts.react.instructions import (
-    REACT_BLOCK_INSTRUCTIONS_STRUCTURED_OUTPUT_NO_TOOLS,
-    REACT_BLOCK_OUTPUT_FORMAT_STRUCTURED_OUTPUT,
-)
+from dynamiq.nodes.agents.components.inference_modes import get_inference_strategy
+from dynamiq.nodes.agents.prompts.react import REACT_BLOCK_AUTONOMY, REACT_MAX_LOOPS_PROMPT
 from dynamiq.nodes.agents.prompts.registry import get_prompt_constant
 from dynamiq.nodes.agents.prompts.secondary_instructions import (
     ARTIFACTS_INSTRUCTIONS_TEMPLATE,
     CONTEXT_MANAGER_INSTRUCTIONS,
-    DELEGATION_INSTRUCTIONS,
-    DELEGATION_INSTRUCTIONS_XML,
     MEMORY_STORE_INSTRUCTIONS_TEMPLATE,
     MEMORY_STORE_READONLY_INSTRUCTIONS_TEMPLATE,
     PERSISTENT_NOTES_INSTRUCTIONS_TEMPLATE,
@@ -322,65 +304,14 @@ class AgentPromptManager:
         if agent_template:
             self.agent_template = agent_template
 
-        instructions_default = get_prompt_constant(
-            model, "REACT_BLOCK_INSTRUCTIONS_SINGLE", REACT_BLOCK_INSTRUCTIONS_SINGLE
-        )
-        react_block_tools = get_prompt_constant(model, "REACT_BLOCK_TOOLS", REACT_BLOCK_TOOLS)
-        instructions_no_tools = get_prompt_constant(
-            model, "REACT_BLOCK_INSTRUCTIONS_NO_TOOLS", REACT_BLOCK_INSTRUCTIONS_NO_TOOLS
-        )
-        if config.inference_mode == InferenceMode.FUNCTION_CALLING:
-            output_format = get_prompt_constant(
-                model,
-                "REACT_BLOCK_OUTPUT_FORMAT_FUNCTION_CALLING",
-                REACT_BLOCK_OUTPUT_FORMAT_FUNCTION_CALLING,
-            )
-        elif config.inference_mode == InferenceMode.STRUCTURED_OUTPUT:
-            output_format = get_prompt_constant(
-                model,
-                "REACT_BLOCK_OUTPUT_FORMAT_STRUCTURED_OUTPUT",
-                REACT_BLOCK_OUTPUT_FORMAT_STRUCTURED_OUTPUT,
-            )
-        else:
-            output_format = get_prompt_constant(model, "REACT_BLOCK_OUTPUT_FORMAT", REACT_BLOCK_OUTPUT_FORMAT)
-
+        strategy = get_inference_strategy(config.inference_mode)
+        blocks = strategy.prompt_blocks(model, config.has_tools)
         prompt_blocks: dict[str, str] = {
-            "tools": "" if not config.has_tools else react_block_tools,
-            "instructions": instructions_no_tools if not config.has_tools else instructions_default,
-            "output_format": output_format,
+            **blocks,
             "operational_instructions": "",
             "environment": "",
             "role": "",
         }
-
-        match config.inference_mode:
-            case InferenceMode.FUNCTION_CALLING:
-                prompt_blocks["instructions"] = get_prompt_constant(
-                    model, "REACT_BLOCK_INSTRUCTIONS_FUNCTION_CALLING", REACT_BLOCK_INSTRUCTIONS_FUNCTION_CALLING
-                )
-                if config.has_tools:
-                    prompt_blocks["tools"] = get_prompt_constant(
-                        model, "REACT_BLOCK_TOOLS_BRIEF", REACT_BLOCK_TOOLS_BRIEF
-                    )
-            case InferenceMode.STRUCTURED_OUTPUT:
-                if config.has_tools:
-                    prompt_blocks["instructions"] = get_prompt_constant(
-                        model, "REACT_BLOCK_INSTRUCTIONS_STRUCTURED_OUTPUT", REACT_BLOCK_INSTRUCTIONS_STRUCTURED_OUTPUT
-                    )
-                else:
-                    prompt_blocks["instructions"] = get_prompt_constant(
-                        model,
-                        "REACT_BLOCK_INSTRUCTIONS_STRUCTURED_OUTPUT_NO_TOOLS",
-                        REACT_BLOCK_INSTRUCTIONS_STRUCTURED_OUTPUT_NO_TOOLS,
-                    )
-            case InferenceMode.XML:
-                xml_no_tools = get_prompt_constant(
-                    model, "REACT_BLOCK_XML_INSTRUCTIONS_NO_TOOLS", REACT_BLOCK_XML_INSTRUCTIONS_NO_TOOLS
-                )
-                xml_with_tools = get_prompt_constant(
-                    model, "REACT_BLOCK_XML_INSTRUCTIONS_SINGLE", REACT_BLOCK_XML_INSTRUCTIONS_SINGLE
-                )
-                prompt_blocks["instructions"] = xml_no_tools if not config.has_tools else xml_with_tools
 
         # Recovering from a failed tool call needs tools, so an agent without any gets no such rules.
         autonomy = get_prompt_constant(model, "REACT_BLOCK_AUTONOMY", REACT_BLOCK_AUTONOMY)
@@ -393,10 +324,7 @@ class AgentPromptManager:
             ops_parts.append(REACT_BLOCK_MULTI_TOOL_PLANNING)
         # Only an agent tool can return its answer as the final output, so without one the rules are noise.
         if config.delegation_allowed and config.has_sub_agent_tools:
-            if config.inference_mode == InferenceMode.XML:
-                ops_parts.append(DELEGATION_INSTRUCTIONS_XML)
-            else:
-                ops_parts.append(DELEGATION_INSTRUCTIONS)
+            ops_parts.append(strategy.delegation_instructions())
         if config.context_compaction_enabled:
             ops_parts.append(CONTEXT_MANAGER_INSTRUCTIONS)
             if config.notes_file_path:

@@ -16,6 +16,7 @@ from dynamiq.nodes.agents.base import Agent as BaseAgent
 from dynamiq.nodes.agents.base import _model_output_rewritten, _run_extra_tools, _shared_sandbox_tools
 from dynamiq.nodes.agents.components import parser, schema_generator
 from dynamiq.nodes.agents.components.history_manager import HistoryManagerMixin
+from dynamiq.nodes.agents.components.inference_modes import InferenceModeStrategy, get_inference_strategy
 from dynamiq.nodes.agents.exceptions import (
     ActionParsingException,
     HookBlockedException,
@@ -727,6 +728,13 @@ class Agent(HistoryManagerMixin, BaseAgent):
             logger.error(f"Failed to ensure TodoWriteTool: {e}")
         return self
 
+    @property
+    def _inference_strategy(self) -> InferenceModeStrategy:
+        return get_inference_strategy(self.inference_mode)
+
+    def _drop_answer_after_xml_action(self, output: str) -> str:
+        return drop_answer_after_xml_action(output, self._is_tool_action)
+
     @model_validator(mode="after")
     def validate_inference_mode(self):
         """Validate (and where safe, auto-correct) the inference mode for the chosen model.
@@ -736,42 +744,12 @@ class Agent(HistoryManagerMixin, BaseAgent):
         When ``response_format`` is set together with DEFAULT or XML
         inference modes, auto-switch to STRUCTURED_OUTPUT.
         """
-        if self.response_format is not None and self.inference_mode in (
-            InferenceMode.DEFAULT,
-            InferenceMode.XML,
-        ):
-            self.inference_mode = InferenceMode.STRUCTURED_OUTPUT
-
-        model = self.llm.model
-        match self.inference_mode:
-            case InferenceMode.FUNCTION_CALLING:
-                if not self.llm.is_function_calling_supported:
-                    raise ValueError(
-                        f"Model {model} does not support function calling. "
-                        f"Try inference_mode=InferenceMode.XML or InferenceMode.DEFAULT."
-                    )
-
-            case InferenceMode.STRUCTURED_OUTPUT:
-                if self.tools and "bedrock/" in model:
-                    fallback = InferenceMode.XML
-                    logger.warning(
-                        "Agent: STRUCTURED_OUTPUT + tools is not safe on Bedrock model '%s' "
-                        "(LiteLLM emulates response_format via a forced json_tool_call that "
-                        "providers reject when other tools are present). Auto-downgrading to %s.",
-                        model,
-                        fallback.value,
-                    )
-                    self.inference_mode = fallback
-                    return self
-
-                if not self.llm.is_response_schema_supported:
-                    logger.warning(
-                        "Agent: model '%s' may not fully support json_schema "
-                        "structured output. Proceeding anyway; if it fails at runtime, switch "
-                        "to inference_mode=InferenceMode.FUNCTION_CALLING or InferenceMode.XML.",
-                        model,
-                    )
-
+        new_mode = get_inference_strategy(self.inference_mode).validate_for_agent(self)
+        if new_mode != self.inference_mode:
+            self.inference_mode = new_mode
+            # Re-validate the target mode (e.g., Bedrock+tools check after auto-switching to SO).
+            target_mode = get_inference_strategy(self.inference_mode).validate_for_agent(self)
+            self.inference_mode = target_mode
         return self
 
     def _append_recovery_instruction(
@@ -1003,88 +981,94 @@ class Agent(HistoryManagerMixin, BaseAgent):
         """
         Appends the assistant's message to conversation history based on inference mode.
 
-        Args:
-            llm_result: The full LLM result object (needed for function calling mode).
-            llm_generated_output: The generated text output from the LLM.
+        Delegates to ``self._inference_strategy`` so ``reasoning_details`` is preserved
+        consistently across all inference modes.
         """
-        if self.inference_mode == InferenceMode.FUNCTION_CALLING:
-            self._pending_fc_tool_call_ids = []
-            if not llm_result.output.get("tool_calls"):
-                # A reply without a function call stays in history: the correction that follows refers to
-                # it, and the model can resend it through provide_final_answer instead of rewriting it.
-                if llm_generated_output:
-                    self._prompt.messages.append(
-                        Message(role=MessageRole.ASSISTANT, content=llm_generated_output, static=True)
+        self._inference_strategy.append_assistant_message(self, llm_result, llm_generated_output)
+
+    def _append_fc_assistant_message(self, llm_result: Any, llm_generated_output: str) -> None:
+        """Append a FUNCTION_CALLING assistant turn (with tool_calls and final-answer stubs)."""
+        self._pending_fc_tool_call_ids = []
+        if not llm_result.output.get("tool_calls"):
+            # A reply without a function call stays in history: the correction that follows refers to
+            # it, and the model can resend it through provide_final_answer instead of rewriting it.
+            if llm_generated_output:
+                self._prompt.messages.append(
+                    Message(
+                        role=MessageRole.ASSISTANT,
+                        content=llm_generated_output,
+                        reasoning_details=llm_result.output.get("reasoning_details"),
+                        static=True,
                     )
-            else:
-                try:
-                    tool_calls = llm_result.output["tool_calls"]
-                    payload: list[dict] = []
-                    pending_ids: list[str] = []
-                    fa_stub_ids: list[str] = []
-                    for tc in tool_calls:
-                        function_name = tc["function"]["name"].strip()
-                        tc_id = tc.get("id") or generate_uuid()
-                        # Written back so the parse pass below reuses this id.
-                        tc["id"] = tc_id
-                        raw_args = tc["function"]["arguments"]
-                        arguments_str = raw_args if isinstance(raw_args, str) else json.dumps(raw_args)
-                        entry = {
-                            "id": tc_id,
-                            "type": "function",
-                            "function": {
-                                "name": function_name,
-                                "arguments": arguments_str,
-                            },
-                        }
-                        if function_name == "provide_final_answer":
-                            payload.append(entry)
-                            fa_stub_ids.append(tc_id)
-                        else:
-                            payload.append(entry)
-                            pending_ids.append(tc_id)
-                    if payload:
-                        called_names = ", ".join(p["function"]["name"] for p in payload)
-                        self._prompt.messages.append(
-                            Message(
-                                role=MessageRole.ASSISTANT,
-                                content=f"Calling: {called_names}",
-                                tool_calls=payload,
-                                # The model's reasoning before these calls, which the next call continues from.
-                                reasoning_details=llm_result.output.get("reasoning_details"),
-                                static=True,
-                            )
-                        )
-                        # Declined when batched with tools: the answer predates their results.
-                        final_answer_reply = (
-                            "Not accepted: you requested tools in this same step, so this answer was "
-                            "written before their results existed. Their results follow — answer "
-                            "again using them."
-                            if pending_ids
-                            else "Acknowledged."
-                        )
-                        for fa_id in fa_stub_ids:
-                            self._prompt.messages.append(
-                                Message(
-                                    role=MessageRole.TOOL,
-                                    content=final_answer_reply,
-                                    tool_call_id=fa_id,
-                                    name="provide_final_answer",
-                                    static=True,
-                                )
-                            )
-                        self._pending_fc_tool_call_ids = pending_ids
-                except Exception as e:
-                    logger.warning(f"Failed to extract tool call from LLM result: {e}. Using raw output instead.")
+                )
+        else:
+            try:
+                tool_calls = llm_result.output["tool_calls"]
+                payload: list[dict] = []
+                pending_ids: list[str] = []
+                fa_stub_ids: list[str] = []
+                for tc in tool_calls:
+                    function_name = tc["function"]["name"].strip()
+                    tc_id = tc.get("id") or generate_uuid()
+                    # Written back so the parse pass below reuses this id.
+                    tc["id"] = tc_id
+                    raw_args = tc["function"]["arguments"]
+                    arguments_str = raw_args if isinstance(raw_args, str) else json.dumps(raw_args)
+                    entry = {
+                        "id": tc_id,
+                        "type": "function",
+                        "function": {
+                            "name": function_name,
+                            "arguments": arguments_str,
+                        },
+                    }
+                    if function_name == "provide_final_answer":
+                        payload.append(entry)
+                        fa_stub_ids.append(tc_id)
+                    else:
+                        payload.append(entry)
+                        pending_ids.append(tc_id)
+                if payload:
+                    called_names = ", ".join(p["function"]["name"] for p in payload)
                     self._prompt.messages.append(
                         Message(
                             role=MessageRole.ASSISTANT,
-                            content=llm_generated_output or "Cannot extract tool call from LLM result.",
+                            content=f"Calling: {called_names}",
+                            tool_calls=payload,
+                            # The model's reasoning before these calls, which the next call continues from.
+                            reasoning_details=llm_result.output.get("reasoning_details"),
                             static=True,
                         )
                     )
-        elif llm_generated_output:
-            self._prompt.messages.append(Message(role=MessageRole.ASSISTANT, content=llm_generated_output, static=True))
+                    # Declined when batched with tools: the answer predates their results.
+                    final_answer_reply = (
+                        "Not accepted: you requested tools in this same step, so this answer was "
+                        "written before their results existed. Their results follow — answer "
+                        "again using them."
+                        if pending_ids
+                        else "Acknowledged."
+                    )
+                    for fa_id in fa_stub_ids:
+                        self._prompt.messages.append(
+                            Message(
+                                role=MessageRole.TOOL,
+                                content=final_answer_reply,
+                                tool_call_id=fa_id,
+                                name="provide_final_answer",
+                                static=True,
+                            )
+                        )
+                    self._pending_fc_tool_call_ids = pending_ids
+            except Exception as e:
+                logger.warning(f"Failed to extract tool call from LLM result: {e}. Using raw output instead.")
+                self._prompt.messages.append(
+                    Message(
+                        role=MessageRole.ASSISTANT,
+                        content=llm_generated_output or "Cannot extract tool call from LLM result.",
+                        reasoning_details=llm_result.output.get("reasoning_details"),
+                        static=True,
+                    )
+                )
 
     def _handle_default_mode(
         self, llm_generated_output: str, loop_num: int
@@ -1385,12 +1369,7 @@ class Agent(HistoryManagerMixin, BaseAgent):
 
     def _setup_stop_sequences(self) -> None:
         """Configure LLM stop sequences based on the current inference mode."""
-        stop_sequences = []
-        if self.inference_mode == InferenceMode.DEFAULT:
-            stop_sequences.extend(["Observation: ", "\nObservation:"])
-        elif self.inference_mode == InferenceMode.XML:
-            stop_sequences.extend(["\nObservation:", "Observation:", "</output>\n<", "</output><"])
-        self.llm.stop = stop_sequences
+        self.llm.stop = list(self._inference_strategy.stop_sequences)
 
     def _setup_prompt_and_stop_sequences(
         self,
@@ -1406,26 +1385,26 @@ class Agent(HistoryManagerMixin, BaseAgent):
         # Reflect a run-time borrowed shared sandbox (tools/env attached after the init-time build).
         self._sync_react_prompt_for_shared_sandbox()
         tools = self._runtime_tools
-        is_fc = self.inference_mode == InferenceMode.FUNCTION_CALLING
+        uses_prompt_schemas = self._inference_strategy.uses_tool_schemas_in_prompt
         offered_names = self._offered_tool_names(tools)
         system_message = Message(
             role=MessageRole.SYSTEM,
             content=self.generate_prompt(
                 tools_name=",".join(offered_names),
-                tool_description="" if is_fc else self.tool_description,
+                tool_description=self.tool_description if uses_prompt_schemas else "",
                 input_formats=(
-                    ""
-                    if is_fc
-                    else schema_generator.generate_input_formats(
+                    schema_generator.generate_input_formats(
                         tools, self.sanitize_tool_name, offered_names=offered_names
                     )
+                    if uses_prompt_schemas
+                    else ""
                 ),
                 tool_description_overflow=(
-                    schema_generator.function_description_overflow(
+                    ""
+                    if uses_prompt_schemas
+                    else schema_generator.function_description_overflow(
                         tools, self.sanitize_tool_name, offered_names=offered_names
                     )
-                    if is_fc
-                    else ""
                 ),
             ),
             static=True,
@@ -2252,30 +2231,8 @@ class Agent(HistoryManagerMixin, BaseAgent):
             llm_generated_output = streaming_callback.accumulated_content
         else:
             llm_generated_output = llm_result.output.get("content", "")
-        if self.inference_mode == InferenceMode.DEFAULT and llm_generated_output:
-            llm_generated_output = parser.normalize_default_labels(llm_generated_output, self._is_tool_action)
-            cut = parser.cut_default_reply_at_observation(llm_generated_output, self._is_tool_action)
-            if cut != llm_generated_output:
-                logger.warning(
-                    f"Agent {self.name} - {self.id}: model wrote its own Observation after the action; "
-                    "keeping only the action."
-                )
-                llm_generated_output = cut
-        if self.inference_mode == InferenceMode.XML and llm_generated_output:
-            # Drop fabricated trailing <output> blocks so history and parsing see only the real step.
-            first_block = self._first_output_block(llm_generated_output)
-            if first_block != llm_generated_output:
-                logger.warning(
-                    f"Agent {self.name} - {self.id}: model emitted more than one <output> block; "
-                    "keeping only the first block and dropping the rest."
-                )
-                llm_generated_output = first_block
-            without_answer = drop_answer_after_xml_action(llm_generated_output, self._is_tool_action)
-            if without_answer != llm_generated_output:
-                logger.warning(
-                    f"Agent {self.name} - {self.id}: model wrote an <answer> after its <action>; running the action."
-                )
-                llm_generated_output = without_answer
+        strategy = self._inference_strategy
+        llm_generated_output = strategy.preprocess_output(self, llm_generated_output)
         self._last_llm_output = llm_generated_output
 
         llm_reasoning = (
@@ -2288,15 +2245,7 @@ class Agent(HistoryManagerMixin, BaseAgent):
 
         cut_off = llm_result.output.get("finish_reason") == "length"
         try:
-            match self.inference_mode:
-                case InferenceMode.DEFAULT:
-                    result = self._handle_default_mode(llm_generated_output, loop_num)
-                case InferenceMode.FUNCTION_CALLING:
-                    result = self._handle_function_calling_mode(llm_result, loop_num)
-                case InferenceMode.STRUCTURED_OUTPUT:
-                    result = self._handle_structured_output_mode(llm_generated_output, loop_num)
-                case InferenceMode.XML:
-                    result = self._handle_xml_mode(llm_generated_output, loop_num, config, **kwargs)
+            result = strategy.parse_reply(self, llm_result, llm_generated_output, loop_num, config, **kwargs)
         except (ActionParsingException, ParsingError) as e:
             # A reply cut off inside its action fails to parse; saying why gets a shorter reply next time.
             if cut_off:
@@ -2306,10 +2255,7 @@ class Agent(HistoryManagerMixin, BaseAgent):
         # A cut-off action runs only if it is complete. Function calling parses a cut-off call's partial arguments,
         # and XML reads an action without <action_input> as one that takes none; a DEFAULT or structured reply
         # that ran on past a complete action parses as that action.
-        incomplete = self.inference_mode == InferenceMode.FUNCTION_CALLING or (
-            self.inference_mode == InferenceMode.XML and "</action_input>" not in (llm_generated_output or "").lower()
-        )
-        if cut_off and incomplete and result[1] not in (None, "final_answer"):
+        if cut_off and strategy.is_truncated_reply(llm_generated_output) and result[1] not in (None, "final_answer"):
             raise ActionParsingException(CUT_OFF_REPLY_MESSAGE, recoverable=True)
 
         if result[1] == "final_answer":
@@ -2488,30 +2434,7 @@ class Agent(HistoryManagerMixin, BaseAgent):
             except ActionParsingException as e:
                 self._emit_tool_input_error(e, loop_num, config, **kwargs)
 
-                extra_guidance = None
-                if self.inference_mode == InferenceMode.XML:
-                    extra_guidance = (
-                        "Ensure the reply contains <thought> along "
-                        "with either <action>/<action_input> or a final "
-                        "<answer> tag."
-                    )
-                elif self.inference_mode == InferenceMode.DEFAULT:
-                    extra_guidance = (
-                        "Provide 'Thought:' and either 'Action:' "
-                        "with a JSON 'Action Input:' or a final 'Answer:' section."
-                    )
-                elif self.inference_mode == InferenceMode.STRUCTURED_OUTPUT:
-                    extra_guidance = (
-                        "Return a single JSON object with 'thought', 'action', 'action_input' "
-                        "(a JSON-encoded object string for tool calls), and 'output_files'."
-                    )
-                elif self.inference_mode == InferenceMode.FUNCTION_CALLING:
-                    extra_guidance = (
-                        "You MUST respond by calling a function — never plain text. "
-                        "Call a tool with 'thought' and the tool's parameters as its arguments, "
-                        "or call 'provide_final_answer' with 'thought' and 'answer' to finish. "
-                        "If your last reply was the final answer, send it through 'provide_final_answer'."
-                    )
+                extra_guidance = self._inference_strategy.action_parsing_guidance()
 
                 self._append_recovery_instruction(
                     error_label=type(e).__name__,
@@ -2794,21 +2717,15 @@ class Agent(HistoryManagerMixin, BaseAgent):
         Returns the init-time defaults for modes that don't apply, so callers
         can substitute whichever value the current inference mode produces.
         """
-        fc_tools = self._tools
-        response_format = self._response_format
-        if self.inference_mode == InferenceMode.FUNCTION_CALLING:
-            fc_tools = schema_generator.generate_function_calling_schemas(
-                tools,
-                self.delegation_allowed,
-                self.sanitize_tool_name,
-                response_format=self.response_format,
-                offered_names=self._offered_tool_names(tools),
-            )
-        elif self.inference_mode == InferenceMode.STRUCTURED_OUTPUT:
-            response_format = schema_generator.generate_structured_output_schemas(
-                tools, self.sanitize_tool_name, self.delegation_allowed, offered_names=self._offered_tool_names(tools)
-            )
-        return fc_tools, response_format
+        return self._inference_strategy.build_schemas(
+            tools,
+            self.delegation_allowed,
+            self.sanitize_tool_name,
+            response_format=self.response_format,
+            offered_names=self._offered_tool_names(tools),
+            default_tools=self._tools,
+            default_response_format=self._response_format,
+        )
 
     def _effective_inference_schemas(self) -> tuple:
         """Inference schemas including any per-call tool overlay (LTM or borrowed shared sandbox)."""
@@ -2826,21 +2743,15 @@ class Agent(HistoryManagerMixin, BaseAgent):
     def _init_prompt_blocks(self):
         """Initialize the prompt blocks required for the ReAct strategy."""
         offered = self._offered_tools(self.tools)
-        if self.inference_mode == InferenceMode.FUNCTION_CALLING:
-            self._tools = schema_generator.generate_function_calling_schemas(
-                offered,
-                self.delegation_allowed,
-                self.sanitize_tool_name,
-                response_format=self.response_format,
-                offered_names=self._offered_tool_names(offered),
-            )
-        elif self.inference_mode == InferenceMode.STRUCTURED_OUTPUT:
-            self._response_format = schema_generator.generate_structured_output_schemas(
-                offered,
-                self.sanitize_tool_name,
-                self.delegation_allowed,
-                offered_names=self._offered_tool_names(offered),
-            )
+        self._tools, self._response_format = self._inference_strategy.build_schemas(
+            offered,
+            self.delegation_allowed,
+            self.sanitize_tool_name,
+            response_format=self.response_format,
+            offered_names=self._offered_tool_names(offered),
+            default_tools=self._tools,
+            default_response_format=self._response_format,
+        )
 
         model_name = getattr(self.llm, "model", None)
         response_format_schema = (

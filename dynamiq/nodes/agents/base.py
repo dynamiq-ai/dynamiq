@@ -61,6 +61,7 @@ from dynamiq.nodes.agents.hooks import (
     resolve_hook,
 )
 from dynamiq.nodes.agents.hooks.core import current_tool_call_id, sanitize_tool_name
+from dynamiq.nodes.agents.components.inference_modes import get_inference_strategy
 from dynamiq.nodes.agents.prompts.manager import AgentPromptManager
 from dynamiq.nodes.agents.prompts.templates import AGENT_PROMPT_TEMPLATE
 from dynamiq.nodes.agents.run_context import AgentRunContext
@@ -806,7 +807,9 @@ class Agent(AgentIterativeCheckpointMixin, Node):
 
         # Strip any deserialized ParallelToolCallsTool when switching to native FC parallel mode.
         inference_mode = getattr(self, "inference_mode", None)
-        use_native_parallel = inference_mode == InferenceMode.FUNCTION_CALLING
+        use_native_parallel = (
+            get_inference_strategy(inference_mode).uses_native_parallel_calls if inference_mode is not None else False
+        )
         if use_native_parallel:
             self.tools = [t for t in self.tools if t.name != PARALLEL_TOOL_NAME]
         elif self.parallel_tool_calls_enabled:
@@ -3968,8 +3971,10 @@ class Agent(AgentIterativeCheckpointMixin, Node):
 
     def _assign_offered_names(self, tools: list[Node], taken: set[str]) -> list[str]:
         """Names for ``tools`` that differ from each other and from ``taken``, which gets them added."""
-        function_calling = getattr(self, "inference_mode", None) == InferenceMode.FUNCTION_CALLING
-        max_length = MAX_TOOL_NAME_LENGTH if function_calling else None
+        inference_mode = getattr(self, "inference_mode", None)
+        max_length = (
+            get_inference_strategy(inference_mode).max_tool_name_length if inference_mode is not None else None
+        )
         bases = [_fit_tool_name(self.sanitize_tool_name(tool.name), max_length) for tool in tools]
         counts = Counter(bases)
         clashing = {base for base in bases if counts[base] > 1 or base in taken}

@@ -165,3 +165,5 @@ mkdocs/
 /.data/
 
 .skills
+
+benchmarks/*
