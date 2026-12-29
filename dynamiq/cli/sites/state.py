@@ -1,31 +1,35 @@
-"""Which version of a site this folder's code was made from, and what pulls changed in it.
+"""What this folder holds of a site's code: which version, the files of that version, and what pulls
+changed.
 
-This is about one copy of the code, so it is kept in `.dynamiq/version.json`, which git ignores.
+This is about one copy of the code, so it is kept in `.dynamiq/local`, which git ignores.
 """
 
+import contextlib
 import json
 import os
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
 from dynamiq.cli.sites.link import LINK_FILE
 
-VERSION_FILE = LINK_FILE.with_name("version.json")
-PULL_PREFIX = "pull-"
+LOCAL_FOLDER = LINK_FILE.with_name("local")
+VERSION_FILE = LOCAL_FOLDER / "version.json"
 
-# The digests of a file by its name. A file that isn't there has none.
+# The digests of files by name. A file that isn't there has none.
 Digests = dict[str, str]
 
-# What pulls replaced: the digests that a file had before, with None for a file that wasn't there.
+# The digests that files had before pulls changed them, with None for a file that wasn't there.
 Replaced = dict[str, list[str | None]]
 
 
 @dataclass
 class Held:
-    """What the folder holds of one site."""
+    """The version of one site that the folder's code was made from."""
 
     version_id: str
+    version: int
+    files: Digests = field(default_factory=dict)
 
     # A file that has one of these again lost what a pull brought, for example to a git checkout.
     replaced: Replaced = field(default_factory=dict)
@@ -47,6 +51,10 @@ class State:
     pull: Pull | None = None
 
 
+class Busy(Exception):
+    pass
+
+
 def read_state(root: Path) -> State:
     """What the folder holds. A file that can't be read counts as none, so a push asks first."""
     try:
@@ -60,27 +68,57 @@ def read_state(root: Path) -> State:
 
 
 def write_state(root: Path, state: State) -> None:
-    path = state_folder(root) / VERSION_FILE.name
+    path = local_folder(root) / VERSION_FILE.name
     written = path.with_suffix(".tmp")
     written.write_text(json.dumps(asdict(state), indent=2) + "\n", encoding="utf-8")
     os.replace(written, path)
 
 
-def state_folder(root: Path) -> Path:
-    """The folder `.dynamiq`, in which git ignores everything about this copy of the code."""
-    folder = root / VERSION_FILE.parent
+def local_folder(root: Path) -> Path:
+    folder = root / LOCAL_FOLDER
     folder.mkdir(parents=True, exist_ok=True)
-    ignore = folder / ".gitignore"
-    text = ignore.read_text(encoding="utf-8") if ignore.exists() else ""
-    rules = (VERSION_FILE.name, f"{VERSION_FILE.stem}.tmp", f"{PULL_PREFIX}*/")
-    missing = [rule for rule in rules if rule not in text.splitlines()]
-    if missing:
-        start = f"{text}\n" if text and not text.endswith("\n") else text
-        ignore.write_text(start + "\n".join(missing) + "\n", encoding="utf-8")
+    (folder / ".gitignore").write_text("*\n", encoding="utf-8")
     return folder
 
 
-def without(replaced: Replaced, now: Mapping[str, str]) -> Replaced:
-    """Leaves out the content that each file has now, which is not a loss."""
-    left = {name: [digest for digest in before if digest != now.get(name)] for name, before in replaced.items()}
-    return {name: before for name, before in left.items() if before}
+@contextlib.contextmanager
+def locked(root: Path) -> Iterator[None]:
+    """Keeps other commands from changing the folder's code or its state meanwhile. Raises Busy when
+    another one does already."""
+    with open(local_folder(root) / "lock", "a+", encoding="utf-8") as file:
+        _lock(file.fileno())
+        yield
+
+
+def _lock(descriptor: int) -> None:
+    """Locks the file until it is closed, or the process ends."""
+    if os.name == "nt":
+        import msvcrt
+
+        try:
+            msvcrt.locking(descriptor, msvcrt.LK_NBLCK, 1)
+        except OSError as exc:
+            raise Busy from exc
+        return
+
+    import fcntl
+
+    try:
+        fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError as exc:
+        raise Busy from exc
+    except OSError:
+        # Some network disks have no locks. Two commands at once are rare enough to go on.
+        return
+
+
+def add_replaced(*several: Replaced, now: Mapping[str, str]) -> Replaced:
+    """Joins them, without the content that each file has now, which is not a loss."""
+    result: Replaced = {}
+    for replaced in several:
+        for name, before in replaced.items():
+            known = result.setdefault(name, [])
+            for digest in before:
+                if digest not in known and digest != now.get(name):
+                    known.append(digest)
+    return {name: before for name, before in result.items() if before}

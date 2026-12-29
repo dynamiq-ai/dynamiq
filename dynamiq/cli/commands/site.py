@@ -10,12 +10,13 @@ import contextlib
 import json
 import queue
 import shlex
+import shutil
 import signal
 import tempfile
 import threading
 import time
 import webbrowser
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Iterator
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit, urlunsplit
@@ -31,7 +32,19 @@ from dynamiq.cli.sites import local, pull
 from dynamiq.cli.sites.link import MANIFEST_FILE, find_root, read_site_id, resolve_site_id, write_link
 from dynamiq.cli.sites.scaffold import TemplateError, copy_template, guide
 from dynamiq.cli.sites.source import SourceError, list_files, pack
-from dynamiq.cli.sites.state import PULL_PREFIX, Held, Pull, State, read_state, state_folder, without, write_state
+from dynamiq.cli.sites.state import (
+    LOCAL_FOLDER,
+    Busy,
+    Digests,
+    Held,
+    Pull,
+    State,
+    add_replaced,
+    local_folder,
+    locked,
+    read_state,
+    write_state,
+)
 
 site = click.Group(name="site", help="Build, publish and watch sites.")
 
@@ -460,44 +473,9 @@ def push_site(*, api: ApiClient, settings: Settings, site_id: str | None, no_wai
     site_id = resolve_site_id(site_id, root)
     if not (root / MANIFEST_FILE).is_file():
         raise click.ClickException(f"There is no {MANIFEST_FILE} in {root}.")
-    state = read_state(root)
-    _refuse_during_a_pull(root, state)
-    held = state.sites.get(site_id)
-
-    try:
-        source = pack(root)
-    except SourceError as exc:
-        raise click.ClickException(str(exc)) from exc
-    try:
-        if read_state(root) != state:
-            raise click.ClickException("Another command changed this folder while its code was packed. Push again.")
-        replaced = held.replaced if held else {}
-        if undone := pull.undone(root, replaced):
-            _say(
-                "These files are as they were before a pull changed them, for example because of a git checkout, "
-                f"so a push undoes what it brought:\n{_listed(undone)}"
-            )
-            if not force:
-                _confirm(
-                    "Push anyway?",
-                    f"Get the changes back with `dynamiq site pull{_at(root, site_id)}`, or undo them with "
-                    f"`dynamiq site push{_at(root, site_id)} --force`.",
-                )
-        if source.links:
-            shown = ", ".join(source.links[:5])
-            _say(f"Left out {len(source.links)} symbolic links, which a site's code can't hold: {shown}")
-        if source.submodules:
-            _say(f"Left out git submodules, whose code a push doesn't hold: {', '.join(source.submodules)}")
-        _say(f"Uploading {len(source.files)} files ({max(1, source.size >> 10)} KB) from {root}")
-        version = _upload(api, site_id, source.path, held.version_id if held else None, force, _at(root, site_id))
-    finally:
-        source.path.unlink(missing_ok=True)
-    # Whatever becomes of the build, this is the version that the folder now holds, unless another
-    # command brought other code in the meantime.
-    state = read_state(root)
-    if state.sites.get(site_id) == held:
-        state.sites[site_id] = Held(version["id"], without(replaced, pull.held(root, replaced)))
-        write_state(root, state)
+    at = _at(root, site_id)
+    with _alone(root):
+        version = _push(api, root, site_id, force)
 
     _say(f"Version {version['version']} ({version['id']})")
     if not no_wait:
@@ -515,11 +493,73 @@ def push_site(*, api: ApiClient, settings: Settings, site_id: str | None, no_wai
 
     def human(v):
         if v["status"] == "ready":
-            click.echo(f"Version {v['version']} is ready. Publish it with `dynamiq site publish`.")
+            click.echo(f"Version {v['version']} is ready. Publish it with `dynamiq site publish{at}`.")
         else:
-            click.echo(f"Version {v['version']} is {v['status']}. Follow it with `dynamiq site versions`.")
+            click.echo(f"Version {v['version']} is {v['status']}. Follow it with `dynamiq site versions{at}`.")
 
     _print(as_json, version, human)
+
+
+@contextlib.contextmanager
+def _alone(root: Path) -> Iterator[None]:
+    """Keeps a push and a pull from working on the same folder at once."""
+    try:
+        with locked(root):
+            yield
+    except Busy as exc:
+        raise click.ClickException(
+            "Another `dynamiq site push` or `pull` is working on this folder. Try again once it ended."
+        ) from exc
+
+
+def _push(api: ApiClient, root: Path, site_id: str, force: bool) -> dict:
+    """Uploads the folder's code and returns the new version, which the folder then holds."""
+    state = read_state(root)
+    _refuse_during_a_pull(root, state)
+    held = state.sites.get(site_id)
+    at = _at(root, site_id)
+    try:
+        source = pack(root)
+    except SourceError as exc:
+        raise click.ClickException(str(exc)) from exc
+    try:
+        if source.links:
+            shown = ", ".join(source.links[:5])
+            _say(f"Left out {len(source.links)} symbolic links, which a site's code can't hold: {shown}")
+        if source.submodules:
+            _say(f"Left out git submodules, whose code a push doesn't hold: {', '.join(source.submodules)}")
+        if held:
+            _say_changes(held, source.files)
+            undone = pull.undone(source.files, held.replaced)
+            if undone:
+                _say(
+                    "These files are as they were before a pull changed them, for example because of a git checkout "
+                    f"or because git ignores them, so the push undoes what the pull brought:\n{_listed(undone)}"
+                )
+                if not force:
+                    _confirm(
+                        "Push anyway?",
+                        f"Get the changes back with `dynamiq site pull{at} --force`, or undo them with "
+                        f"`dynamiq site push{at} --force`.",
+                    )
+        _say(f"Uploading {len(source.files)} files ({max(1, source.size >> 10)} KB) from {root}")
+        version = _upload(api, site_id, source.path, held.version_id if held else None, force, at)
+    finally:
+        source.path.unlink(missing_ok=True)
+    # Whatever becomes of the build, this is the version that the folder now holds.
+    replaced = add_replaced(held.replaced if held else {}, now=source.files)
+    state.sites[site_id] = Held(version["id"], version["version"], source.files, replaced)
+    write_state(root, state)
+    return version
+
+
+def _say_changes(held: Held, files: Digests) -> None:
+    changed = sorted(name for name in held.files.keys() | files.keys() if held.files.get(name) != files.get(name))
+    if not changed:
+        _say(f"Nothing changed since version {held.version}.")
+        return
+    names = [name if name in files else f"{name} (deleted)" for name in changed]
+    _say(f"Changed since version {held.version}:\n{_listed(names, 50)}")
 
 
 def _at(root: Path, site_id: str) -> str:
@@ -531,9 +571,11 @@ def _at(root: Path, site_id: str) -> str:
     return "" if linked == site_id else f" --site {site_id}"
 
 
-def _listed(names: list[str]) -> str:
-    more = f"\n  and {len(names) - 20} more" if len(names) > 20 else ""
-    return "\n".join(f"  {name}" for name in names[:20]) + more
+def _listed(names: list[str], limit: int | None = None) -> str:
+    shown = [f"  {name}" for name in names[:limit]]
+    if len(shown) < len(names):
+        shown.append(f"  and {len(names) - len(shown)} more")
+    return "\n".join(shown)
 
 
 def _refuse_during_a_pull(root: Path, state: State, version_id: str | None = None) -> None:
@@ -541,7 +583,8 @@ def _refuse_during_a_pull(root: Path, state: State, version_id: str | None = Non
     if state.pull and state.pull.version_id != version_id:
         raise click.ClickException(
             f"A pull of version {state.pull.version} did not finish, so this folder holds a mix of two versions. "
-            f"Finish it with `dynamiq site pull --version {state.pull.version}{_at(root, state.pull.site_id)}`."
+            f"Finish it with `dynamiq site pull --version {state.pull.version}{_at(root, state.pull.site_id)}`, or "
+            f"delete {LOCAL_FOLDER} to keep the files as they are."
         )
 
 
@@ -597,7 +640,11 @@ def _pusher(version: dict) -> str:
     default=None,
     help="The version to get. Defaults to the newest.",
 )
-@click.option("--force", is_flag=True, help="Take the version's copy of a file that this folder changed too.")
+@click.option(
+    "--force",
+    is_flag=True,
+    help="Take the version's copy of a file that this folder changed too, and put this folder's copy aside.",
+)
 @json_option
 @with_api_and_settings
 def pull_site(
@@ -610,43 +657,25 @@ def pull_site(
     """
     root = find_root()
     site_id = resolve_site_id(site_id, root)
-    version = _newest_version(api, site_id) if number is None else _numbered_version(api, site_id, number)
-    state = read_state(root)
-    _refuse_during_a_pull(root, state, version["id"])
-    held = state.sites.get(site_id)
-    before = state.pull.replaced if state.pull else held.replaced if held else {}
+    at = _at(root, site_id)
+    with _alone(root):
+        version = _newest_version(api, site_id) if number is None else _numbered_version(api, site_id, number)
+        try:
+            result, aside = _pull(api, root, site_id, version, force)
+        except (pull.PullError, OSError) as exc:
+            raise click.ClickException(f"Could not get version {version['version']}: {exc}") from exc
 
-    try:
-        with tempfile.TemporaryDirectory(prefix=PULL_PREFIX, dir=state_folder(root)) as folder:
-            target = _download(api, version["id"], Path(folder, "target"), f"version {version['version']}")
-            base = None
-            if held:
-                # Asked for even when the folder holds the version: a git checkout may have taken
-                # out what an earlier pull brought.
-                same = held.version_id == version["id"]
-                what = "the version that this folder's code was made from"
-                base = target if same else _download(api, held.version_id, Path(folder, "base"), what)
-            result = pull.plan(root, base, target, before)
-            if result.conflicts and not force:
-                raise click.ClickException(_conflict(result.conflicts, version, _at(root, site_id)))
-            pull.take_conflicts(result)
-
-            replaced = result.replaced(before)
-            if result.write or result.delete:
-                state.pull = Pull(site_id, version["id"], version["version"], replaced)
-                write_state(root, state)
-                pull.apply(result, root, target)
-    except (pull.PullError, OSError) as exc:
-        raise click.ClickException(f"Could not get version {version['version']}: {exc}") from exc
-
-    # Code that came from this site is no longer what another site's version was.
-    others = {} if state.pull else state.sites
-    write_state(root, State(sites={**others, site_id: Held(version["id"], replaced)}))
     left_out = _left_out(root, result.version)
     if left_out:
         _say(
             "A push from this folder leaves out these files of the version, because git ignores them or this folder "
             f"has them with other capital letters. `git add --force FILE` adds an ignored one:\n{_listed(left_out)}"
+        )
+    if result.undone:
+        _say(
+            "These files are as they were before an earlier pull changed them, for example because of a git checkout. "
+            f"`dynamiq site pull --version {version['version']}{at} --force` takes the version's copies:\n"
+            f"{_listed(result.undone)}"
         )
 
     def human(_):
@@ -657,16 +686,62 @@ def pull_site(
             ("Kept your changes to", result.kept),
         ):
             if names:
-                click.echo(f"{what}:\n{_listed(names)}")
+                click.echo(f"{what}:\n{_listed(names, 50)}")
 
     data = {
         "version": version,
         "written": result.write,
         "deleted": result.delete,
         "kept": result.kept,
+        "undone": result.undone,
         "left_out_of_push": left_out,
+        "own_copies": str(aside) if aside else None,
     }
     _print(as_json, data, human)
+
+
+def _pull(api: ApiClient, root: Path, site_id: str, version: dict, force: bool) -> tuple[pull.Plan, Path | None]:
+    """Brings the version into the folder. Returns what it did, and where it put the folder's own
+    copies of the files that it replaced by force."""
+    state = read_state(root)
+    _refuse_during_a_pull(root, state, version["id"])
+    held = state.sites.get(site_id)
+    before = held.replaced if held else {}
+    aside = None
+    with tempfile.TemporaryDirectory(prefix="pull-", dir=local_folder(root)) as folder:
+        target = _download(api, version["id"], Path(folder))
+        result = pull.plan(root, held.files if held else None, pull.digests(target), before)
+        if force:
+            own = pull.take_version(result)
+            pull.check_folders(result, root)
+            if own:
+                aside = _put_aside(root, own, version["version"])
+        elif result.conflicts:
+            raise click.ClickException(_conflict(result, version, _at(root, site_id)))
+        else:
+            pull.check_folders(result, root)
+
+        replaced = add_replaced(
+            before, state.pull.replaced if state.pull else {}, result.replaced(), now=result.version
+        )
+        if result.write or result.delete:
+            state.pull = Pull(site_id, version["id"], version["version"], replaced)
+            write_state(root, state)
+            pull.apply(result, root, target)
+    state.sites[site_id] = Held(version["id"], version["version"], result.version, replaced)
+    state.pull = None
+    write_state(root, state)
+    return result, aside
+
+
+def _put_aside(root: Path, names: list[str], number: int) -> Path:
+    """Copies the files into a new folder of their own, which git and a push leave out."""
+    aside = Path(tempfile.mkdtemp(prefix=f"before-version-{number}-", dir=local_folder(root)))
+    for name in names:
+        (aside / name).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(root / name, aside / name)
+    _say(f"Your copies of the files that the version replaces are in {aside}:\n{_listed(names)}")
+    return aside
 
 
 def _left_out(root: Path, names: Iterable[str]) -> list[str]:
@@ -679,30 +754,36 @@ def _left_out(root: Path, names: Iterable[str]) -> list[str]:
     return sorted(name for name in names if name not in uploaded and (root / name).exists())
 
 
-def _download(api: ApiClient, version_id: str, folder: Path, what: str) -> Path:
-    """Unpacks the code of the version, which messages call `what`, into `folder`, which it makes."""
-    folder.mkdir()
-    archive = folder.with_suffix(".tar.gz")
+def _download(api: ApiClient, version_id: str, folder: Path) -> Path:
+    """Unpacks the code of the version into a new folder in `folder`."""
+    archive, target = folder / "code.tar.gz", folder / "code"
+    target.mkdir()
     try:
         with api.stream(f"/v1/site-versions/{version_id}/download", timeout=UPLOAD_TIMEOUT_SECONDS) as response:
             if not ok(response):
-                raise ApiError(response, f"get the code of {what}")
+                raise ApiError(response, "get the code of the version")
             with open(archive, "wb") as out:
                 for chunk in response.iter_content(1 << 20):
                     out.write(chunk)
     except requests.RequestException as exc:
-        raise click.ClickException(f"Could not get the code of {what}: {exc}") from exc
-    pull.unpack(archive, folder)
-    return folder
+        raise click.ClickException(f"Could not get the code of the version: {exc}") from exc
+    pull.unpack(archive, target)
+    return target
 
 
-def _conflict(names: list[str], version: dict, at: str) -> str:
-    return (
+def _conflict(result: pull.Plan, version: dict, at: str) -> str:
+    message = (
         f"These files changed both here and in version {version['version']}, so the pull wrote nothing:\n"
-        f"{_listed(names)}\n"
-        "To bring the changes together, copy yours to a place outside this folder, run "
-        f"`dynamiq site pull --version {version['version']}{at} --force`, which takes the version's copy of these "
-        "files, and put your changes back in."
+        f"{_listed(result.conflicts)}\n"
+    )
+    if result.undone:
+        message += (
+            f"These are as they were before an earlier pull changed them, and --force replaces them too:\n"
+            f"{_listed(result.undone)}\n"
+        )
+    return message + (
+        f"`dynamiq site pull --version {version['version']}{at} --force` takes the version's copies and puts yours "
+        f"into a folder in {LOCAL_FOLDER}. Bring your changes from there back in."
     )
 
 

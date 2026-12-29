@@ -1,3 +1,4 @@
+import hashlib
 import io
 import json
 import os
@@ -20,7 +21,7 @@ from dynamiq.cli.config import Settings
 from dynamiq.cli.sites import pull as pull_module
 from dynamiq.cli.sites.link import LINK_FILE, MANIFEST_FILE
 from dynamiq.cli.sites.source import pack
-from dynamiq.cli.sites.state import Held, State, read_state, write_state
+from dynamiq.cli.sites.state import Held, State, locked, read_state, write_state
 
 SITE_ID = "site-1"
 
@@ -117,12 +118,18 @@ def folder(tmp_path, monkeypatch):
     return tmp_path
 
 
-def linked(folder, site_id=SITE_ID, version_id=None):
+def holding(version_id, files=None):
+    """The folder holds this version, whose files have these contents."""
+    digests = {name: hashlib.sha256(content.encode()).hexdigest() for name, content in (files or {}).items()}
+    return Held(version_id, int(version_id.removeprefix("v-")), digests)
+
+
+def linked(folder, site_id=SITE_ID, version_id=None, files=None):
     (folder / MANIFEST_FILE).write_text("name: test\n")
     (folder / LINK_FILE).parent.mkdir(exist_ok=True)
     (folder / LINK_FILE).write_text(json.dumps({"site_id": site_id}))
     if version_id:
-        write_state(folder, State(sites={site_id: Held(version_id)}))
+        write_state(folder, State(sites={site_id: holding(version_id, files)}))
 
 
 def versions(folder):
@@ -358,11 +365,9 @@ def archive(files):
     return packed.getvalue()
 
 
-def pull_api(newest, base=None):
+def pull_api(newest):
     api = FakeApi({("GET", f"/v1/sites/{SITE_ID}/versions"): [response(200, {"data": [NEWER]})]})
     api.files = {"/v1/site-versions/v-5/download": archive(newest)}
-    if base is not None:
-        api.files["/v1/site-versions/v-3/download"] = archive(base)
     return api
 
 
@@ -378,53 +383,14 @@ def test_pull_brings_the_newest_version_into_a_new_folder(folder):
     assert "This folder holds version 5, which Anna Smith pushed" in result.output
 
 
-def test_pull_keeps_what_only_this_folder_changed(folder):
-    linked(folder, version_id="v-3")
-    (folder / "mine.ts").write_text("mine")
-    (folder / "theirs.ts").write_text("old")
-    base = {MANIFEST_FILE: "name: test\n", "mine.ts": "old", "theirs.ts": "old"}
-
-    result = run(pull_api({**base, "theirs.ts": "theirs"}, base), ["pull", "--json"])
-
-    assert result.exit_code == 0, result.output
-    assert (folder / "mine.ts").read_text() == "mine"
-    assert (folder / "theirs.ts").read_text() == "theirs"
-    data = json.loads(result.output)
-    assert (data["written"], data["deleted"], data["kept"]) == (["theirs.ts"], [], ["mine.ts"])
+MANIFEST = {MANIFEST_FILE: "name: test\n"}
+BASE = {**MANIFEST, "app.ts": "old", "gone.ts": "old"}
+NEWEST = {**MANIFEST, "app.ts": "theirs", "added.ts": "theirs"}
 
 
-def test_pull_writes_nothing_when_a_file_changed_on_both_sides(folder):
-    linked(folder, version_id="v-3")
-    (folder / "app.ts").write_text("mine")
-    (folder / "other.ts").write_text("old")
-    base = {MANIFEST_FILE: "name: test\n", "app.ts": "old", "other.ts": "old"}
-    newest = {MANIFEST_FILE: "name: test\n", "app.ts": "theirs", "other.ts": "theirs"}
-
-    result = run(pull_api(newest, base), ["pull"])
-
-    assert result.exit_code == 1
-    assert "  app.ts\n" in result.output
-    assert "other.ts" not in result.output
-    assert (folder / "app.ts").read_text() == "mine"
-    assert (folder / "other.ts").read_text() == "old"
-    assert versions(folder) == {SITE_ID: "v-3"}
-
-    result = run(pull_api(newest, base), ["pull", "--force"])
-
-    assert result.exit_code == 0, result.output
-    assert (folder / "app.ts").read_text() == "theirs"
-    assert versions(folder) == {SITE_ID: "v-5"}
-
-
-def test_pull_changes_nothing_when_the_folder_holds_the_version(folder):
-    linked(folder, version_id="v-5")
-    (folder / "app.ts").write_text("mine")
-
-    result = run(pull_api({MANIFEST_FILE: "name: test\n", "app.ts": "theirs"}), ["pull"])
-
-    assert result.exit_code == 0, result.output
-    assert (folder / "app.ts").read_text() == "mine"
-    assert "Kept your changes to:\n  app.ts" in result.output
+def write(folder, files):
+    for name, content in files.items():
+        (folder / name).write_text(content)
 
 
 def git(folder, *args):
@@ -437,95 +403,202 @@ def uploaded_files(api):
         return {m.name: tar.extractfile(m).read().decode() for m in tar.getmembers()}
 
 
-BASE = {MANIFEST_FILE: "name: test\n", "app.ts": "old", "gone.ts": "old"}
-NEWEST = {MANIFEST_FILE: "name: test\n", "app.ts": "theirs", "added.ts": "theirs"}
+def test_pull_keeps_what_only_this_folder_changed(folder):
+    base = {**MANIFEST, "mine.ts": "old", "theirs.ts": "old"}
+    linked(folder, version_id="v-3", files=base)
+    write(folder, {"mine.ts": "mine", "theirs.ts": "old"})
+
+    result = run(pull_api({**base, "theirs.ts": "theirs"}), ["pull", "--json"])
+
+    assert result.exit_code == 0, result.output
+    assert (folder / "mine.ts").read_text() == "mine"
+    assert (folder / "theirs.ts").read_text() == "theirs"
+    data = json.loads(result.output)
+    assert (data["written"], data["deleted"], data["kept"]) == (["theirs.ts"], [], ["mine.ts"])
 
 
-def pulled_into_git(folder):
-    """A git checkout of version 3 into which version 5 was pulled."""
+def test_pull_writes_nothing_when_a_file_changed_on_both_sides(folder):
+    linked(folder, version_id="v-3", files=BASE)
+    write(folder, {**BASE, "app.ts": "mine"})
+
+    result = run(pull_api(NEWEST), ["pull"])
+
+    assert result.exit_code == 1
+    assert "  app.ts\n" in result.output
+    assert "added.ts" not in result.output
+    assert {name: (folder / name).read_text() for name in BASE} == {**BASE, "app.ts": "mine"}
+    assert versions(folder) == {SITE_ID: "v-3"}
+
+    result = run(pull_api(NEWEST), ["pull", "--force"])
+
+    assert result.exit_code == 0, result.output
+    assert {name: (folder / name).read_text() for name in NEWEST} == NEWEST
+    assert versions(folder) == {SITE_ID: "v-5"}
+    assert [p.read_text() for p in folder.glob(".dynamiq/local/before-version-5-*/app.ts")] == ["mine"]
+
+
+def test_pull_names_every_file_that_changed_on_both_sides(folder):
+    names = [f"{number:02}.ts" for number in range(60)]
     linked(folder, version_id="v-3")
-    (folder / "app.ts").write_text("old")
-    (folder / "gone.ts").write_text("old")
+    write(folder, dict.fromkeys(names, "mine"))
+
+    result = run(pull_api({**MANIFEST, **dict.fromkeys(names, "theirs")}), ["pull"])
+
+    assert result.exit_code == 1
+    assert [name for name in names if f"  {name}\n" not in result.output] == []
+
+
+def test_pull_changes_nothing_when_the_folder_holds_the_version(folder):
+    linked(folder, version_id="v-5", files={**MANIFEST, "app.ts": "theirs"})
+    write(folder, {"app.ts": "mine"})
+
+    result = run(pull_api({**MANIFEST, "app.ts": "theirs"}), ["pull"])
+
+    assert result.exit_code == 0, result.output
+    assert (folder / "app.ts").read_text() == "mine"
+    assert "Kept your changes to:\n  app.ts" in result.output
+
+
+@pytest.mark.parametrize(
+    "here, force",
+    [
+        pytest.param("old", False, id="unchanged here"),
+        pytest.param("mine", True, id="changed here"),
+        pytest.param("theirs", False, id="the same change here"),
+    ],
+)
+def test_push_asks_when_a_checkout_took_out_what_a_pull_brought(folder, here, force):
+    linked(folder, version_id="v-3", files=BASE)
+    write(folder, BASE)
     git(folder, "init", "-q")
     git(folder, "add", ".")
     git(folder, "commit", "-qm", "Start")
-    result = run(pull_api(NEWEST, BASE), ["pull"])
+    write(folder, {"app.ts": here})
+    result = run(pull_api(NEWEST), ["pull", *(["--force"] if force else [])])
     assert result.exit_code == 0, result.output
-
-
-def test_push_asks_when_a_checkout_took_out_what_a_pull_brought(folder):
-    pulled_into_git(folder)
     git(folder, "restore", ".")
 
     api = push_api()
     result = run(api, ["push"])
 
     assert result.exit_code == 1
-    assert "  app.ts\n  gone.ts\n" in result.output
-    assert "dynamiq site pull`" in result.output
+    assert "Changed since version 5:\n  app.ts\n  gone.ts\n" in result.output
+    assert "undoes what the pull brought:\n  app.ts\n  gone.ts\n" in result.output
     assert api.calls_of("POST") == []
 
-    # A pull brings it back, although the folder counts as made from version 5 already.
+    # A pull may not take the files back by itself: the person may have wanted the old ones.
     result = run(pull_api(NEWEST), ["pull"])
+    assert result.exit_code == 0, result.output
+    assert (folder / "app.ts").read_text() == "old"
+    assert "dynamiq site pull --version 5 --force` takes the version's copies:\n  app.ts\n  gone.ts" in result.output
+
+    result = run(pull_api(NEWEST), ["pull", "--force"])
     assert result.exit_code == 0, result.output
     api = push_api()
     assert run(api, ["push"]).exit_code == 0
     assert uploaded_files(api) == NEWEST
 
 
+def pulled(folder):
+    linked(folder, version_id="v-3", files=BASE)
+    write(folder, BASE)
+    result = run(pull_api(NEWEST), ["pull"])
+    assert result.exit_code == 0, result.output
+
+
 def test_push_with_force_undoes_what_a_pull_brought_and_asks_no_more(folder):
-    pulled_into_git(folder)
-    git(folder, "restore", ".")
+    pulled(folder)
+    write(folder, BASE)
 
     assert run(push_api(), ["push", "--force"]).exit_code == 0
 
     api = push_api()
     result = run(api, ["push"])
     assert result.exit_code == 0, result.output
+    assert "Nothing changed since version 6." in result.output
     assert uploaded_files(api)["app.ts"] == "old"
 
 
 def test_push_does_not_ask_about_own_changes_after_a_pull(folder):
-    pulled_into_git(folder)
-    (folder / "app.ts").write_text("theirs and mine")
-    git(folder, "add", ".")
-    git(folder, "commit", "-qm", "Change")
+    pulled(folder)
+    write(folder, {"app.ts": "theirs and mine"})
+    (folder / "added.ts").unlink()
+    write(folder, {"other.ts": "mine"})
 
-    result = run(push_api(), ["push"])
+    api = push_api()
+    result = run(api, ["push"])
 
-    assert result.exit_code == 0, result.output
+    # The pull brought "added.ts", so leaving it out needs a yes, and the others don't.
+    assert result.exit_code == 1
+    assert "Changed since version 5:\n  added.ts (deleted)\n  app.ts\n  other.ts\n" in result.output
+    assert "undoes what the pull brought:\n  added.ts\nError" in result.output
+
+
+def test_push_judges_the_code_that_it_uploads(folder, monkeypatch):
+    pulled(folder)
+    write(folder, {"app.ts": "old"})
+
+    def packing(root):
+        source = pack(root)
+        write(root, {"app.ts": "theirs"})
+        return source
+
+    monkeypatch.setattr(site_module, "pack", packing)
+    api = push_api()
+
+    result = run(api, ["push"])
+
+    assert result.exit_code == 1
+    assert "undoes what the pull brought:\n  app.ts\n" in result.output
+    assert api.calls_of("POST") == []
+
+
+@pytest.mark.parametrize("command", ["push", "pull"])
+def test_a_push_and_a_pull_wait_for_each_other(folder, command):
+    linked(folder, version_id="v-3")
+    api = FakeApi()
+
+    with locked(folder):
+        result = run(api, [command])
+
+    assert result.exit_code == 1
+    assert "Try again once it ended." in result.output
+    assert api.calls == []
 
 
 def stop_after(monkeypatch, name):
-    """Has the next pull fail when it would write the file after `name`."""
+    """Has the next pull fail when it would write another file after `name`."""
     replace = os.replace
 
     def failing(source, target):
-        if Path(source).parent.name == "target":
-            if (Path(source).parent / name).exists():
-                return replace(source, target)
+        if Path(source).parent.name == "code" and not (Path(source).parent / name).exists():
             raise OSError("No space left on device")
         return replace(source, target)
 
     monkeypatch.setattr(pull_module.os, "replace", failing)
 
 
-def test_a_pull_that_stopped_half_way_has_to_finish_first(folder, monkeypatch):
-    linked(folder, version_id="v-5")
-    for name in ("a.ts", "b.ts"):
-        (folder / name).write_text("new")
-    old, new = ({MANIFEST_FILE: "name: test\n", "a.ts": x, "b.ts": x} for x in ("old", "new"))
-    api = pull_api(new, old)
+def two_versions(files_3, files_5):
+    api = pull_api(files_5)
+    api.files["/v1/site-versions/v-3/download"] = archive(files_3)
     api.answers[("GET", f"/v1/sites/{SITE_ID}/versions")] = [
         response(200, {"data": [NEWER, {**NEWER, "id": "v-3", "version": 3}]})
     ]
+    return api
+
+
+def test_a_pull_that_stopped_half_way_has_to_finish_first(folder, monkeypatch):
+    old, new = ({**MANIFEST, "a.ts": content, "b.ts": content} for content in ("old", "new"))
+    linked(folder, version_id="v-5", files=new)
+    write(folder, new)
+    api = two_versions(old, new)
 
     with monkeypatch.context() as patched:
         stop_after(patched, "a.ts")
         result = run(api, ["pull", "--version", "3"])
     assert result.exit_code == 1
     assert "No space left on device" in result.output
-    assert {(folder / name).read_text() for name in ("a.ts", "b.ts")} == {"old", "new"}
+    assert [(folder / name).read_text() for name in ("a.ts", "b.ts")] == ["old", "new"]
 
     for command in (["push"], ["pull"]):
         result = run(api, command)
@@ -535,76 +608,82 @@ def test_a_pull_that_stopped_half_way_has_to_finish_first(folder, monkeypatch):
 
     result = run(api, ["pull", "--version", "3"])
     assert result.exit_code == 0, result.output
-    assert {(folder / name).read_text() for name in ("a.ts", "b.ts")} == {"old"}
+    assert [(folder / name).read_text() for name in ("a.ts", "b.ts")] == ["old", "old"]
     assert versions(folder) == {SITE_ID: "v-3"}
     assert read_state(folder).pull is None
-    assert [p.name for p in (folder / ".dynamiq").iterdir() if p.is_dir()] == []
+
+    # What the first try replaced counts too.
+    write(folder, {"a.ts": "new"})
+    assert "undoes what the pull brought:\n  a.ts\n" in run(push_api(), ["push"]).output
 
 
-def test_push_refuses_code_that_a_pull_changed_meanwhile(folder, monkeypatch):
-    linked(folder, version_id="v-3")
+def test_a_yes_to_replace_own_files_does_not_count_for_the_next_try(folder, monkeypatch):
+    base, newest = ({**MANIFEST, "a.ts": content, "b.ts": content} for content in ("old", "theirs"))
+    linked(folder, version_id="v-3", files=base)
+    write(folder, {"a.ts": "mine", "b.ts": "mine"})
+    with monkeypatch.context() as patched:
+        stop_after(patched, "a.ts")
+        result = run(pull_api(newest), ["pull", "--force"])
+    assert result.exit_code == 1
+    assert "Your copies of the files that the version replaces are in" in result.output
 
-    def packing(root):
-        source = pack(root)
-        write_state(root, State(sites={SITE_ID: Held("v-5")}))
-        return source
-
-    monkeypatch.setattr(site_module, "pack", packing)
-    api = push_api()
-
-    result = run(api, ["push"])
+    result = run(pull_api(newest), ["pull"])
 
     assert result.exit_code == 1
-    assert "Push again." in result.output
-    assert api.calls_of("POST") == []
+    assert "wrote nothing:\n  b.ts\n" in result.output
+    assert (folder / "b.ts").read_text() == "mine"
+
+    # The next push knows the files that the first try replaced.
+    assert run(pull_api(newest), ["pull", "--force"]).exit_code == 0
+    write(folder, {"a.ts": "mine"})
+    assert "undoes what the pull brought:\n  a.ts\n" in run(push_api(), ["push"]).output
 
 
 def test_pull_names_the_files_that_a_push_leaves_out(folder):
     linked(folder)
     git(folder, "init", "-q")
     (folder / ".git" / "info" / "exclude").write_text("*.generated.ts\n")
+    newest = {**MANIFEST, "api.generated.ts": "new"}
 
-    result = run(pull_api({MANIFEST_FILE: "name: test\n", "api.generated.ts": "new"}), ["pull"])
-
+    result = run(pull_api(newest), ["pull"])
     assert result.exit_code == 0, result.output
     assert "leaves out" in result.output
     assert "  api.generated.ts" in result.output
 
+    api = push_api()
+    assert run(api, ["push"]).exit_code == 1
+    assert api.calls_of("POST") == []
+
     git(folder, "add", "--force", "api.generated.ts")
-    result = run(pull_api({MANIFEST_FILE: "name: test\n", "api.generated.ts": "new"}), ["pull"])
-    assert "leaves out" not in result.output
+    assert "leaves out" not in run(pull_api(newest), ["pull"]).output
+    assert run(api, ["push"]).exit_code == 0
 
 
-@pytest.mark.parametrize(
-    "here, want",
-    [
-        pytest.param("theirs", {"other": "v-1", SITE_ID: "v-5"}, id="no file changed"),
-        pytest.param("old", {SITE_ID: "v-5"}, id="files changed"),
-    ],
-)
-def test_pull_forgets_the_versions_of_other_sites_once_the_code_changes(folder, here, want):
+def test_pull_leaves_the_versions_of_other_sites(folder):
     linked(folder)
-    write_state(folder, State(sites={"other": Held("v-1"), SITE_ID: Held("v-3")}))
-    (folder / "app.ts").write_text(here)
-    base = {MANIFEST_FILE: "name: test\n", "app.ts": "old"}
+    write_state(folder, State(sites={"other": holding("v-1", BASE), SITE_ID: holding("v-3", BASE)}))
+    write(folder, BASE)
 
-    result = run(pull_api({**base, "app.ts": "theirs"}, base), ["pull"])
+    result = run(pull_api(NEWEST), ["pull"])
 
     assert result.exit_code == 0, result.output
-    assert versions(folder) == want
+    assert versions(folder) == {"other": "v-1", SITE_ID: "v-5"}
 
 
 def test_messages_name_the_site_and_the_version_to_use(folder):
     linked(folder, site_id="other")
-    write_state(folder, State(sites={SITE_ID: Held("v-3")}))
-    (folder / "app.ts").write_text("mine")
+    write_state(folder, State(sites={SITE_ID: holding("v-3", BASE)}))
+    write(folder, {"app.ts": "mine"})
 
     result = run(push_api(response(409, CONFLICT)), ["push", "--site", SITE_ID])
     assert f"`dynamiq site pull --site {SITE_ID}`" in result.output
     assert f"`dynamiq site push --site {SITE_ID} --force`" in result.output
 
-    result = run(pull_api(NEWEST, BASE), ["pull", "--site", SITE_ID, "--version", "5"])
+    result = run(pull_api(NEWEST), ["pull", "--site", SITE_ID])
     assert f"`dynamiq site pull --version 5 --site {SITE_ID} --force`" in result.output
+
+    result = run(push_api(), ["push", "--site", SITE_ID])
+    assert f"`dynamiq site publish --site {SITE_ID}`" in result.output
 
 
 @pytest.mark.parametrize("command", ["pull", "publish"])

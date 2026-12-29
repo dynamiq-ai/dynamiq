@@ -4,7 +4,8 @@ import tarfile
 
 import pytest
 
-from dynamiq.cli.sites.pull import PullError, apply, plan, take_conflicts, undone, unpack
+from dynamiq.cli.sites import pull
+from dynamiq.cli.sites.pull import PullError, digests, undone, unpack
 
 
 def write(folder, files):
@@ -18,6 +19,28 @@ def write(folder, files):
 
 def read(folder):
     return {p.relative_to(folder).as_posix(): p.read_text() for p in folder.rglob("*") if p.is_file()}
+
+
+class Merge:
+    """A folder made from the version `base`, into which the version `target` comes."""
+
+    def __init__(self, tmp_path, here, base, target, replaced=None):
+        self.root = write(tmp_path / "here", here)
+        self.base = None if base is None else digests(write(tmp_path / "base", base))
+        self.target = write(tmp_path / "target", target)
+        self.replaced = replaced
+        self.plan()
+
+    def plan(self):
+        self.result = pull.plan(self.root, self.base, digests(self.target), self.replaced)
+
+    def take_version(self):
+        return pull.take_version(self.result)
+
+    def apply(self):
+        pull.check_folders(self.result, self.root)
+        pull.apply(self.result, self.root, self.target)
+        return read(self.root)
 
 
 @pytest.mark.parametrize(
@@ -36,41 +59,30 @@ def read(folder):
     ],
 )
 def test_plan_and_apply(tmp_path, here, base, target, want, conflicts):
-    def side(name, content):
-        return write(tmp_path / name, {"same.ts": "same", **({"web/a.ts": content} if content else {})})
+    def side(content):
+        return {"same.ts": "same", **({"web/a.ts": content} if content else {})}
 
-    root, base, target = side("here", here), side("base", base), side("target", target)
-
-    result = plan(root, base, target)
-    assert result.conflicts == (["web/a.ts"] if conflicts else [])
+    merge = Merge(tmp_path, side(here), side(base), side(target))
+    assert merge.result.conflicts == (["web/a.ts"] if conflicts else [])
 
     # A conflict that the person settles for the version ends like a change that only it made.
-    take_conflicts(result)
-    apply(result, root, target)
-    assert read(root) == {"same.ts": "same", **({"web/a.ts": want} if want else {})}
+    assert merge.take_version() == (["web/a.ts"] if conflicts and here else [])
+    assert merge.apply() == side(want)
     if want is None:
-        assert not (root / "web").exists()
+        assert not (merge.root / "web").exists()
 
 
 def test_plan_without_a_base_keeps_the_files_that_only_the_folder_has(tmp_path):
-    root = write(tmp_path / "here", {"a.ts": "mine", "b.ts": "same", "notes.md": "mine"})
-    target = write(tmp_path / "target", {"a.ts": "new", "b.ts": "same", "c.ts": "new"})
+    merge = Merge(
+        tmp_path,
+        here={"a.ts": "mine", "b.ts": "same", "notes.md": "mine"},
+        base=None,
+        target={"a.ts": "new", "b.ts": "same", "c.ts": "new"},
+    )
 
-    result = plan(root, None, target)
-
-    assert result.conflicts == ["a.ts"]
-    assert result.write == ["c.ts"]
-    assert result.delete == []
-
-
-def test_a_file_that_got_another_case_stays(tmp_path):
-    root = write(tmp_path / "here", {"App.tsx": "same"})
-    base = write(tmp_path / "base", {"App.tsx": "same"})
-    target = write(tmp_path / "target", {"app.tsx": "same"})
-
-    apply(plan(root, base, target), root, target)
-
-    assert read(root) == {"app.tsx": "same"}
+    assert merge.result.conflicts == ["a.ts"]
+    assert merge.result.write == ["c.ts"]
+    assert merge.result.delete == []
 
 
 @pytest.fixture
@@ -80,99 +92,120 @@ def ignores_case(tmp_path):
         pytest.skip("The disk keeps names that differ only in case apart.")
 
 
+def test_a_file_that_got_another_case_stays(tmp_path):
+    merge = Merge(tmp_path, here={"App.tsx": "same"}, base={"App.tsx": "same"}, target={"app.tsx": "same"})
+
+    assert merge.apply() == {"app.tsx": "same"}
+    assert undone(digests(merge.root), merge.result.replaced()) == []
+
+
 def test_a_file_with_other_capitals_is_not_overwritten(tmp_path, ignores_case):
-    root = write(tmp_path / "here", {"App.tsx": "mine"})
-    target = write(tmp_path / "target", {"app.tsx": "new"})
+    merge = Merge(tmp_path, here={"App.tsx": "mine"}, base={}, target={"app.tsx": "new"})
+    assert (merge.result.conflicts, merge.result.write) == (["app.tsx"], [])
 
-    result = plan(root, write(tmp_path / "base", {}), target)
-
-    assert result.conflicts == ["app.tsx"]
-    assert result.write == []
-
-    take_conflicts(result)
-    apply(result, root, target)
-    assert read(root) == {"app.tsx": "new"}
+    assert merge.take_version() == ["App.tsx"]
+    assert merge.apply() == {"app.tsx": "new"}
 
 
-def test_a_renamed_file_does_not_count_as_undone(tmp_path):
-    root = write(tmp_path / "here", {"App.tsx": "same"})
-    base = write(tmp_path / "base", {"App.tsx": "same"})
-    target = write(tmp_path / "target", {"app.tsx": "same"})
-    result = plan(root, base, target)
+def test_an_edited_file_that_got_another_case_there_can_be_taken(tmp_path):
+    merge = Merge(tmp_path, here={"app.tsx": "mine"}, base={"app.tsx": "old"}, target={"App.tsx": "old"})
+    assert "app.tsx" in merge.result.conflicts
 
-    apply(result, root, target)
-
-    assert undone(root, result.replaced({})) == []
+    assert merge.take_version() == ["app.tsx"]
+    assert merge.apply() == {"App.tsx": "old"}
 
 
-def test_unpack_refuses_names_that_the_disk_takes_for_one(tmp_path, ignores_case):
-    target = write(tmp_path / "target", {})
+def test_a_folder_that_got_another_case_keeps_the_other_files_in_it(tmp_path, ignores_case):
+    merge = Merge(
+        tmp_path,
+        here={"web/ui/a.ts": "same", "web/ui/.DS_Store": "mine"},
+        base={"web/ui/a.ts": "same"},
+        target={"Web/UI/a.ts": "same"},
+    )
 
-    with pytest.raises(PullError, match="capital letters"):
-        unpack(pack(tmp_path, tarfile.TarInfo("App.tsx"), tarfile.TarInfo("app.tsx")), target)
+    assert merge.apply() == {"Web/UI/a.ts": "same", "Web/UI/.DS_Store": "mine"}
 
 
-def test_plan_refuses_a_file_where_the_version_has_a_folder(tmp_path):
-    root = write(tmp_path / "here", {"web": "mine", "old.ts": "old"})
-    base = write(tmp_path / "base", {"old.ts": "old"})
-    target = write(tmp_path / "target", {"web/a.ts": "new"})
+def test_a_file_can_become_a_folder_and_a_folder_a_file(tmp_path):
+    as_file, as_folder = {"app": "file"}, {"app/index.ts": "folder", "app/ui/a.ts": "folder"}
+    merge = Merge(tmp_path, here=as_file, base=as_file, target=as_folder)
+    assert merge.apply() == as_folder
 
-    with pytest.raises(PullError, match="web is a folder there, and a file here"):
-        plan(root, base, target)
+    # What the file had before doesn't stand in the way of the next pull.
+    merge.base, merge.replaced = digests(merge.root), merge.result.replaced()
+    merge.target = write(tmp_path / "next", {**as_folder, "app/index.ts": "next"})
+    merge.plan()
+    assert merge.apply() == {**as_folder, "app/index.ts": "next"}
 
-    # A file that the version replaced with a folder is no obstacle.
-    base = write(tmp_path / "base", {"web": "mine"})
-    apply(plan(root, base, target), root, target)
-    assert read(root) == {"web/a.ts": "new"}
+    merge.base = digests(merge.root)
+    merge.target = write(tmp_path / "last", as_file)
+    (merge.root / "app" / "empty").mkdir()
+    merge.plan()
+    assert merge.apply() == as_file
+
+
+@pytest.mark.parametrize(
+    "here, target, message",
+    [
+        pytest.param({"web": "mine"}, {"web/a.ts": "new"}, "web is a folder there, and a file here", id="a file"),
+        pytest.param({"web/a.ts": "mine"}, {"web": "new"}, "a folder with web/a.ts here", id="a folder"),
+    ],
+)
+def test_nothing_changes_while_something_of_the_folder_is_in_the_way(tmp_path, here, target, message):
+    merge = Merge(tmp_path, here={**here, "old.ts": "old"}, base={"old.ts": "old"}, target=target)
+
+    with pytest.raises(PullError, match=message):
+        merge.apply()
+
+    assert read(merge.root) == {**here, "old.ts": "old"}
 
 
 def test_apply_leaves_a_file_that_was_saved_after_the_plan(tmp_path):
-    root, base = (write(tmp_path / name, {"a.ts": "old"}) for name in ("here", "base"))
-    target = write(tmp_path / "target", {"a.ts": "new"})
-    result = plan(root, base, target)
-    write(root, {"a.ts": "saved"})
+    merge = Merge(tmp_path, here={"a.ts": "old"}, base={"a.ts": "old"}, target={"a.ts": "new"})
+    write(merge.root, {"a.ts": "saved"})
 
     with pytest.raises(PullError, match="a.ts changed while the pull went on"):
-        apply(result, root, target)
+        merge.apply()
 
-    assert read(root) == {"a.ts": "saved"}
+    assert read(merge.root) == {"a.ts": "saved"}
 
 
 def test_a_file_that_only_became_executable_is_taken(tmp_path):
-    root, base, target = (write(tmp_path / name, {"run.sh": "same"}) for name in ("here", "base", "target"))
-    (target / "run.sh").chmod(0o755)
+    merge = Merge(tmp_path, here={"run.sh": "same"}, base={"run.sh": "same"}, target={"run.sh": "same"})
+    (merge.target / "run.sh").chmod(0o755)
+    merge.plan()
 
-    apply(plan(root, base, target), root, target)
+    merge.apply()
 
-    assert os.access(root / "run.sh", os.X_OK)
+    assert os.access(merge.root / "run.sh", os.X_OK)
 
 
-def test_a_file_as_it_was_before_an_earlier_pull_is_taken_again(tmp_path):
-    root, base = (write(tmp_path / name, {"a.ts": "first", "b.ts": "same"}) for name in ("here", "base"))
-    replaced = {}
-    for content in ("second", "third"):
-        target = write(tmp_path / content, {"a.ts": content, "b.ts": "same"})
-        result = plan(root, base, target, replaced)
-        replaced = result.replaced(replaced)
-        base = write(tmp_path / f"base-{content}", read(target))
-        apply(result, root, target)
-    assert undone(root, replaced) == []
+def test_a_file_as_it_was_before_an_earlier_pull_is_named_and_kept(tmp_path):
+    first, second = {"a.ts": "first", "b.ts": "same"}, {"a.ts": "second", "b.ts": "same"}
+    merge = Merge(tmp_path, here=first, base=first, target=second)
+    merge.apply()
+    replaced = merge.result.replaced()
+    assert undone(digests(merge.root), replaced) == []
 
-    write(root, {"a.ts": "first", "b.ts": "mine"})
-    assert undone(root, replaced) == ["a.ts"]
+    here = {"a.ts": "first", "b.ts": "mine"}
+    merge = Merge(tmp_path, here=here, base=second, target=second, replaced=replaced)
 
-    result = plan(root, base, base, replaced)
-    assert (result.write, result.kept) == (["a.ts"], ["b.ts"])
+    assert undone(digests(merge.root), replaced) == ["a.ts"]
+    assert (merge.result.undone, merge.result.kept) == (["a.ts"], ["a.ts", "b.ts"])
+    assert merge.apply() == here
+
+    # Only a yes takes it, and leaves the files that the folder changed otherwise.
+    assert merge.take_version() == ["a.ts"]
+    assert merge.apply() == {"a.ts": "second", "b.ts": "mine"}
 
 
 def test_plan_does_not_write_through_a_link(tmp_path):
     outside = write(tmp_path / "outside", {"a.ts": "outside"})
     root = write(tmp_path / "here", {})
     (root / "web").symlink_to(outside)
-    target = write(tmp_path / "target", {"web/a.ts": "new"})
 
     with pytest.raises(PullError, match="symbolic link"):
-        plan(root, None, target)
+        Merge(tmp_path, here={}, base=None, target={"web/a.ts": "new"})
 
 
 def pack(tmp_path, *members):
@@ -202,11 +235,18 @@ def test_unpack_keeps_scripts_executable(tmp_path):
     target = write(tmp_path / "target", {})
     unpack(pack(tmp_path, script, tarfile.TarInfo("a.ts")), target)
 
-    root = write(tmp_path / "here", {})
-    apply(plan(root, None, target), root, target)
+    merge = Merge(tmp_path, here={}, base=None, target={})
+    merge.apply()
 
-    assert (root / "run.sh").stat().st_mode & 0o100
-    assert not (root / "a.ts").stat().st_mode & 0o100
+    assert (merge.root / "run.sh").stat().st_mode & 0o100
+    assert not (merge.root / "a.ts").stat().st_mode & 0o100
+
+
+def test_unpack_refuses_names_that_the_disk_takes_for_one(tmp_path, ignores_case):
+    target = write(tmp_path / "target", {})
+
+    with pytest.raises(PullError, match="capital letters"):
+        unpack(pack(tmp_path, tarfile.TarInfo("App.tsx"), tarfile.TarInfo("app.tsx")), target)
 
 
 def test_unpack_reports_a_damaged_archive(tmp_path):

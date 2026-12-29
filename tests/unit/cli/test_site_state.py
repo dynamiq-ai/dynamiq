@@ -2,12 +2,24 @@ import subprocess
 
 import pytest
 
-from dynamiq.cli.sites.state import VERSION_FILE, Held, Pull, State, read_state, state_folder, write_state
+from dynamiq.cli.sites.state import (
+    VERSION_FILE,
+    Busy,
+    Held,
+    Pull,
+    State,
+    add_replaced,
+    local_folder,
+    locked,
+    read_state,
+    write_state,
+)
 
 
 def test_state_round_trip(tmp_path):
     state = State(
-        sites={"site-1": Held("v-5", {"a.ts": ["digest", None]})}, pull=Pull("site-1", "v-3", 3, {"b.ts": [None]})
+        sites={"site-1": Held("v-5", 5, {"a.ts": "digest"}, {"a.ts": ["old", None]})},
+        pull=Pull("site-1", "v-3", 3, {"b.ts": [None]}),
     )
 
     write_state(tmp_path, state)
@@ -17,30 +29,35 @@ def test_state_round_trip(tmp_path):
 
 @pytest.mark.parametrize("content", ["", "[]", "{}", '{"sites": {"site-1": "v-5"}, "pull": null}'])
 def test_a_damaged_file_counts_as_none(tmp_path, content):
-    (state_folder(tmp_path) / VERSION_FILE.name).write_text(content)
+    (local_folder(tmp_path) / VERSION_FILE.name).write_text(content)
 
     assert read_state(tmp_path) == State()
 
 
-@pytest.mark.parametrize("before", [None, "", "notes.txt", "version.json\n"])
-def test_git_ignores_the_state_whatever_the_ignore_file_held(tmp_path, before):
+def test_git_ignores_the_state(tmp_path):
     subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True)
-    folder = tmp_path / ".dynamiq"
-    folder.mkdir()
-    (folder / "site.json").write_text("{}")
-    (folder / "notes.txt").write_text("x")
-    if before is not None:
-        (folder / ".gitignore").write_text(before)
-
     write_state(tmp_path, State())
-    write_state(tmp_path, State())
-    (folder / "pull-1").mkdir()
-    (folder / "pull-1" / "a.ts").write_text("x")
+    (tmp_path / ".dynamiq" / "site.json").write_text("{}")
 
     seen = subprocess.run(
         ["git", "ls-files", "--others", "--exclude-standard"], cwd=tmp_path, check=True, capture_output=True, text=True
-    ).stdout.split()
-    want = {".dynamiq/.gitignore", ".dynamiq/site.json", ".dynamiq/notes.txt"}
-    assert set(seen) == want - ({".dynamiq/notes.txt"} if before == "notes.txt" else set())
-    lines = (folder / ".gitignore").read_text().splitlines()
-    assert len(lines) == len(set(lines))
+    )
+
+    assert seen.stdout.split() == [".dynamiq/site.json"]
+
+
+def test_only_one_command_has_the_folder(tmp_path):
+    with locked(tmp_path):
+        with pytest.raises(Busy):
+            with locked(tmp_path):
+                pass
+
+    with locked(tmp_path):
+        pass
+
+
+def test_add_replaced_leaves_out_what_the_files_have_now():
+    before = {"a.ts": ["1", "2"], "b.ts": [None], "c.ts": ["1"]}
+    more = {"a.ts": ["2", "3", None], "b.ts": ["1"]}
+
+    assert add_replaced(before, more, now={"a.ts": "1", "c.ts": "1"}) == {"a.ts": ["2", "3", None], "b.ts": ["1"]}

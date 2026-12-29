@@ -7,6 +7,7 @@ module doesn't repeat that.
 """
 
 import gzip
+import hashlib
 import os
 import shutil
 import subprocess  # nosec B404
@@ -15,6 +16,7 @@ import tempfile
 import unicodedata
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
+from typing import BinaryIO
 
 from dynamiq.cli.sites.link import LINK_FILE
 
@@ -31,8 +33,10 @@ _ENV_EXAMPLES = {"example", "sample", "template"}
 @dataclass
 class Source:
     path: Path
-    files: list[str]
     size: int
+
+    # The digest of each file by name, as `file_digest` gives it.
+    files: dict[str, str]
 
     # Symbolic links, and paths under one, are left out, as the server ignores them.
     links: list[str] = field(default_factory=list)
@@ -162,10 +166,11 @@ def pack(root: Path) -> Source:
         # A fixed time in the gzip header and the entries makes the same code pack the same.
         with open(path, "wb") as out, gzip.GzipFile(filename="", fileobj=out, mode="wb", mtime=0) as gz:
             with tarfile.open(fileobj=gz, mode="w", format=tarfile.PAX_FORMAT) as tar:
-                total = 0
+                total, packed = 0, {}
                 for file in files:
                     try:
-                        total += _add(tar, root / file, file)
+                        size, packed[file] = _add(tar, root / file, file)
+                        total += size
                     except OSError as exc:
                         raise SourceError(f"Could not read {file}: {exc}. Push again once it stops changing.") from exc
                     if total > MAX_UNPACKED_BYTES:
@@ -182,7 +187,7 @@ def pack(root: Path) -> Source:
     except BaseException:
         path.unlink(missing_ok=True)
         raise
-    return Source(path=path, files=files, size=size, links=links, submodules=submodules)
+    return Source(path=path, size=size, files=packed, links=links, submodules=submodules)
 
 
 def through_link(root: Path, name: str) -> bool:
@@ -196,12 +201,39 @@ def through_link(root: Path, name: str) -> bool:
     return False
 
 
-def _add(tar: tarfile.TarFile, path: Path, name: str) -> int:
-    """Adds the file and returns its size. Raises OSError when the file shrinks while it is read."""
+class _Hashed:
+    """Hashes a file while it is read."""
+
+    def __init__(self, handle: BinaryIO) -> None:
+        self._handle = handle
+        self.digest = hashlib.sha256()
+
+    def read(self, size: int = -1) -> bytes:
+        data = self._handle.read(size)
+        self.digest.update(data)
+        return data
+
+
+def _add(tar: tarfile.TarFile, path: Path, name: str) -> tuple[int, str]:
+    """Adds the file and returns its size and digest. Raises OSError when the file shrinks while it
+    is read."""
     with open(path, "rb") as handle:
         info = tarfile.TarInfo(name)
         info.size = os.fstat(handle.fileno()).st_size
-        info.mode = 0o755 if os.access(path, os.X_OK) else 0o644
+        executable = os.access(path, os.X_OK)
+        info.mode = 0o755 if executable else 0o644
         info.mtime = 0
-        tar.addfile(info, handle)
-    return info.size
+        hashed = _Hashed(handle)
+        tar.addfile(info, hashed)
+    return info.size, _named(hashed.digest.hexdigest(), executable)
+
+
+def file_digest(path: Path) -> str:
+    """The digest of what a push uploads of the file: its content, and whether it can be run."""
+    with open(path, "rb") as file:
+        digest = hashlib.file_digest(file, "sha256").hexdigest()
+    return _named(digest, os.access(path, os.X_OK))
+
+
+def _named(digest: str, executable: bool) -> str:
+    return f"{digest}+x" if executable else digest
