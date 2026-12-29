@@ -108,7 +108,7 @@ def pack(root: Path) -> Source:
     Raises SourceError when the code is empty or over the server's limits.
     """
     names = list_files(root)
-    links = [n for n in names if _through_link(root, n)]
+    links = [n for n in names if through_link(root, n)]
     kept = [n for n in names if n not in set(links)]
     submodules = [n for n in kept if (root / n).is_dir()]
     files = [n for n in kept if (root / n).is_file()]
@@ -153,7 +153,7 @@ def pack(root: Path) -> Source:
     return Source(path=path, files=files, size=size, links=links, submodules=submodules)
 
 
-def _through_link(root: Path, name: str) -> bool:
+def through_link(root: Path, name: str) -> bool:
     """Reports whether the path or a folder on the way to it is a symbolic link, which could point
     outside the code."""
     path = root

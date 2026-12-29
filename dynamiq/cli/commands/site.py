@@ -11,6 +11,7 @@ import json
 import queue
 import shlex
 import signal
+import tempfile
 import threading
 import time
 import webbrowser
@@ -26,8 +27,16 @@ from dynamiq.cli.client import ApiClient, ok
 from dynamiq.cli.commands.context import with_api_and_settings
 from dynamiq.cli.commands.workflow import require_project
 from dynamiq.cli.config import Settings
-from dynamiq.cli.sites import local
-from dynamiq.cli.sites.link import MANIFEST_FILE, find_root, read_site_id, resolve_site_id, write_link
+from dynamiq.cli.sites import local, pull
+from dynamiq.cli.sites.link import (
+    MANIFEST_FILE,
+    find_root,
+    read_site_id,
+    read_versions,
+    resolve_site_id,
+    write_link,
+    write_versions,
+)
 from dynamiq.cli.sites.scaffold import TemplateError, copy_template, guide
 from dynamiq.cli.sites.source import SourceError, pack
 
@@ -439,12 +448,16 @@ def link_site(*, api: ApiClient, settings: Settings, site_id: str, as_json: bool
 @site.command("push")
 @site_option
 @click.option("--no-wait", is_flag=True, help="Return once the code is uploaded, without waiting for the build.")
+@click.option("--force", is_flag=True, help="Don't ask before replacing a version that this folder's code lacks.")
 @json_option
 @with_api_and_settings
-def push_site(*, api: ApiClient, settings: Settings, site_id: str | None, no_wait: bool, as_json: bool):
+def push_site(*, api: ApiClient, settings: Settings, site_id: str | None, no_wait: bool, force: bool, as_json: bool):
     """Upload the code of this folder as a new version, and wait for it to build.
 
     What goes in is what git would commit. .git and node_modules folders and .env files never do.
+
+    When somebody pushed a version since this folder's code was pushed or pulled, it asks before
+    replacing that one. `dynamiq site pull` gets it first.
     """
     root = find_root()
     site_id = resolve_site_id(site_id, root)
@@ -462,15 +475,11 @@ def push_site(*, api: ApiClient, settings: Settings, site_id: str | None, no_wai
         if source.submodules:
             _say(f"Left out git submodules, whose code a push doesn't hold: {', '.join(source.submodules)}")
         _say(f"Uploading {len(source.files)} files ({max(1, source.size >> 10)} KB) from {root}")
-        with open(source.path, "rb") as handle:
-            response = api.post(
-                f"/v1/sites/{site_id}/versions",
-                files={"source": ("site.tar.gz", handle, "application/gzip")},
-                timeout=UPLOAD_TIMEOUT_SECONDS,
-            )
-        version = _data(response, "upload the code")
+        version = _upload(api, site_id, source.path, read_versions(root).get(site_id), force)
     finally:
         source.path.unlink(missing_ok=True)
+    # Whatever becomes of the build, this is the version that the folder now holds.
+    write_versions(root, {**read_versions(root), site_id: version["id"]})
 
     _say(f"Version {version['version']} ({version['id']})")
     if not no_wait:
@@ -495,19 +504,148 @@ def push_site(*, api: ApiClient, settings: Settings, site_id: str | None, no_wai
     _print(as_json, version, human)
 
 
-def _find_version(api: ApiClient, site_id: str, number: int | None) -> dict:
-    versions = _list(api, f"/v1/sites/{site_id}/versions", None, "list the versions")
-    if number is None:
-        ready = [v for v in versions if v.get("status") == "ready"]
-        if not ready:
-            raise click.ClickException("The site has no built version. Push one with `dynamiq site push`.")
-        return ready[0]
-    for v in versions:
+def _upload(api: ApiClient, site_id: str, archive: Path, base_id: str | None, force: bool) -> dict:
+    """Uploads the code, made from the version `base_id`, and returns the new version. A newer one
+    than that is replaced only with a yes, which counts for the version that was shown."""
+    fields = {"base_version_id": base_id} if base_id else {}
+    while True:
+        with open(archive, "rb") as handle:
+            response = api.post(
+                f"/v1/sites/{site_id}/versions",
+                data=fields,
+                files={"source": ("site.tar.gz", handle, "application/gzip")},
+                timeout=UPLOAD_TIMEOUT_SECONDS,
+            )
+        if ok(response) or ApiError(response, "upload the code").code != "version_conflict":
+            return _data(response, "upload the code")
+
+        newest = _newest_version(api, site_id)
+        if fields.get("replace_version_id") == newest["id"]:
+            raise ApiError(response, "upload the code")
+        _say(f"The newest is {_describe(newest)}. This folder's code was not made from it.")
+        if not force:
+            _confirm(
+                f"Replace version {newest['version']}?",
+                "Get it with `dynamiq site pull`, or replace it with `dynamiq site push --force`.",
+            )
+        fields["replace_version_id"] = newest["id"]
+
+
+def _newest_version(api: ApiClient, site_id: str) -> dict:
+    versions = _list(api, f"/v1/sites/{site_id}/versions", None, "list the versions", limit=1)
+    if not versions:
+        raise click.ClickException("The site has no versions. Push one with `dynamiq site push`.")
+    return versions[0]
+
+
+def _describe(version: dict) -> str:
+    return f"version {version['version']}, which {_pusher(version)} pushed at {version.get('created_at')}"
+
+
+def _pusher(version: dict) -> str:
+    by = version.get("created_by") or {}
+    return " ".join(filter(None, (by.get("first_name"), by.get("last_name")))) or "somebody"
+
+
+@site.command("pull")
+@site_option
+@click.option("--version", "number", type=int, default=None, help="The version to get. Defaults to the newest.")
+@click.option("--force", is_flag=True, help="Take the version's copy of a file that this folder changed too.")
+@json_option
+@with_api_and_settings
+def pull_site(
+    *, api: ApiClient, settings: Settings, site_id: str | None, number: int | None, force: bool, as_json: bool
+):
+    """Bring the code of a version into this folder.
+
+    Files that only the version changed are replaced, and those that only this folder changed stay
+    as they are. When both changed a file, it names the file and writes nothing.
+    """
+    root = find_root()
+    site_id = resolve_site_id(site_id, root)
+    version = _numbered_version(api, site_id, number) if number else _newest_version(api, site_id)
+    base_id = read_versions(root).get(site_id)
+
+    result = pull.Plan()
+    if base_id != version["id"]:
+        try:
+            with tempfile.TemporaryDirectory(prefix="dynamiq-site-") as folder:
+                target = _download(api, version["id"], Path(folder, "target"))
+                base = _download(api, base_id, Path(folder, "base")) if base_id else None
+                result = pull.plan(root, base, target)
+                if result.conflicts and not force:
+                    raise click.ClickException(_conflict(result.conflicts, version, site_id))
+                pull.take_conflicts(result, target)
+                pull.apply(result, root, target)
+        except (pull.PullError, OSError) as exc:
+            raise click.ClickException(f"Could not get version {version['version']}: {exc}") from exc
+        # The code is this site's now, so what it was to other sites no longer holds.
+        write_versions(root, {site_id: version["id"]})
+
+    def human(_):
+        click.echo(f"This folder holds {_describe(version)}.")
+        if result.write or result.delete:
+            click.echo(f"Changed {len(result.write)} files and deleted {len(result.delete)}.")
+        if result.kept:
+            click.echo(f"Kept your changes to {', '.join(result.kept)}.")
+
+    data = {"version": version, "written": result.write, "deleted": result.delete, "kept": result.kept}
+    _print(as_json, data, human)
+
+
+def _download(api: ApiClient, version_id: str, folder: Path) -> Path:
+    """Unpacks the code of the version into `folder`, which it makes."""
+    folder.mkdir()
+    archive = folder.with_suffix(".tar.gz")
+    try:
+        with api.stream(f"/v1/site-versions/{version_id}/download", timeout=UPLOAD_TIMEOUT_SECONDS) as response:
+            if not ok(response):
+                raise ApiError(response, "get the code of the version")
+            with open(archive, "wb") as out:
+                for chunk in response.iter_content(1 << 20):
+                    out.write(chunk)
+    except requests.RequestException as exc:
+        raise click.ClickException(f"Could not get the code of the version: {exc}") from exc
+    pull.unpack(archive, folder)
+    return folder
+
+
+def _conflict(names: list[str], version: dict, site_id: str) -> str:
+    shown = "\n".join(f"  {name}" for name in names[:20])
+    if len(names) > 20:
+        shown += f"\n  and {len(names) - 20} more"
+    return (
+        f"These files changed both here and in version {version['version']}, so nothing was written:\n{shown}\n"
+        f"To compare them, get the version in a new folder outside this one with `dynamiq site link {site_id}` "
+        "and `dynamiq site pull`. To take the version's copy of these files and lose yours, run it here with --force."
+    )
+
+
+def _numbered_version(api: ApiClient, site_id: str, number: int) -> dict:
+    for v in _list(api, f"/v1/sites/{site_id}/versions", None, "list the versions"):
         if v.get("version") == number:
-            if v.get("status") != "ready":
-                raise click.ClickException(f"Version {number} is {v.get('status')}, so it can't be published.")
             return v
     raise click.ClickException(f"The site has no version {number}.")
+
+
+def _version_to_publish(api: ApiClient, site_id: str, number: int | None) -> dict:
+    """The version with the number, or else the one that this folder pushed or pulled last: the
+    newest one may be a colleague's unfinished work."""
+    if number is None:
+        version_id = read_versions(find_root()).get(site_id)
+        if version_id is None:
+            raise click.ClickException(
+                "This folder has not pushed a version of the site. Push one with `dynamiq site push`, or name one "
+                "with --version. `dynamiq site versions` lists them."
+            )
+    else:
+        version_id = _numbered_version(api, site_id, number)["id"]
+    version = _data(api.get(f"/v1/site-versions/{version_id}"), "read the version")
+    if version.get("status") != "ready":
+        raise click.ClickException(
+            f"Version {version['version']} is {version.get('status')}, so it can't be published."
+        )
+    return version
 
 
 def _waiting_for_a_person(api: ApiClient, site_id: str) -> list[str]:
@@ -533,12 +671,17 @@ def _waiting_for_a_person(api: ApiClient, site_id: str) -> list[str]:
 @site.command("publish")
 @site_option
 @click.option(
-    "--version", "number", type=int, default=None, help="The version to publish. Defaults to the newest built one."
+    "--version",
+    "number",
+    type=int,
+    default=None,
+    help="The version to publish. Defaults to the one this folder pushed or pulled last.",
 )
 @click.option(
     "--yes",
     is_flag=True,
-    help="Don't ask before running SQL files that warn, or before an undo the database has moved past.",
+    help="Don't ask before running SQL files that warn, replacing a newer live version, or an undo the database "
+    "has moved past.",
 )
 @json_option
 @with_api_and_settings
@@ -551,8 +694,13 @@ def publish_site(
     run backwards.
     """
     site_id = _site_id(site_id)
-    found = _find_version(api, site_id, number)
-    version = _data(api.get(f"/v1/site-versions/{found['id']}"), "read the version")
+    version = _version_to_publish(api, site_id, number)
+    if number is None:
+        live = _data(api.get(f"/v1/sites/{site_id}"), "read the site").get("live_version") or {}
+        if live.get("version", 0) > version["version"]:
+            _say(f"Version {live['version']} is live, which is newer than version {version['version']} of this folder.")
+            if not yes:
+                _confirm(f"Replace it with version {version['version']}?")
 
     pending = [m for m in version.get("migrations") or [] if not m.get("applied")]
     warned = False
@@ -605,9 +753,10 @@ def publish_site(
     _print(as_json, {"deployment": deployment, "site": data, "waiting_for_a_person": todo}, lambda d: human(d["site"]))
 
 
-def _confirm(question: str) -> None:
+def _confirm(question: str, otherwise: str = "Run it again with --yes once you're sure.") -> None:
+    """Asks, and gives up on a no. `otherwise` says what to do where nobody can be asked."""
     if not click.get_text_stream("stdin").isatty():
-        raise click.ClickException("This needs a yes. Run it again with --yes once you're sure.")
+        raise click.ClickException(f"This needs a yes. {otherwise}")
     if not click.confirm(question, err=True):
         raise click.Abort()
 
@@ -662,7 +811,8 @@ def list_versions(*, api: ApiClient, settings: Settings, site_id: str | None, li
             _say("The site has no versions. Push one with `dynamiq site push`.")
         for v in items:
             error = f"  {v['error']}" if v.get("error") else ""
-            click.echo(f"v{v['version']}  {v['status']}  {v['created_at']}  {v['id']}{error}")
+            base = f"  from v{v['base_version']['version']}" if v.get("base_version") else ""
+            click.echo(f"v{v['version']}  {v['status']}  {v['created_at']}  {v['id']}  {_pusher(v)}{base}{error}")
 
     _print(as_json, versions, human)
 
@@ -707,12 +857,7 @@ def site_logs(
     if deployment_id:
         path = f"/v1/site-deployments/{deployment_id}/logs"
     elif number is not None:
-        site_id = _site_id(site_id)
-        versions = _list(api, f"/v1/sites/{site_id}/versions", None, "list the versions")
-        match = next((v for v in versions if v.get("version") == number), None)
-        if match is None:
-            raise click.ClickException(f"The site has no version {number}.")
-        path = f"/v1/site-versions/{match['id']}/logs"
+        path = f"/v1/site-versions/{_numbered_version(api, _site_id(site_id), number)['id']}/logs"
     else:
         path = f"/v1/sites/{_site_id(site_id)}/logs"
     for line in _log_lines(api, path, follow):

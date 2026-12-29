@@ -14,7 +14,7 @@ from dynamiq.cli.commands import site as site_module
 from dynamiq.cli.commands.context import DynamiqCtx
 from dynamiq.cli.commands.site import site
 from dynamiq.cli.config import Settings
-from dynamiq.cli.sites.link import LINK_FILE, MANIFEST_FILE
+from dynamiq.cli.sites.link import LINK_FILE, MANIFEST_FILE, read_versions, write_versions
 
 SITE_ID = "site-1"
 
@@ -47,6 +47,18 @@ class LogStream:
         self.close()
 
 
+class Download(LogStream):
+    def __init__(self, content):
+        super().__init__([])
+        self.content = content
+        if content is None:
+            self.status_code = 404
+            self.json = lambda: {"error": {"code": "not_found", "message": "version not found"}}
+
+    def iter_content(self, size):
+        yield self.content
+
+
 class FakeApi:
     """Answers each (method, path) from a list, one entry per call, repeating the last."""
 
@@ -73,6 +85,8 @@ class FakeApi:
 
     def stream(self, path, *, timeout):
         self.calls.append(("STREAM", path, {"timeout": timeout}))
+        if path.endswith("/download"):
+            return Download(self.files.get(path))
         log = self.logs.get(path, [])
         if isinstance(log, Exception):
             raise log
@@ -93,10 +107,12 @@ def folder(tmp_path, monkeypatch):
     return tmp_path
 
 
-def linked(folder, site_id=SITE_ID):
+def linked(folder, site_id=SITE_ID, version_id=None):
     (folder / MANIFEST_FILE).write_text("name: test\n")
     (folder / LINK_FILE).parent.mkdir(exist_ok=True)
     (folder / LINK_FILE).write_text(json.dumps({"site_id": site_id}))
+    if version_id:
+        write_versions(folder, {site_id: version_id})
 
 
 def run(api, args, api_host="https://api.getdynamiq.ai"):
@@ -229,6 +245,185 @@ def test_push_shows_the_build_log_when_it_fails(folder):
     assert "npm ci failed" in result.output
 
 
+NEWER = {
+    "id": "v-5",
+    "version": 5,
+    "status": "ready",
+    "created_at": "2026-12-29T09:41:00Z",
+    "created_by": {"first_name": "Anna", "last_name": "Smith"},
+}
+CONFLICT = {"error": {"code": "version_conflict", "message": "Your code was not made from version 5."}}
+
+
+def push_api(*answers):
+    pushed = {"id": "v-6", "version": 6, "status": "ready"}
+    return FakeApi(
+        {
+            ("POST", f"/v1/sites/{SITE_ID}/versions"): [*answers, response(200, {"data": pushed})],
+            ("GET", f"/v1/sites/{SITE_ID}/versions"): [response(200, {"data": [NEWER]})],
+            ("GET", "/v1/site-versions/v-6"): [response(200, {"data": pushed})],
+        }
+    )
+
+
+def pushed_fields(api):
+    return [kwargs["data"] for method, _, kwargs in api.calls if method == "POST"]
+
+
+def test_push_names_the_version_the_code_was_made_from(folder):
+    linked(folder)
+    api = push_api()
+
+    assert run(api, ["push"]).exit_code == 0
+    assert run(api, ["push"]).exit_code == 0
+
+    assert pushed_fields(api) == [{}, {"base_version_id": "v-6"}]
+    assert (folder / ".dynamiq" / ".gitignore").read_text() == "version.json\n"
+
+
+def test_push_keeps_a_version_for_each_site(folder):
+    linked(folder, site_id="other", version_id="v-1")
+
+    assert run(push_api(), ["push", "--site", SITE_ID]).exit_code == 0
+
+    assert read_versions(folder) == {"other": "v-1", SITE_ID: "v-6"}
+
+
+def test_push_does_not_replace_a_newer_version_without_a_yes(folder):
+    linked(folder, version_id="v-3")
+    api = push_api(response(409, CONFLICT))
+
+    result = run(api, ["push"])
+
+    assert result.exit_code == 1
+    assert "version 5, which Anna Smith pushed at 2026-12-29T09:41:00Z" in result.output
+    assert "dynamiq site pull" in result.output
+    assert pushed_fields(api) == [{"base_version_id": "v-3"}]
+    assert read_versions(folder) == {SITE_ID: "v-3"}
+
+
+def test_push_with_force_replaces_the_version_it_showed(folder):
+    linked(folder, version_id="v-3")
+    api = push_api(response(409, CONFLICT))
+
+    result = run(api, ["push", "--force"])
+
+    assert result.exit_code == 0, result.output
+    assert pushed_fields(api)[-1] == {"base_version_id": "v-3", "replace_version_id": "v-5"}
+    assert read_versions(folder) == {SITE_ID: "v-6"}
+
+
+def test_push_gives_up_when_the_yes_does_not_help(folder):
+    linked(folder)
+    api = push_api(response(409, CONFLICT), response(409, CONFLICT))
+
+    result = run(api, ["push", "--force"])
+
+    assert result.exit_code == 1
+    assert "Your code was not made from version 5." in result.output
+
+
+def test_push_remembers_a_version_whose_build_failed(folder):
+    linked(folder)
+    api = push_api()
+    api.answers[("GET", "/v1/site-versions/v-6")] = [
+        response(200, {"data": {"id": "v-6", "version": 6, "status": "failed"}})
+    ]
+
+    assert run(api, ["push"]).exit_code == 1
+
+    assert read_versions(folder) == {SITE_ID: "v-6"}
+
+
+def archive(files):
+    packed = io.BytesIO()
+    with tarfile.open(fileobj=packed, mode="w:gz") as tar:
+        for name, content in files.items():
+            info = tarfile.TarInfo(name)
+            info.size = len(content)
+            tar.addfile(info, io.BytesIO(content.encode()))
+    return packed.getvalue()
+
+
+def pull_api(newest, base=None):
+    api = FakeApi({("GET", f"/v1/sites/{SITE_ID}/versions"): [response(200, {"data": [NEWER]})]})
+    api.files = {"/v1/site-versions/v-5/download": archive(newest)}
+    if base is not None:
+        api.files["/v1/site-versions/v-3/download"] = archive(base)
+    return api
+
+
+def test_pull_brings_the_newest_version_into_a_new_folder(folder):
+    (folder / LINK_FILE).parent.mkdir()
+    (folder / LINK_FILE).write_text(json.dumps({"site_id": SITE_ID}))
+
+    result = run(pull_api({MANIFEST_FILE: "version: 1\n", "web/App.tsx": "new"}), ["pull"])
+
+    assert result.exit_code == 0, result.output
+    assert (folder / "web" / "App.tsx").read_text() == "new"
+    assert read_versions(folder) == {SITE_ID: "v-5"}
+    assert "This folder holds version 5, which Anna Smith pushed" in result.output
+
+
+def test_pull_keeps_what_only_this_folder_changed(folder):
+    linked(folder, version_id="v-3")
+    (folder / "mine.ts").write_text("mine")
+    (folder / "theirs.ts").write_text("old")
+    base = {MANIFEST_FILE: "name: test\n", "mine.ts": "old", "theirs.ts": "old"}
+
+    result = run(pull_api({**base, "theirs.ts": "theirs"}, base), ["pull", "--json"])
+
+    assert result.exit_code == 0, result.output
+    assert (folder / "mine.ts").read_text() == "mine"
+    assert (folder / "theirs.ts").read_text() == "theirs"
+    data = json.loads(result.output)
+    assert (data["written"], data["deleted"], data["kept"]) == (["theirs.ts"], [], ["mine.ts"])
+
+
+def test_pull_writes_nothing_when_a_file_changed_on_both_sides(folder):
+    linked(folder, version_id="v-3")
+    (folder / "app.ts").write_text("mine")
+    (folder / "other.ts").write_text("old")
+    base = {MANIFEST_FILE: "name: test\n", "app.ts": "old", "other.ts": "old"}
+    newest = {MANIFEST_FILE: "name: test\n", "app.ts": "theirs", "other.ts": "theirs"}
+
+    result = run(pull_api(newest, base), ["pull"])
+
+    assert result.exit_code == 1
+    assert "  app.ts\n" in result.output
+    assert "other.ts" not in result.output
+    assert (folder / "app.ts").read_text() == "mine"
+    assert (folder / "other.ts").read_text() == "old"
+    assert read_versions(folder) == {SITE_ID: "v-3"}
+
+    result = run(pull_api(newest, base), ["pull", "--force"])
+
+    assert result.exit_code == 0, result.output
+    assert (folder / "app.ts").read_text() == "theirs"
+    assert read_versions(folder) == {SITE_ID: "v-5"}
+
+
+def test_pull_has_nothing_to_do_when_the_folder_holds_the_version(folder):
+    linked(folder, version_id="v-5")
+    api = pull_api({})
+
+    result = run(api, ["pull"])
+
+    assert result.exit_code == 0, result.output
+    assert api.paths("STREAM") == []
+
+
+def test_pull_reports_a_version_it_may_not_read(folder):
+    linked(folder)
+    api = pull_api({})
+    api.files = {}
+
+    result = run(api, ["pull"])
+
+    assert result.exit_code == 1
+    assert "not found" in result.output
+
+
 def test_push_needs_the_manifest(folder):
     (folder / LINK_FILE).parent.mkdir()
     (folder / LINK_FILE).write_text(json.dumps({"site_id": SITE_ID}))
@@ -272,8 +467,8 @@ def publish_api(publish_answers, migrations=None, connectors=None, deployment_st
     )
 
 
-def test_publish_picks_the_newest_built_version_and_lists_what_waits(folder):
-    linked(folder)
+def test_publish_puts_the_version_of_the_folder_live_and_lists_what_waits(folder):
+    linked(folder, version_id="v-2")
     connectors = [
         {
             "connector": {"slug": "gmail", "name": "Gmail"},
@@ -295,7 +490,7 @@ def test_publish_picks_the_newest_built_version_and_lists_what_waits(folder):
 
 
 def test_a_connector_of_visitors_waits_only_for_its_tools(folder):
-    linked(folder)
+    linked(folder, version_id="v-2")
     connectors = [
         {
             "connector": {"slug": "gmail", "name": "Gmail"},
@@ -314,9 +509,10 @@ def test_a_connector_of_visitors_waits_only_for_its_tools(folder):
 
 
 def test_publish_succeeds_when_reading_the_live_site_fails(folder):
-    linked(folder)
+    linked(folder, version_id="v-2")
     api = publish_api([response(201, {"data": {"id": "d-1"}})])
-    api.answers[("GET", f"/v1/sites/{SITE_ID}")] = [response(503, {"error": {"message": "unavailable"}})]
+    unavailable = response(503, {"error": {"message": "unavailable"}})
+    api.answers[("GET", f"/v1/sites/{SITE_ID}")] = [response(200, {"data": site_body()}), unavailable]
 
     result = run(api, ["publish"])
 
@@ -326,7 +522,7 @@ def test_publish_succeeds_when_reading_the_live_site_fails(folder):
 
 
 def test_publish_without_a_terminal_needs_yes_for_a_confirmation(folder):
-    linked(folder)
+    linked(folder, version_id="v-2")
     refusal = {"error": {"code": "confirmation_required", "message": "version 1 predates 002_drop.sql"}}
     api = publish_api([response(409, refusal)])
 
@@ -338,7 +534,7 @@ def test_publish_without_a_terminal_needs_yes_for_a_confirmation(folder):
 
 
 def test_publish_with_yes_confirms(folder):
-    linked(folder)
+    linked(folder, version_id="v-2")
     migrations = [{"name": "002_drop.sql", "warnings": ["drops column email"], "applied": False}]
     api = publish_api([response(201, {"data": {"id": "d-1"}})], migrations=migrations)
 
@@ -351,7 +547,7 @@ def test_publish_with_yes_confirms(folder):
 
 
 def test_publish_shows_the_log_when_it_fails(folder):
-    linked(folder)
+    linked(folder, version_id="v-2")
     api = publish_api([response(201, {"data": {"id": "d-1"}})], deployment_status="failed")
 
     result = run(api, ["publish"])
@@ -361,10 +557,43 @@ def test_publish_shows_the_log_when_it_fails(folder):
     assert "The live version stays as it was." in result.output
 
 
+def test_publish_needs_a_version_when_the_folder_pushed_none(folder):
+    linked(folder)
+    api = publish_api([response(201, {"data": {"id": "d-1"}})])
+
+    result = run(api, ["publish"])
+
+    assert result.exit_code == 1
+    assert "name one with --version" in result.output
+    assert api.paths("POST") == []
+
+    assert run(api, ["publish", "--version", "2"]).exit_code == 0
+
+
+def test_publish_does_not_replace_a_newer_live_version_without_a_yes(folder):
+    linked(folder, version_id="v-2")
+    api = publish_api([response(201, {"data": {"id": "d-1"}})])
+    newer = site_body(live_version={"id": "v-5", "version": 5})
+    api.answers[("GET", f"/v1/sites/{SITE_ID}")] = [response(200, {"data": newer})]
+
+    result = run(api, ["publish"])
+
+    assert result.exit_code == 1
+    assert "Version 5 is live, which is newer than version 2 of this folder." in result.output
+    assert api.paths("POST") == []
+
+    assert run(api, ["publish", "--yes"]).exit_code == 0
+
+
 def test_publish_refuses_a_version_that_is_not_built(folder):
     linked(folder)
 
-    result = run(publish_api([]), ["publish", "--version", "3"])
+    api = publish_api([])
+    api.answers[("GET", "/v1/site-versions/v-3")] = [
+        response(200, {"data": {"id": "v-3", "version": 3, "status": "failed"}})
+    ]
+
+    result = run(api, ["publish", "--version", "3"])
 
     assert result.exit_code == 1
     assert "Version 3 is failed" in result.output
@@ -667,7 +896,7 @@ def test_run_schedule_on_the_local_site_needs_no_site(folder, monkeypatch, error
 
 
 def test_publish_names_the_schedules(folder):
-    linked(folder)
+    linked(folder, version_id="v-2")
     api = publish_api([response(200, {"data": {"id": "d-1", "status": "pending"}})])
     version = api.answers[("GET", "/v1/site-versions/v-2")][0].json()["data"]
     version["schedules"] = [{"name": "report", "cron": "0 8 * * *", "timezone": "UTC"}]
