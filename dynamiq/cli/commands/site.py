@@ -459,7 +459,11 @@ def link_site(*, api: ApiClient, settings: Settings, site_id: str, as_json: bool
 @site_option
 @click.option("--no-wait", is_flag=True, help="Return once the code is uploaded, without waiting for the build.")
 @click.option("--force", is_flag=True, help="Don't ask before replacing a version that this folder's code lacks.")
-@click.option("--allow-undo", is_flag=True, help="Don't ask before undoing what a pull brought into this folder.")
+@click.option(
+    "--allow-undo",
+    is_flag=True,
+    help="Don't ask before undoing what a pull brought into this folder, or leaving out files that git ignores.",
+)
 @json_option
 @with_api_and_settings
 def push_site(
@@ -540,18 +544,7 @@ def _push(api: ApiClient, root: Path, site_id: str, force: bool, allow_undo: boo
             _say(f"Left out git submodules, whose code a push doesn't hold: {', '.join(source.submodules)}")
         if held:
             _say_changes(held, source.files)
-            undone = pull.undone(source.files, held.replaced)
-            if undone:
-                _say(
-                    "These files are as they were before a pull changed them, for example because of a git checkout "
-                    f"or because git ignores them, so the push undoes what the pull brought:\n{_listed(undone)}"
-                )
-                if not allow_undo:
-                    _confirm(
-                        "Push anyway?",
-                        f"Get the changes back with `dynamiq site pull{at} --force`, or undo them with "
-                        f"`dynamiq site push{at} --allow-undo`.",
-                    )
+            _ask_about_undoing(root, held, source.files, allow_undo, at)
         _say(f"Uploading {len(source.files)} files ({max(1, source.size >> 10)} KB) from {root}")
         version = _upload(api, site_id, source.path, held.version_id if held else None, force, at)
     finally:
@@ -561,6 +554,29 @@ def _push(api: ApiClient, root: Path, site_id: str, force: bool, allow_undo: boo
     state.sites[site_id] = Held(version["id"], version["version"], source.files, replaced)
     write_state(root, state)
     return version
+
+
+def _ask_about_undoing(root: Path, held: Held, files: Digests, allowed: bool, at: str) -> None:
+    """Asks before a push that takes something away from the version that the folder holds without
+    anybody here having deleted or changed it."""
+    left_out = pull.left_out(files, held.files, root)
+    undone = [name for name in pull.undone(files, held.replaced) if name not in left_out]
+    ways = []
+    if left_out:
+        _say(
+            f"Version {held.version} has these files, and the push leaves them out although they are here, for example "
+            f"because git ignores them:\n{_listed(left_out)}"
+        )
+        ways.append("keep a file that git ignores with `git add --force FILE`")
+    if undone:
+        _say(
+            "These files are as they were before a pull changed them, for example because of a git checkout, so the "
+            f"push undoes what the pull brought:\n{_listed(undone)}"
+        )
+        ways.append(f"get the changes back with `dynamiq site pull{at} --force`")
+    if ways and not allowed:
+        hint = f"{', '.join(ways)}, or push all the same with `dynamiq site push{at} --allow-undo`."
+        _confirm("Push anyway?", hint[0].upper() + hint[1:])
 
 
 def _say_changes(held: Held, files: Digests) -> None:
@@ -785,6 +801,11 @@ def _conflict(result: pull.Plan, version: dict, at: str) -> str:
         f"These files changed both here and in version {version['version']}, so the pull wrote nothing:\n"
         f"{_listed(result.conflicts)}\n"
     )
+    if result.renamed:
+        names = [f"{here} (there {there})" for there, here in sorted(result.renamed.items())]
+        message += (
+            f"These folders have other capital letters here, and --force takes the version's:\n{_listed(names)}\n"
+        )
     if result.undone:
         message += (
             f"These are as they were before an earlier pull changed them, and --force replaces them too:\n"

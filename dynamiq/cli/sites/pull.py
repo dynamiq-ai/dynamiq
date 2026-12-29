@@ -6,6 +6,7 @@ kept. A file that changed in both is a conflict, which stops the pull before it 
 
 import os
 import shutil
+import stat
 import tarfile
 import zlib
 from collections.abc import Iterable, Mapping
@@ -13,7 +14,7 @@ from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 
 from dynamiq.cli.sites.link import LINK_FILE
-from dynamiq.cli.sites.source import EXECUTABLE, Spelling, file_digest, through_link
+from dynamiq.cli.sites.source import EXECUTABLE, Spelling, file_digest, same_file, through_link
 from dynamiq.cli.sites.state import Digests, Replaced, add_replaced
 
 _REFUSED_FOLDERS = {".git", LINK_FILE.parts[0]}
@@ -43,6 +44,9 @@ class Plan:
 
     # Files that the folder has with other capital letters, on a disk that takes both for the same.
     spelled: dict[str, str] = field(default_factory=dict)
+
+    # Folders of the version that the folder has with other capital letters, which it chose itself.
+    renamed: dict[str, str] = field(default_factory=dict)
 
     # The files that differ between the version that the folder was made from and this one, as the
     # former has them.
@@ -110,19 +114,21 @@ def plan(root: Path, base: Digests | None, version: Digests, replaced: Replaced 
             result.conflicts.append(name)
         else:
             result.kept.append(name)
-            if now in replaced.get(name, ()):
+            if any(same_file(now, earlier) for earlier in replaced.get(name, ())):
                 result.undone.append(name)
 
     # Writing "app.tsx" over an "App.tsx" that stays would lose the latter.
     lost = [name for name in result.write if name in spelled and spelled[name] not in result.delete]
-    # Writing into "web" where the folder calls it "Web" by now would undo that change.
+    # Writing into "web" where the folder calls it "Web" would undo that name, unless the folder has it
+    # from the earlier version.
     spelling = Spelling(root)
     theirs = {folder for name in before for folder in _folders(name)}
-    lost += [
-        name
-        for name in result.write
-        if name not in lost and any(f in theirs and spelling.of(f) not in (None, f) for f in _folders(name))
-    ]
+    for name in result.write:
+        named = {f: spelling.of(f) for f in _folders(name) if (root / f).is_dir()}
+        own = {f: actual for f, actual in named.items() if actual not in (None, f, *theirs)}
+        result.renamed |= own
+        if own and name not in lost:
+            lost.append(name)
     result.write = [name for name in result.write if name not in lost]
     result.conflicts = sorted(result.conflicts + lost)
     return result
@@ -207,13 +213,36 @@ def _remove_empty(folder: Path) -> None:
 def _check_unchanged(result: Plan, root: Path, name: str) -> None:
     path = root / name
     now = result.here.get(name)
-    if (file_digest(path, now) if path.is_file() else None) != now:
+    found = _identity(path)
+    # An editor may put a new file in place of this one while it is read.
+    if (file_digest(path, now) if found else None) != now or _identity(path) != found:
         raise PullError(f"{name} changed while the pull went on. Run it again.")
+
+
+def _identity(path: Path) -> tuple[int, ...] | None:
+    """What tells the file at this path from any other that takes its place, and from itself once
+    somebody writes to it."""
+    try:
+        found = path.stat()
+    except OSError:
+        return None
+    if not stat.S_ISREG(found.st_mode):
+        return None
+    return found.st_dev, found.st_ino, found.st_size, found.st_mtime_ns, found.st_ctime_ns
 
 
 def undone(files: Digests, replaced: Replaced) -> list[str]:
     """Those of the files that are again as they were before a pull changed them."""
-    return sorted(name for name, before in replaced.items() if files.get(name) in before)
+    return sorted(
+        name for name, before in replaced.items() if any(same_file(files.get(name), earlier) for earlier in before)
+    )
+
+
+def left_out(files: Digests, held: Digests, root: Path) -> list[str]:
+    """Files of the version `held` that are there but not among those to push, such as ones that git
+    ignores here."""
+    spelling = Spelling(root)
+    return sorted(n for n in held.keys() - files.keys() if (root / n).is_file() and spelling.of(n) == n)
 
 
 def digests(folder: Path, held: Mapping[str, str] | None = None) -> Digests:

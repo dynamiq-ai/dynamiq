@@ -42,7 +42,8 @@ The first time, `dynamiq site create --name "NAME"` makes the site and links thi
   published. A job that pushes the main branch of a git repository needs it, since git decides there
   what is newest.
 - A push is also refused when it would undo what a pull brought, for example after a git checkout. The
-  message says how to get the changes back. When you meant to undo them, push with `--allow-undo`.
+  message says how to get the changes back. When you meant to undo them, push with `--allow-undo`. The
+  same goes for a file of the version that git ignores here: `git add --force FILE` keeps it.
 - Both options drop another person's work. Ask the person you work for first, and never pass one of
   them to be safe: each answers only the question that a push asked.
 

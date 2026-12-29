@@ -499,6 +499,37 @@ def test_push_asks_when_a_checkout_took_out_what_a_pull_brought(folder, here, fo
     assert uploaded_files(api) == NEWEST
 
 
+def test_push_asks_before_it_leaves_out_a_file_of_the_version_that_git_ignores(folder):
+    linked(folder, version_id="v-3", files=BASE)
+    write(folder, {**BASE, ".gitignore": "app.ts\n"})
+    git(folder, "init", "-q")
+    assert run(pull_api(NEWEST), ["pull"]).exit_code == 0
+
+    api = push_api()
+    result = run(api, ["push"])
+
+    assert result.exit_code == 1
+    assert "because git ignores them:\n  app.ts\n" in result.output
+    assert "Keep a file that git ignores with `git add --force FILE`, or push all the same with" in result.output
+    assert api.calls_of("POST") == []
+
+    git(folder, "add", "--force", "app.ts")
+    api = push_api()
+    assert run(api, ["push"]).exit_code == 0
+    assert uploaded_files(api)["app.ts"] == NEWEST["app.ts"]
+
+
+def test_push_leaves_out_ignored_files_after_a_yes_and_asks_no_more(folder):
+    linked(folder, version_id="v-3", files=BASE)
+    write(folder, {**BASE, ".gitignore": "app.ts\n"})
+    git(folder, "init", "-q")
+
+    assert run(push_api(), ["push", "--allow-undo"]).exit_code == 0
+
+    result = run(push_api(), ["push"])
+    assert result.exit_code == 0, result.output
+
+
 def pulled(folder):
     linked(folder, version_id="v-3", files=BASE)
     write(folder, BASE)

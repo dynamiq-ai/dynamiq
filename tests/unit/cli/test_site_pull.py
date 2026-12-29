@@ -139,6 +139,19 @@ def test_a_folder_that_got_another_case_here_is_not_renamed_back(tmp_path, ignor
     assert merge.apply() == {"web/ui/a.ts": "same", "web/ui/b.ts": "new", "c.ts": "new"}
 
 
+@pytest.mark.parametrize("base", [{}, {"WEB/old.ts": "same"}], ids=["made here", "renamed on both sides"])
+def test_a_folder_that_was_named_here_is_not_renamed(tmp_path, ignores_case, base):
+    old = {name.replace("WEB", "Web"): content for name, content in base.items()}
+    new = {name.replace("WEB", "web"): content for name, content in base.items()}
+    merge = Merge(tmp_path, here={"Web/mine.ts": "mine", **old}, base=base, target={"web/peer.ts": "new", **new})
+
+    assert "web/peer.ts" in merge.result.conflicts
+    assert merge.result.renamed == {"web": "Web"}
+
+    merge.take_version()
+    assert merge.apply() == {"web/mine.ts": "mine", "web/peer.ts": "new", **new}
+
+
 @pytest.mark.parametrize(
     "here, target",
     [
@@ -196,6 +209,28 @@ def test_apply_leaves_a_file_that_was_saved_after_the_plan(tmp_path):
     assert read(merge.root) == {"a.ts": "saved"}
 
 
+@pytest.mark.parametrize("in_place", [True, False], ids=["written over", "put in its place"])
+def test_apply_leaves_a_file_that_is_saved_while_it_is_checked(tmp_path, monkeypatch, in_place):
+    merge = Merge(tmp_path, here={"a.ts": "old"}, base={"a.ts": "old"}, target={"a.ts": "new"})
+    digest = source.file_digest
+
+    def saved_meanwhile(path, held=None):
+        found = digest(path, held)
+        if in_place:
+            path.write_text("own")
+        else:
+            (tmp_path / "saved").write_text("own")
+            os.replace(tmp_path / "saved", path)
+        return found
+
+    monkeypatch.setattr(pull, "file_digest", saved_meanwhile)
+
+    with pytest.raises(PullError, match="a.ts changed while the pull went on"):
+        merge.apply()
+
+    assert read(merge.root) == {"a.ts": "own"}
+
+
 def test_a_file_that_only_became_executable_is_taken(tmp_path):
     merge = Merge(tmp_path, here={"run.sh": "same"}, base={"run.sh": "same"}, target={"run.sh": "same"})
     (merge.target / "run.sh").chmod(0o755)
@@ -224,6 +259,22 @@ def test_windows_keeps_what_the_version_says_about_executables(tmp_path, monkeyp
 
     assert result.kept == ["run.sh"]
     assert {name: digest.endswith("+x") for name, digest in packed.files.items()} == {"a.ts": False, "run.sh": True}
+
+
+def test_windows_notices_an_undone_file_that_also_became_executable(tmp_path, monkeypatch):
+    monkeypatch.setattr(source, "WINDOWS", True)
+    merge = Merge(tmp_path, here={"run.sh": "old"}, base={"run.sh": "old"}, target={"run.sh": "new"})
+    version = {name: f"{digest}+x" for name, digest in digests(merge.target).items()}
+    result = pull.plan(merge.root, merge.base, version)
+    replaced = result.replaced()
+    pull.apply(result, merge.root, merge.target)
+    write(merge.root, {"run.sh": "old"})
+
+    packed = source.pack(merge.root, version)
+    packed.path.unlink()
+
+    assert undone(packed.files, replaced) == ["run.sh"]
+    assert pull.plan(merge.root, version, version, replaced).undone == ["run.sh"]
 
 
 def test_a_file_as_it_was_before_an_earlier_pull_is_named_and_kept(tmp_path):

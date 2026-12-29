@@ -243,6 +243,14 @@ def file_digest(path: Path, held: str | None = None) -> str:
     return _named(digest, _is_executable(path, held))
 
 
+def same_file(digest: str | None, other: str | None) -> bool:
+    """Reports whether two digests are of the same file, None being no file. On Windows, whether it can
+    be run doesn't count, since only the version that the folder holds says so there."""
+    if WINDOWS and digest is not None and other is not None:
+        return digest.removesuffix(EXECUTABLE) == other.removesuffix(EXECUTABLE)
+    return digest == other
+
+
 def _is_executable(path: Path, held: str | None) -> bool:
     if WINDOWS:
         # Windows doesn't keep this, and Python calls every file executable there.
