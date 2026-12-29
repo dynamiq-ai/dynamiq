@@ -73,6 +73,29 @@ def test_read_manifest_keeps_names_that_yaml_has_another_meaning_for(tmp_path):
     assert local.read_manifest(tmp_path).schedules == ["off", "true"]
 
 
+@pytest.mark.parametrize("name", ["2026-12-29", "007", "1e3", ".inf"])
+def test_read_manifest_takes_every_name_as_it_is_written(tmp_path, name):
+    manifest(
+        tmp_path,
+        f"connectors:\n  - name: {name}\n    connector_slug: {name}\n    tools:\n"
+        f"      - name: {name}\n        max_per_minute: 30\n"
+        f"schedules:\n  - name: {name}\n    cron: 0 8 * * *\n",
+    )
+
+    m = local.read_manifest(tmp_path)
+
+    assert m.schedules == [name]
+    assert m.connectors == {name: {"slug": name, "account_owner": "site", "tools": {name: 30}}}
+
+
+@pytest.mark.parametrize("name", ["!!timestamp 2026-12-29", "!!timestamp 2026-13-45", "!!set {a}", "[a]", "null"])
+def test_read_manifest_refuses_a_name_that_is_not_text(tmp_path, name):
+    manifest(tmp_path, f"schedules:\n  - name: {name}\n    cron: 0 8 * * *\n")
+
+    with pytest.raises(DevError, match="dynamiq.site.yaml"):
+        local.read_manifest(tmp_path)
+
+
 def test_read_manifest_with_empty_lists(tmp_path):
     manifest(tmp_path, "connectors: null\nschedules: ~\n")
 

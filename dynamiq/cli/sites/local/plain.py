@@ -22,7 +22,7 @@ from dataclasses import dataclass
 from importlib import resources
 from pathlib import Path
 from typing import Any
-from urllib.parse import unquote, urlsplit
+from urllib.parse import SplitResult, parse_qsl, quote, unquote, urlencode, urlsplit
 
 import requests
 
@@ -33,12 +33,12 @@ from dynamiq.cli.sites.local import (
     DevError,
     Manifest,
     ask_edge,
+    copy_id,
     migration_script,
     plan_migrations,
     read_manifest,
-    snapshot,
 )
-from dynamiq.cli.sites.source import SourceError
+from dynamiq.cli.sites.source import SourceError, file_digest, list_files
 
 LOCALHOST = "127.0.0.1"
 DATABASE_ENV = "DYNAMIQ_SITE_DEV_DATABASE"
@@ -48,7 +48,7 @@ POSTGRES_VERSION = 18
 
 STOP_SECONDS = 5
 
-# What the comment on the schema "dynamiq" starts with. The folder of the site follows.
+# What the comment on the schema "dynamiq" starts with. The copy of the code and its folder follow.
 _MARK = "dynamiq site dev: "
 
 # The only variables of this computer that the site gets. Live it has none of them, and the rest may
@@ -69,8 +69,9 @@ EXISTS (
   SELECT FROM pg_depend WHERE refclassid = 'pg_namespace'::regclass AND refobjid = to_regnamespace('public')
 )"""
 
+# HOST and PORT are what psql connected to, which may come from its own defaults and variables.
 _STATE_SQL = f"""
-SELECT current_database(), current_setting('server_version_num')::int / 10000,
+SELECT :'HOST', :'PORT', current_database(), current_setting('server_version_num')::int / 10000,
   (SELECT rolsuper OR rolcreaterole FROM pg_roles WHERE rolname = current_user),
   {_IN_USE},
   to_regclass('dynamiq.migration') IS NOT NULL,
@@ -104,7 +105,7 @@ class Database:
 
     def __init__(self, url: str, root: Path) -> None:
         try:
-            parts = urlsplit(url)
+            self._parts = parts = urlsplit(url)
             valid = parts.scheme in ("postgres", "postgresql") and parts.path.strip("/") != ""
         except ValueError:
             valid = False
@@ -116,26 +117,29 @@ class Database:
 
         user, _, address = parts.netloc.rpartition("@")
         name, _, password = user.partition(":")
-        self._address = f"{address}{parts.path}" + (f"?{parts.query}" if parts.query else "")
         # Every process of this computer can see the arguments of psql, so the password stays out.
-        self._url = f"postgresql://{name}@{self._address}" if name else f"postgresql://{self._address}"
+        query = f"?{parts.query}" if parts.query else ""
+        self._url = f"postgresql://{f'{name}@' if name else ''}{address}{parts.path}{query}"
         self._password = unquote(password)
         self._login_password = secrets.token_hex(16)
-        self._mark = _MARK + str(root.resolve())
+        self._root = root
+        self._mark = ""
         self.opened = False
         self.version = 0
         self.login = ""
+        self.address = ""
 
-    def open(self, reset: bool) -> None:
-        """Checks that the database is fit for the site, and empties it when asked to. Raises
-        DatabaseError when it isn't."""
-        name, version, can_make_logins, in_use, _, mark = self._state()
+    def open(self) -> None:
+        """Checks that the database is fit for the site. Raises DatabaseError when it isn't."""
+        self._mark = f"{_MARK}{copy_id(self._root)} {self._root.resolve()}"
+        host, port, name, version, can_make_logins, in_use, _, mark = self._state()
         if in_use == "t" and mark != self._mark:
-            owner = (
-                f"belongs to the site in {mark.removeprefix(_MARK)}"
-                if mark.startswith(_MARK)
-                else "already holds something"
-            )
+            owner = "already holds something"
+            if mark.startswith(_MARK):
+                folder = Path(mark.removeprefix(_MARK).partition(" ")[2])
+                owner = f"belongs to the site in {folder}"
+                if folder == self._root.resolve():
+                    owner = "belongs to another copy of a site, which was in this folder before"
             raise DatabaseError(
                 f'The database "{name}" {owner}. Give this site an empty database of its own, for example one made '
                 "with `createdb`."
@@ -144,21 +148,20 @@ class Database:
             raise DatabaseError(
                 "--database needs a login that may make others, such as postgres, since the site gets one of its own."
             )
-        if in_use == "t" and reset:
-            with tempfile.TemporaryDirectory(prefix="dynamiq-site-dev-") as folder:
-                self._transact("BEGIN;" + self._claim() + _RESET_SQL, Path(folder))
         # Logins belong to the whole server, so another site's database there needs another one.
         self.login = "site_dev_" + hashlib.sha256(name.encode()).hexdigest()[:10]
+        self.address = _address(self._parts, host, port)
         self.version = int(version)
         self.opened = True
 
     def site_url(self) -> str:
         """The address for the site, whose login can't change tables."""
-        return f"postgresql://{self.login}:{self._login_password}@{self._address}"
+        return f"postgresql://{self.login}:{self._login_password}@{self.address}"
 
-    def migrate(self, root: Path, folder: str) -> list[str]:
-        """Runs the SQL files not run yet, all or none, and returns their names."""
-        pending = plan_migrations(root, folder, self._applied())
+    def migrate(self, root: Path, folder: str, reset: bool = False) -> list[str]:
+        """Runs the SQL files not run yet, all or none, and returns their names. A `reset` empties the
+        database first, unless one of the files fails."""
+        pending = plan_migrations(root, folder, {} if reset else self._applied())
         with tempfile.TemporaryDirectory(prefix="dynamiq-site-dev-") as copies:
             for m in pending:
                 try:
@@ -168,16 +171,16 @@ class Database:
                 if hashlib.sha256(content).hexdigest() != m.checksum:
                     raise DevError(f'"{m.name}" changed while it was read. Save it again.')
                 (Path(copies) / m.name).write_bytes(content)
-            script = migration_script(".", pending, self.login, self._login_password, first=self._claim())
+            script = migration_script(".", pending, self.login, self._login_password, first=self._claim(reset))
             try:
                 self._transact(script.removesuffix("COMMIT;\n"), Path(copies))
             except DevError as exc:
                 raise DevError(f"The SQL files did not run, and nothing changed:\n{exc}") from exc
         return [m.name for m in pending]
 
-    def _claim(self) -> str:
+    def _claim(self, reset: bool) -> str:
         """SQL that marks an empty database as this site's, and fails for one that is neither empty
-        nor marked. Another run waits until the transaction ended."""
+        nor marked. A `reset` empties the marked one. Another run waits until the transaction ended."""
         mark = self._mark.replace("'", "''")
         return f"""
 SET LOCAL client_min_messages = warning;
@@ -185,14 +188,13 @@ SET LOCAL lock_timeout = '{_LOCK_TIMEOUT}';
 DO $claim$
 BEGIN
   PERFORM pg_advisory_xact_lock(hashtext('dynamiq site dev'));
-  IF obj_description(to_regnamespace('dynamiq'), 'pg_namespace') = '{mark}' THEN
-    RETURN;
-  ELSIF {_IN_USE} THEN
+  IF obj_description(to_regnamespace('dynamiq'), 'pg_namespace') IS DISTINCT FROM '{mark}' AND ({_IN_USE}) THEN
     RAISE EXCEPTION 'The database holds something that no run of this site made.';
   END IF;
-  CREATE SCHEMA dynamiq;
-  COMMENT ON SCHEMA dynamiq IS '{mark}';
 END $claim$;
+{_RESET_SQL if reset else ""}
+CREATE SCHEMA IF NOT EXISTS dynamiq;
+COMMENT ON SCHEMA dynamiq IS '{mark}';
 """  # nosec B608
 
     def _applied(self) -> dict[str, str]:
@@ -209,7 +211,9 @@ END $claim$;
             raise DatabaseError(f"The database can't be reached: {exc}") from exc
 
     def _query(self, sql: str) -> str:
-        result = subprocess.run(self._command(), input=sql.encode(), capture_output=True, env=self._env())  # nosec B603
+        # Without the limit it would wait for a lock for good, also after this process was killed.
+        script = f"SET lock_timeout = '{_LOCK_TIMEOUT}';\n{sql}"
+        result = subprocess.run(self._command(), input=script.encode(), capture_output=True, env=self._env())  # nosec
         if result.returncode != 0:
             raise DevError(_reason(result.stderr))
         return result.stdout.decode(errors="replace")
@@ -254,8 +258,21 @@ END $claim$;
 
 def _reason(errors: bytes) -> str:
     """What psql says went wrong, without the paths of temporary copies."""
-    text = re.sub(rf"^psql:(\./)?({_SCRIPT}:\d+: )?", "", errors.decode(errors="replace"), flags=re.MULTILINE)
-    return text.strip() or "psql failed"
+    prefix = rf"^psql:(\./)?(({_SCRIPT}|<stdin>):\d+: )?"
+    return re.sub(prefix, "", errors.decode(errors="replace"), flags=re.MULTILINE).strip() or "psql failed"
+
+
+def _address(parts: SplitResult, host: str, port: str) -> str:
+    """What follows the login in the address of the database that psql reached at this host, for a
+    program that knows none of psql's defaults."""
+    of_psql = ("host", "hostaddr", "port", "user", "password", "dbname")
+    query = [(k, v) for k, v in parse_qsl(parts.query, keep_blank_values=True) if k not in of_psql]
+    if host.startswith("/"):  # The folder of a Unix socket.
+        query += [("host", host), ("port", port)]
+        server = ""
+    else:
+        server = f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
+    return f"{server}{parts.path}" + (f"?{urlencode(query, quote_via=quote)}" if query else "")
 
 
 @dataclass
@@ -280,6 +297,10 @@ class PlainRun(BaseRun):
         self.database = Database(self.database_url, self.root) if self.database_url else None
         super().__post_init__()
         self._sql_folder: str | None = None
+        self._digests: dict[str, tuple[tuple[int, ...], str]] = {}
+
+        # The code that the site last started from.
+        self.started_from: dict[str, str] = {}
         self.edge: subprocess.Popen | None = None
         self.site: subprocess.Popen | None = None
 
@@ -328,7 +349,8 @@ class PlainRun(BaseRun):
         ran = []
         if manifest.migrations is not None:
             self._open_database()
-            ran = self.database.migrate(self.root, manifest.migrations)
+            ran = self.database.migrate(self.root, manifest.migrations, self.reset)
+            self.reset = False
         same_env = (manifest.migrations is None) == (self.manifest.migrations is None)
         self.manifest = manifest
         if not (same_env and self.running(self.site)):
@@ -344,7 +366,7 @@ class PlainRun(BaseRun):
                 f"database that is used for nothing else. Give its address with --database or in {DATABASE_ENV}."
             )
         if not self.database.opened:
-            self.database.open(self.reset)
+            self.database.open()
 
     def edge_config(self) -> dict[str, Any]:
         return {**super().edge_config(), "site_group": self.site.pid if self.site else None}
@@ -380,6 +402,7 @@ class PlainRun(BaseRun):
         }
         if self.manifest.migrations is not None:
             env["DATABASE_URL"] = self.database.site_url()
+        self.started_from = self.code_snapshot()
         self.site = _start([self._npm, "run", "--silent", "dev"], env, self.root, stdin=subprocess.DEVNULL)
 
     def healthy(self) -> bool:
@@ -400,12 +423,22 @@ class PlainRun(BaseRun):
                 state[str(path)] = (found.st_mtime_ns, found.st_size)
         return state
 
-    def code_snapshot(self) -> dict[str, float]:
-        """The state of all code, to notice a change of what a site that has ended starts from."""
+    def code_snapshot(self) -> dict[str, str]:
+        """The digests of all code, to notice a change of what a site that has ended starts from. A
+        file that its start writes again as it was is no change."""
         try:
-            return snapshot(self.root)
+            names = list_files(self.root)
         except SourceError:
             return {}
+        state = {}
+        for name in names:
+            with suppress(OSError):
+                found = (self.root / name).stat()
+                stamp = (found.st_ino, found.st_size, found.st_mtime_ns, found.st_ctime_ns)
+                if self._digests.get(name, ((), ""))[0] != stamp:
+                    self._digests[name] = (stamp, file_digest(self.root / name))
+                state[name] = self._digests[name][1]
+        return state
 
     def _watched(self) -> Iterator[Path]:
         with suppress(DevError):  # A manifest that is being written keeps the folder it had.

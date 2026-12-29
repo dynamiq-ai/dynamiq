@@ -439,7 +439,7 @@ def _run_plainly(run: plain.PlainRun) -> None:
             code = None
         elif run.site is not None and code is None:
             _say("The site stopped. Its output above says why. It starts again when a file changes.")
-            code = _Watch(run.code_snapshot)
+            code = _Watch(run.code_snapshot, run.started_from)
         if settings.changed() or (code and code.changed()):
             _say("\nA file changed")
             try:
@@ -450,11 +450,13 @@ def _run_plainly(run: plain.PlainRun) -> None:
 
 class _Watch:
     """Notices a change of files once it has settled: an SQL file that somebody is still writing must
-    not run, as it runs only once."""
+    not run, as it runs only once. `known` is what they are compared with first, by default what they
+    are now."""
 
-    def __init__(self, take: Callable[[], dict]) -> None:
+    def __init__(self, take: Callable[[], dict], known: dict | None = None) -> None:
         self._take = take
-        self._known = self._seen = take()
+        self._seen = take()
+        self._known = self._seen if known is None else known
 
     def changed(self) -> bool:
         now = self._take()

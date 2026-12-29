@@ -17,6 +17,7 @@ import shutil
 import subprocess  # nosec B404
 import tempfile
 import time
+from contextlib import suppress
 from dataclasses import dataclass, field
 from email.utils import parseaddr
 from importlib import resources
@@ -47,6 +48,7 @@ RUN_TIMEOUT_SECONDS = 330
 
 # Where a run says how `run-schedule --local` reaches it, for as long as it goes on.
 RUN_FILE = "dev.json"
+COPY_FILE = "copy-id"
 
 AUDIENCE = "local"
 DATABASE = "site"
@@ -90,12 +92,12 @@ class Manifest:
 
 
 class _ManifestLoader(yaml.SafeLoader):
-    """Reads "off", "yes" and the like as text, which is what they are to the server. YAML 1.1 has
-    them as booleans."""
+    """Reads "off", "2026-12-29" and the like as text, as the server does where it expects text. YAML
+    would make a boolean and a date of them."""
 
 
 _ManifestLoader.yaml_implicit_resolvers = {
-    first: [(tag, pattern) for tag, pattern in resolvers if tag != "tag:yaml.org,2002:bool"]
+    first: [(tag, pattern) for tag, pattern in resolvers if tag.rpartition(":")[2] in ("null", "merge")]
     for first, resolvers in yaml.SafeLoader.yaml_implicit_resolvers.items()
 }
 
@@ -106,7 +108,7 @@ def read_manifest(root: Path) -> Manifest:
     try:
         text = (root / MANIFEST_FILE).read_text(encoding="utf-8")
         data = yaml.load(text, Loader=_ManifestLoader) or {}  # nosec B506 - it is a SafeLoader
-    except (OSError, UnicodeDecodeError, yaml.YAMLError) as exc:
+    except (OSError, ValueError, yaml.YAMLError) as exc:
         raise DevError(f"Could not read {MANIFEST_FILE}: {exc}") from exc
     try:
         health = (data.get("runtime") or {}).get("health")
@@ -114,13 +116,13 @@ def read_manifest(root: Path) -> Manifest:
         migrations = database.get("migrations") if isinstance(database, dict) else None
         connectors = {}
         for connector in data.get("connectors") or []:
-            tools = {t["name"]: int(t.get("max_per_minute", 0)) for t in connector.get("tools") or []}
-            connectors[connector["name"]] = {
-                "slug": connector.get("connector_slug"),
+            tools = {_text(t["name"]): int(t.get("max_per_minute", 0)) for t in connector.get("tools") or []}
+            connectors[_text(connector["name"])] = {
+                "slug": _text(connector.get("connector_slug") or ""),
                 "account_owner": connector.get("account_owner") or "site",
                 "tools": tools,
             }
-        schedules = [schedule["name"] for schedule in data.get("schedules") or []]
+        schedules = [_text(schedule["name"]) for schedule in data.get("schedules") or []]
     except (AttributeError, KeyError, TypeError, ValueError) as exc:
         raise DevError(f"{MANIFEST_FILE} is not valid: {exc!r}. A push shows what is wrong in it.") from exc
     for name, connector in connectors.items():
@@ -131,6 +133,23 @@ def read_manifest(root: Path) -> Manifest:
     if migrations is not None and not isinstance(migrations, str):
         raise DevError(f'"database.migrations" in {MANIFEST_FILE} must be the name of a folder.')
     return Manifest(health=health, migrations=migrations, connectors=connectors, schedules=schedules)
+
+
+def _text(value: Any) -> str:
+    if not isinstance(value, str):
+        raise TypeError(f"{value!r} is not text")
+    return value
+
+
+def copy_id(root: Path) -> str:
+    """Tells this copy of the code from every other one, also from the next in the same folder."""
+    path = local_folder(root) / COPY_FILE
+    with suppress(FileNotFoundError):
+        if known := path.read_text(encoding="utf-8").strip():
+            return known
+    made = secrets.token_hex(16)
+    path.write_text(made + "\n", encoding="utf-8")
+    return made
 
 
 def plan_migrations(root: Path, folder: str, applied: dict[str, str]) -> list[Migration]:

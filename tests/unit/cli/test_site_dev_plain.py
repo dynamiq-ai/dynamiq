@@ -7,12 +7,15 @@ import subprocess
 import sys
 import time
 from pathlib import Path
+from types import SimpleNamespace
+from urllib.parse import urlsplit
 
 import pytest
 import requests
 from click.testing import CliRunner
 
-from dynamiq.cli.commands.site import _Watch, site
+from dynamiq.cli.commands import site as site_commands
+from dynamiq.cli.commands.site import _run_plainly, _Watch, site
 from dynamiq.cli.sites import local
 from dynamiq.cli.sites.local import DevError, Visitor, plain
 from dynamiq.cli.sites.local.plain import Database, DatabaseError, PlainRun
@@ -67,18 +70,26 @@ def test_the_password_of_the_database_stays_out_of_the_arguments(programs, tmp_p
 
 
 @pytest.mark.parametrize(
-    ("url", "address"),
+    ("url", "host", "address"),
     [
-        (URL, "@db.example.com:5433/site_dev?sslmode=require"),
-        ("postgres:///site_dev", "@/site_dev"),
-        ("postgresql:///site_dev?host=/tmp", "@/site_dev?host=/tmp"),
+        (URL, "db.example.com", "db.example.com:5433/site_dev?sslmode=require"),
+        ("postgres:///site_dev", "/tmp", "/site_dev?host=%2Ftmp&port=5433"),
+        ("postgres:///site_dev?host=/a&port=1&user=me&sslmode=disable", "::1", "[::1]:5433/site_dev?sslmode=disable"),
     ],
 )
-def test_the_site_gets_a_login_of_its_own(programs, tmp_path, url, address):
-    database = Database(url, tmp_path)
-    database.login = "site_dev_1"
+def test_the_address_for_the_site_names_what_psql_reached(url, host, address):
+    assert plain._address(urlsplit(url), host, "5433") == address
 
-    assert database.site_url() == f"postgresql://site_dev_1:{database._login_password}{address}"
+
+def test_the_site_reaches_the_database_that_psql_finds_by_its_variables(folder, database_url, monkeypatch):
+    parts = urlsplit(database_url)
+    monkeypatch.setenv("PGHOST", parts.hostname)
+    monkeypatch.setenv("PGPORT", str(parts.port))
+    monkeypatch.setenv("PGUSER", parts.username)
+
+    database = opened(f"postgres://{parts.path}", folder)
+
+    assert database.address == f"{parts.hostname}:{parts.port}{parts.path}"
 
 
 @pytest.mark.parametrize("url", ["dbname=site", "postgres://localhost", "mysql://localhost/site", "postgres://[a/b"])
@@ -123,9 +134,9 @@ def sql(url, statement):
     return subprocess.run(command, check=True, capture_output=True, text=True).stdout.strip()
 
 
-def opened(url, root, reset=False):
+def opened(url, root):
     database = Database(url, root)
-    database.open(reset=reset)
+    database.open()
     return database
 
 
@@ -157,7 +168,6 @@ def test_a_failed_file_leaves_nothing(folder, database_url):
     assert sql(database_url, "SELECT to_regclass('a') IS NULL AND to_regnamespace('dynamiq') IS NULL") == "t"
 
 
-@pytest.mark.parametrize("reset", [True, False])
 @pytest.mark.parametrize(
     "made",
     [
@@ -168,38 +178,100 @@ def test_a_failed_file_leaves_nothing(folder, database_url):
         "CREATE FUNCTION f() RETURNS int LANGUAGE sql AS 'SELECT 1'",
     ],
 )
-def test_a_database_with_something_else_in_it_is_refused(folder, database_url, made, reset):
+def test_a_database_with_something_else_in_it_is_refused(folder, database_url, made):
     sql(database_url, made)
 
     with pytest.raises(DatabaseError, match="already holds something"):
-        opened(database_url, folder, reset=reset)
+        opened(database_url, folder)
 
 
-def test_what_somebody_makes_after_the_check_is_not_claimed(folder, database_url):
+@pytest.mark.parametrize("reset", [True, False])
+def test_what_somebody_makes_after_the_check_is_not_claimed(folder, database_url, reset):
     write_sql(folder, "0001_a.sql", "CREATE TABLE a (id int);")
     database = opened(database_url, folder)
     sql(database_url, "CREATE TABLE precious (id int)")
 
     with pytest.raises(DevError, match="no run of this site made"):
-        database.migrate(folder, "migrations")
+        database.migrate(folder, "migrations", reset)
 
-    with pytest.raises(DatabaseError, match="already holds something"):
-        opened(database_url, folder, reset=True)
+    assert sql(database_url, "SELECT to_regclass('precious') IS NOT NULL AND to_regnamespace('dynamiq') IS NULL") == "t"
 
 
-def test_a_reset_empties_the_database_of_this_site_only(folder, database_url):
-    write_sql(folder, "0001_a.sql", "CREATE TABLE a (id int);")
-    opened(database_url, folder).migrate(folder, "migrations")
+def test_the_database_of_another_folder_is_refused(folder, database_url):
     other = folder / "it's another"
     other.mkdir()
+    opened(database_url, other).migrate(other, "migrations")
 
-    with pytest.raises(DatabaseError, match="belongs to the site in"):
-        opened(database_url, other, reset=True)
-    assert sql(database_url, "SELECT to_regclass('a') IS NOT NULL") == "t"
+    with pytest.raises(DatabaseError, match=f"belongs to the site in {re.escape(str(other.resolve()))}"):
+        opened(database_url, folder)
+    opened(database_url, other)
 
-    database = opened(database_url, folder, reset=True)
-    assert sql(database_url, "SELECT to_regclass('a') IS NULL") == "t"
-    assert database.migrate(folder, "migrations") == ["0001_a.sql"]
+
+def test_the_database_of_a_site_that_was_in_the_same_folder_is_refused(folder, database_url):
+    site_folder = folder / "site"
+    site_folder.mkdir()
+    opened(database_url, site_folder).migrate(site_folder, "migrations")
+    site_folder.rename(folder / "moved")
+    site_folder.mkdir()
+
+    with pytest.raises(DatabaseError, match="another copy of a site, which was in this folder before"):
+        opened(database_url, site_folder)
+
+
+def test_a_reset_starts_the_database_over_unless_a_file_fails(folder, database_url):
+    write_sql(folder, "0001_a.sql", "CREATE TABLE a (id int); INSERT INTO a VALUES (1);")
+    database = opened(database_url, folder)
+    database.migrate(folder, "migrations")
+
+    write_sql(folder, "0001_a.sql", "CREATE TABLE b (id int); SELECT 1/0;")
+    with pytest.raises(DevError, match="nothing changed:\n0001_a.sql:1: ERROR:  division by zero"):
+        database.migrate(folder, "migrations", reset=True)
+    assert sql(database_url, "SELECT count(*) FROM a") == "1"
+
+    write_sql(folder, "0001_a.sql", "CREATE TABLE b (id int);")
+    assert database.migrate(folder, "migrations", reset=True) == ["0001_a.sql"]
+    assert sql(database_url, "SELECT to_regclass('a') IS NULL AND to_regclass('b') IS NOT NULL") == "t"
+    assert database.migrate(folder, "migrations") == []
+    opened(database_url, folder)
+
+
+def test_a_reset_happens_once(folder, programs, monkeypatch):
+    run = plain_run(folder, database_url=URL, reset=True)
+    resets = []
+    monkeypatch.setattr(Database, "open", lambda _: None)
+    monkeypatch.setattr(run, "_start_site", lambda: None)
+
+    def migrate(_, root, migrations, reset):
+        resets.append(reset)
+        if len(resets) == 1:
+            raise DevError("The SQL files did not run")
+        return []
+
+    monkeypatch.setattr(Database, "migrate", migrate)
+    manifest = with_database(folder)
+    with pytest.raises(DevError):
+        run.update(manifest)
+    run.update(manifest)
+    run.update(manifest)
+    run.stop()
+
+    assert resets == [True, True, False]
+
+
+def test_a_look_at_the_database_does_not_wait_for_a_lock_for_good(folder, database_url, monkeypatch):
+    database = opened(database_url, folder)
+    database.migrate(folder, "migrations")
+    monkeypatch.setattr(plain, "_LOCK_TIMEOUT", "100ms")
+    holder = subprocess.Popen(["psql", "-X", "-q", "-d", database_url], stdin=subprocess.PIPE, text=True)
+    holder.stdin.write("BEGIN; LOCK TABLE dynamiq.migration; SELECT pg_sleep(5); COMMIT;\n")
+    holder.stdin.flush()
+    locks = "SELECT count(*) FROM pg_locks WHERE mode = 'AccessExclusiveLock' AND granted AND relation = "
+    assert eventually(lambda: sql(database_url, locks + "'dynamiq.migration'::regclass") == "1")
+
+    with pytest.raises(DevError, match="^ERROR:  canceling statement due to lock timeout"):
+        database.migrate(folder, "migrations")
+    holder.kill()
+    holder.communicate()
 
 
 def test_the_login_must_be_able_to_make_others(folder, server, database_url):
@@ -221,7 +293,7 @@ def test_files_that_wait_when_the_cli_is_killed_do_not_run(folder, database_url)
     assert eventually(lambda: sql(database_url, locks + "granted") == "1")
     script = (
         "import sys; from pathlib import Path; from dynamiq.cli.sites.local.plain import Database;"
-        "d = Database(sys.argv[1], Path(sys.argv[2])); d.open(False); d.migrate(Path(sys.argv[2]), 'migrations')"
+        "d = Database(sys.argv[1], Path(sys.argv[2])); d.open(); d.migrate(Path(sys.argv[2]), 'migrations')"
     )
     cli = subprocess.Popen([sys.executable, "-c", script, database_url, str(folder)])
     assert eventually(lambda: sql(database_url, locks + "NOT granted") == "1")
@@ -266,6 +338,12 @@ def test_a_change_counts_once_it_has_settled():
     watch = _Watch(lambda: next(states))
 
     assert [watch.changed() for _ in range(4)] == [False, False, True, False]
+
+
+def test_a_change_since_an_earlier_moment_counts():
+    watch = _Watch(lambda: {"a.ts": "new"}, known={"a.ts": "old"})
+
+    assert [watch.changed() for _ in range(2)] == [True, False]
 
 
 @pytest.mark.parametrize(
@@ -422,3 +500,34 @@ def test_a_port_in_use_is_named(running, folder):
     with pytest.raises(DevError, match=f"Port {running.port} is in use"):
         second.start()
     shutil.rmtree(second.config_dir)
+
+
+@needs_node
+def test_a_site_that_ended_starts_again_for_code_that_changed_since_its_start(folder, monkeypatch):
+    ends = 'import fs from "node:fs"; fs.writeFileSync("node_modules/read", ""); setTimeout(process.exit, 500, 1);'
+    (folder / "server.mjs").write_text(ends)
+    run = plain_run(folder)
+    start, starts, deadline = run._start_site, [], time.monotonic() + 20
+
+    def started():
+        start()
+        starts.append(run.site.pid)
+        assert eventually((folder / "node_modules" / "read").exists)
+        (folder / "server.mjs").write_text(SERVER)
+
+    def sleep_until_healthy(seconds):
+        if run.healthy() or time.monotonic() > deadline:
+            raise KeyboardInterrupt
+        time.sleep(seconds)
+
+    monkeypatch.setattr(run, "_start_site", started)
+    monkeypatch.setattr(site_commands, "time", SimpleNamespace(monotonic=time.monotonic, sleep=sleep_until_healthy))
+    try:
+        with pytest.raises(KeyboardInterrupt):
+            _run_plainly(run)
+        healthy = run.healthy()
+    finally:
+        run.stop()
+
+    assert healthy
+    assert len(starts) == 2

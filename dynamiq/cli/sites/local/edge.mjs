@@ -536,7 +536,10 @@ if (EDGE_ENDS_WITH_CLI) {
     };
     signal("SIGTERM");
     setInterval(() => signal(0), 100);
-    setTimeout(() => signal("SIGKILL"), 3000);
+    setTimeout(() => {
+      signal("SIGKILL");
+      process.exit(); // On Linux the group stays for as long as nobody collects its ended processes.
+    }, 3000);
   });
 }
 

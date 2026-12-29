@@ -18,8 +18,7 @@ const server = createAdaptorServer({
   // Vite takes only its own WebSockets. Without this, others would wait for an answer forever, unless
   // the site listens for them itself.
   serverOptions: {
-    shouldUpgradeCallback: (req: IncomingMessage) =>
-      /^vite-/.test(req.headers["sec-websocket-protocol"] ?? "") || server.listenerCount("upgrade") > 1,
+    shouldUpgradeCallback: (req: IncomingMessage) => isVites(req) || server.listenerCount("upgrade") > 1,
   },
 }) as Server;
 
@@ -32,6 +31,11 @@ const vite = await createServer({
     allowedHosts: [new URL(requiredEnv("DYNAMIQ_DEV_URL")).hostname],
   },
 });
+
+function isVites({ headers, url }: IncomingMessage): boolean {
+  const protocol = headers["sec-websocket-protocol"] ?? "";
+  return ["vite-hmr", "vite-ping"].includes(protocol) && url?.split("?")[0] === vite.config.base;
+}
 
 app.use("*", (c: Context) => {
   const { incoming, outgoing } = c.env as HttpBindings;
