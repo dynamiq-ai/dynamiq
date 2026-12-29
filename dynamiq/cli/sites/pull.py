@@ -8,12 +8,12 @@ import os
 import shutil
 import tarfile
 import zlib
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 
 from dynamiq.cli.sites.link import LINK_FILE
-from dynamiq.cli.sites.source import Spelling, file_digest, through_link
+from dynamiq.cli.sites.source import EXECUTABLE, Spelling, file_digest, through_link
 from dynamiq.cli.sites.state import Digests, Replaced, add_replaced
 
 _REFUSED_FOLDERS = {".git", LINK_FILE.parts[0]}
@@ -55,21 +55,23 @@ class Plan:
         return add_replaced(self.changed, here, now=self.version)
 
 
-def unpack(archive: Path, target: Path) -> None:
-    """Unpacks the code of a version into the empty folder `target`."""
-    names = set()
+def unpack(archive: Path, target: Path) -> Digests:
+    """Unpacks the code of a version into the empty folder `target`, and returns its files."""
+    modes = {}
     try:
         with tarfile.open(archive, mode="r:gz") as tar:
             for member in tar:
                 if member.isfile():
-                    names.add(_extract(tar, member, target))
+                    modes[_extract(tar, member, target)] = EXECUTABLE if member.mode & 0o100 else ""
     except (tarfile.TarError, EOFError, zlib.error) as exc:
         raise PullError(f"its code arrived damaged ({exc}). Try again.") from exc
-    if lost := names - digests(target).keys():
+    files = digests(target, modes)
+    if lost := modes.keys() - files.keys():
         raise PullError(
             f"it holds files whose names differ only in capital letters, such as {min(lost)}. "
             "The disk of this computer can't keep them apart."
         )
+    return files
 
 
 def _extract(tar: tarfile.TarFile, member: tarfile.TarInfo, target: Path) -> str:
@@ -94,7 +96,7 @@ def plan(root: Path, base: Digests | None, version: Digests, replaced: Replaced 
     replaced = replaced or {}
     before = base or {}
     names = sorted(before.keys() | version.keys() | replaced.keys())
-    here, spelled = _digests_here(root, names)
+    here, spelled = _digests_here(root, names, before)
     result = Plan(here=here, version=version, spelled=spelled)
     for name in names:
         if base is not None and before.get(name) != version.get(name):
@@ -113,9 +115,22 @@ def plan(root: Path, base: Digests | None, version: Digests, replaced: Replaced 
 
     # Writing "app.tsx" over an "App.tsx" that stays would lose the latter.
     lost = [name for name in result.write if name in spelled and spelled[name] not in result.delete]
+    # Writing into "web" where the folder calls it "Web" by now would undo that change.
+    spelling = Spelling(root)
+    theirs = {folder for name in before for folder in _folders(name)}
+    lost += [
+        name
+        for name in result.write
+        if name not in lost and any(f in theirs and spelling.of(f) not in (None, f) for f in _folders(name))
+    ]
     result.write = [name for name in result.write if name not in lost]
     result.conflicts = sorted(result.conflicts + lost)
     return result
+
+
+def _folders(name: str) -> list[str]:
+    """The folders on the way to the file, the innermost first."""
+    return [folder.as_posix() for folder in PurePosixPath(name).parents[:-1]]
 
 
 def take_version(result: Plan) -> list[str]:
@@ -135,16 +150,16 @@ def take_version(result: Plan) -> list[str]:
 def check_folders(result: Plan, root: Path) -> None:
     """Raises PullError when a file is in the way of a folder to make, or the other way round."""
     deleted = set(result.delete)
+    spelling = Spelling(root)
     for name in result.write:
-        for folder in PurePosixPath(name).parents[:-1]:
+        for folder in _folders(name):
             path = root / folder
-            if path.exists() and not path.is_dir() and folder.as_posix() not in deleted:
+            if path.exists() and not path.is_dir() and spelling.of(folder) not in deleted:
                 raise PullError(f"{folder} is a folder there, and a file here. Move that away first.")
         if (root / name).is_dir():
-            inside = (
-                p.relative_to(root).as_posix() for p in (root / name).rglob("*") if p.is_symlink() or not p.is_dir()
-            )
-            if left := sorted(set(inside) - deleted):
+            files = (p for p in (root / name).rglob("*") if p.is_symlink() or not p.is_dir())
+            inside = {spelling.of(p.relative_to(root).as_posix()) for p in files}
+            if left := sorted(inside - deleted):
                 raise PullError(f"{name} is a file there, and a folder with {left[0]} here. Move that away first.")
 
 
@@ -156,29 +171,29 @@ def apply(result: Plan, root: Path, target: Path) -> None:
     for name in result.delete:
         _check_unchanged(result, root, name)
         (root / name).unlink(missing_ok=True)
-        for folder in PurePosixPath(name).parents[:-1]:
+        for folder in _folders(name):
             if not (root / folder).is_dir() or any((root / folder).iterdir()):
                 break
             (root / folder).rmdir()
-    made: set[PurePosixPath] = set()
+    made: set[str] = set()
     for name in result.write:
-        _make_folders(root, PurePosixPath(name), made)
+        _make_folders(root, name, made)
         _check_unchanged(result, root, name)
         if (root / name).is_dir():
             _remove_empty(root / name)
         os.replace(target / name, root / name)
 
 
-def _make_folders(root: Path, name: PurePosixPath, made: set[PurePosixPath]) -> None:
+def _make_folders(root: Path, name: str, made: set[str]) -> None:
     """Makes the folders on the way to the file, and gives one that is there with other capital
     letters the version's name."""
-    for folder in reversed(name.parents[:-1]):
+    for folder in reversed(_folders(name)):
         if folder in made:
             continue
-        actual = Spelling(root).of(folder.as_posix())
+        actual = Spelling(root).of(folder)
         if actual is None:
             (root / folder).mkdir()
-        elif actual != folder.as_posix():
+        elif actual != folder:
             (root / actual).rename(root / folder)
         made.add(folder)
 
@@ -191,7 +206,8 @@ def _remove_empty(folder: Path) -> None:
 
 def _check_unchanged(result: Plan, root: Path, name: str) -> None:
     path = root / name
-    if (file_digest(path) if path.is_file() else None) != result.here.get(name):
+    now = result.here.get(name)
+    if (file_digest(path, now) if path.is_file() else None) != now:
         raise PullError(f"{name} changed while the pull went on. Run it again.")
 
 
@@ -200,11 +216,12 @@ def undone(files: Digests, replaced: Replaced) -> list[str]:
     return sorted(name for name, before in replaced.items() if files.get(name) in before)
 
 
-def digests(folder: Path) -> Digests:
-    return {p.relative_to(folder).as_posix(): file_digest(p) for p in folder.rglob("*") if p.is_file()}
+def digests(folder: Path, held: Mapping[str, str] | None = None) -> Digests:
+    names = (p.relative_to(folder).as_posix() for p in folder.rglob("*") if p.is_file())
+    return {name: file_digest(folder / name, (held or {}).get(name)) for name in names}
 
 
-def _digests_here(root: Path, names: Iterable[str]) -> tuple[Digests, dict[str, str]]:
+def _digests_here(root: Path, names: Iterable[str], held: Mapping[str, str]) -> tuple[Digests, dict[str, str]]:
     """The digests of those files that the folder has under exactly this name, and the names of
     those that it has with other capital letters. The latter's digests are under their own names."""
     here, spelled = {}, {}
@@ -217,5 +234,5 @@ def _digests_here(root: Path, names: Iterable[str]) -> tuple[Digests, dict[str, 
             continue
         if actual != name:
             spelled[name] = actual
-        here[actual] = file_digest(root / name)
+        here[actual] = file_digest(root / name, held.get(actual))
     return here, spelled

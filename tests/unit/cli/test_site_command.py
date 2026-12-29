@@ -506,11 +506,19 @@ def pulled(folder):
     assert result.exit_code == 0, result.output
 
 
-def test_push_with_force_undoes_what_a_pull_brought_and_asks_no_more(folder):
+def test_push_undoes_what_a_pull_brought_after_a_yes_and_asks_no_more(folder):
     pulled(folder)
     write(folder, BASE)
 
-    assert run(push_api(), ["push", "--force"]).exit_code == 0
+    # A yes to one question is no yes to the other.
+    api = push_api()
+    assert run(api, ["push", "--force"]).exit_code == 1
+    assert api.calls_of("POST") == []
+    api = push_api(response(409, CONFLICT))
+    assert run(api, ["push", "--allow-undo"]).exit_code == 1
+    assert pushed_fields(api) == [{"base_version_id": "v-5"}]
+
+    assert run(push_api(), ["push", "--allow-undo"]).exit_code == 0
 
     api = push_api()
     result = run(api, ["push"])
@@ -538,8 +546,8 @@ def test_push_judges_the_code_that_it_uploads(folder, monkeypatch):
     pulled(folder)
     write(folder, {"app.ts": "old"})
 
-    def packing(root):
-        source = pack(root)
+    def packing(root, held):
+        source = pack(root, held)
         write(root, {"app.ts": "theirs"})
         return source
 
@@ -604,6 +612,7 @@ def test_a_pull_that_stopped_half_way_has_to_finish_first(folder, monkeypatch):
         result = run(api, command)
         assert result.exit_code == 1
         assert "`dynamiq site pull --version 3`" in result.output
+        assert "delete .dynamiq/local/version.json" in result.output
     assert api.calls_of("POST") == []
 
     result = run(api, ["pull", "--version", "3"])
@@ -684,6 +693,25 @@ def test_messages_name_the_site_and_the_version_to_use(folder):
 
     result = run(push_api(), ["push", "--site", SITE_ID])
     assert f"`dynamiq site publish --site {SITE_ID}`" in result.output
+
+
+def test_messages_name_the_site_when_the_environment_names_another(folder, monkeypatch):
+    linked(folder)
+    monkeypatch.setenv("DYNAMIQ_SITE_ID", "other")
+
+    result = run(push_api(response(409, CONFLICT)), ["push", "--site", SITE_ID])
+
+    assert f"`dynamiq site push --site {SITE_ID} --force`" in result.output
+
+
+def test_push_names_every_file_that_changed(folder):
+    names = [f"{number:02}.ts" for number in range(60)]
+    linked(folder, version_id="v-5", files=MANIFEST)
+    write(folder, dict.fromkeys(names, "mine"))
+
+    result = run(push_api(), ["push"])
+
+    assert [name for name in names if f"  {name}\n" not in result.output] == []
 
 
 @pytest.mark.parametrize("command", ["pull", "publish"])

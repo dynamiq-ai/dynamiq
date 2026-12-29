@@ -48,6 +48,15 @@ def test_list_files_takes_the_names_from_the_disk(tmp_path):
     assert list_files(tmp_path) == ["app.tsx"]
 
 
+def test_list_files_leaves_accents_as_the_disk_has_them(tmp_path):
+    subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True)
+    decomposed = "cafe\u0301.ts"
+    (tmp_path / decomposed).write_text("x")
+
+    # Git on macOS answers with the composed name, which the folder's version doesn't have.
+    assert list_files(tmp_path) == [decomposed]
+
+
 def test_list_files_without_git(tmp_path, monkeypatch):
     monkeypatch.setattr(source, "_in_git_repository", lambda root: False)
     (tmp_path / "node_modules").mkdir()

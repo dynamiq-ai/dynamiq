@@ -14,6 +14,7 @@ import subprocess  # nosec B404
 import tarfile
 import tempfile
 import unicodedata
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from typing import BinaryIO
@@ -25,6 +26,11 @@ from dynamiq.cli.sites.link import LINK_FILE
 MAX_ARCHIVE_BYTES = (100 << 20) - (64 << 10)
 MAX_UNPACKED_BYTES = 1 << 30
 MAX_FILES = 20_000
+
+WINDOWS = os.name == "nt"
+
+# Ends the digest of a file that can be run.
+EXECUTABLE = "+x"
 
 _SKIPPED_FOLDERS = {".git", "node_modules", LINK_FILE.parts[0]}
 _ENV_EXAMPLES = {"example", "sample", "template"}
@@ -124,22 +130,23 @@ class Spelling:
             if not os.path.lexists(folder / part):
                 return None
             if folder not in self._names:
-                self._names[folder] = {_composed(n): n for n in os.listdir(folder)}
+                listed = os.listdir(folder)
+                # A name's own spelling goes before what another one is taken for.
+                self._names[folder] = {_folded(n): n for n in listed} | {n: n for n in listed}
             names = self._names[folder]
-            # macOS may store "é" as two characters. That is the same name, as git takes it too.
-            if _composed(part) not in names:
-                other = (n for composed, n in names.items() if composed.casefold() == _composed(part).casefold())
-                part = next(other, part)
-            folder = folder / part
+            folder = folder / names.get(part, names.get(_folded(part), part))
         return folder.relative_to(self._root).as_posix()
 
 
-def _composed(name: str) -> str:
-    return unicodedata.normalize("NFC", name)
+def _folded(name: str) -> str:
+    """What names have in common that macOS and Windows take for one: capital letters don't count,
+    and an accent may be a character of its own."""
+    return unicodedata.normalize("NFC", unicodedata.normalize("NFC", name).casefold())
 
 
-def pack(root: Path) -> Source:
-    """Packs the code into a .tar.gz in a temporary file, which the caller removes.
+def pack(root: Path, held: Mapping[str, str] | None = None) -> Source:
+    """Packs the code into a .tar.gz in a temporary file, which the caller removes. `held` are the
+    digests of the version that the folder holds.
 
     Raises SourceError when the code is empty or over the server's limits.
     """
@@ -169,7 +176,7 @@ def pack(root: Path) -> Source:
                 total, packed = 0, {}
                 for file in files:
                     try:
-                        size, packed[file] = _add(tar, root / file, file)
+                        size, packed[file] = _add(tar, root / file, file, (held or {}).get(file))
                         total += size
                     except OSError as exc:
                         raise SourceError(f"Could not read {file}: {exc}. Push again once it stops changing.") from exc
@@ -214,13 +221,13 @@ class _Hashed:
         return data
 
 
-def _add(tar: tarfile.TarFile, path: Path, name: str) -> tuple[int, str]:
+def _add(tar: tarfile.TarFile, path: Path, name: str, held: str | None) -> tuple[int, str]:
     """Adds the file and returns its size and digest. Raises OSError when the file shrinks while it
     is read."""
     with open(path, "rb") as handle:
         info = tarfile.TarInfo(name)
         info.size = os.fstat(handle.fileno()).st_size
-        executable = os.access(path, os.X_OK)
+        executable = _is_executable(path, held)
         info.mode = 0o755 if executable else 0o644
         info.mtime = 0
         hashed = _Hashed(handle)
@@ -228,12 +235,20 @@ def _add(tar: tarfile.TarFile, path: Path, name: str) -> tuple[int, str]:
     return info.size, _named(hashed.digest.hexdigest(), executable)
 
 
-def file_digest(path: Path) -> str:
-    """The digest of what a push uploads of the file: its content, and whether it can be run."""
+def file_digest(path: Path, held: str | None = None) -> str:
+    """The digest of what a push uploads of the file: its content, and whether it can be run.
+    `held` is its digest in the version that the folder holds."""
     with open(path, "rb") as file:
         digest = hashlib.file_digest(file, "sha256").hexdigest()
-    return _named(digest, os.access(path, os.X_OK))
+    return _named(digest, _is_executable(path, held))
+
+
+def _is_executable(path: Path, held: str | None) -> bool:
+    if WINDOWS:
+        # Windows doesn't keep this, and Python calls every file executable there.
+        return held is not None and held.endswith(EXECUTABLE)
+    return os.access(path, os.X_OK)
 
 
 def _named(digest: str, executable: bool) -> str:
-    return f"{digest}+x" if executable else digest
+    return digest + EXECUTABLE if executable else digest

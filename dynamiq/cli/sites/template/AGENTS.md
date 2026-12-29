@@ -37,12 +37,14 @@ The first time, `dynamiq site create --name "NAME"` makes the site and links thi
   path it prints. Bring your changes from there back in.
 - A push lists what changed since the version that this folder holds. Check that it names nothing you
   didn't mean to change.
-- A push is refused when somebody pushed a version that this folder's code was not made from, or when
-  it would undo what a pull brought, for example after a git checkout. Do what the message says, and
-  push again.
-- `dynamiq site push --force` goes ahead anyway, and the other person's changes are lost once yours is
-  published. Ask the person you work for first. A job that pushes the main branch of a git repository
-  needs it too, since git decides there what is newest.
+- A push is refused when somebody pushed a version that this folder's code was not made from. Pull,
+  and push again. `--force` replaces that version instead, and its changes are lost once yours is
+  published. A job that pushes the main branch of a git repository needs it, since git decides there
+  what is newest.
+- A push is also refused when it would undo what a pull brought, for example after a git checkout. The
+  message says how to get the changes back. When you meant to undo them, push with `--allow-undo`.
+- Both options drop another person's work. Ask the person you work for first, and never pass one of
+  them to be safe: each answers only the question that a push asked.
 
 ## What the site can rely on
 

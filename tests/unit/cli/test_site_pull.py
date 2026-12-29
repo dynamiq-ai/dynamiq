@@ -4,7 +4,7 @@ import tarfile
 
 import pytest
 
-from dynamiq.cli.sites import pull
+from dynamiq.cli.sites import pull, source
 from dynamiq.cli.sites.pull import PullError, digests, undone, unpack
 
 
@@ -126,6 +126,32 @@ def test_a_folder_that_got_another_case_keeps_the_other_files_in_it(tmp_path, ig
     assert merge.apply() == {"Web/UI/a.ts": "same", "Web/UI/.DS_Store": "mine"}
 
 
+def test_a_folder_that_got_another_case_here_is_not_renamed_back(tmp_path, ignores_case):
+    merge = Merge(
+        tmp_path,
+        here={"Web/ui/a.ts": "same"},
+        base={"web/ui/a.ts": "same"},
+        target={"web/ui/a.ts": "same", "web/ui/b.ts": "new", "c.ts": "new"},
+    )
+    assert (merge.result.conflicts, merge.result.write) == (["web/ui/b.ts"], ["c.ts"])
+
+    merge.take_version()
+    assert merge.apply() == {"web/ui/a.ts": "same", "web/ui/b.ts": "new", "c.ts": "new"}
+
+
+@pytest.mark.parametrize(
+    "here, target",
+    [
+        pytest.param({"web": "same"}, {"Web/a.ts": "new"}, id="a file becomes a folder"),
+        pytest.param({"Web/a.ts": "same"}, {"web": "new"}, id="a folder becomes a file"),
+    ],
+)
+def test_a_file_and_a_folder_can_differ_in_case(tmp_path, here, target):
+    merge = Merge(tmp_path, here=here, base=here, target=target)
+
+    assert merge.apply() == target
+
+
 def test_a_file_can_become_a_folder_and_a_folder_a_file(tmp_path):
     as_file, as_folder = {"app": "file"}, {"app/index.ts": "folder", "app/ui/a.ts": "folder"}
     merge = Merge(tmp_path, here=as_file, base=as_file, target=as_folder)
@@ -178,6 +204,26 @@ def test_a_file_that_only_became_executable_is_taken(tmp_path):
     merge.apply()
 
     assert os.access(merge.root / "run.sh", os.X_OK)
+
+
+def test_windows_keeps_what_the_version_says_about_executables(tmp_path, monkeypatch):
+    monkeypatch.setattr(source, "WINDOWS", True)
+    # Python calls every file executable there.
+    monkeypatch.setattr(source.os, "access", lambda path, mode: True)
+    script = tarfile.TarInfo("run.sh")
+    script.mode = 0o755
+    target = write(tmp_path / "target", {})
+    files = unpack(pack(tmp_path, script, tarfile.TarInfo("a.ts")), target)
+    root = write(tmp_path / "here", {})
+    pull.apply(pull.plan(root, None, files), root, target)
+    write(root, {"run.sh": "mine"})
+
+    result = pull.plan(root, files, files)
+    packed = source.pack(root, files)
+    packed.path.unlink()
+
+    assert result.kept == ["run.sh"]
+    assert {name: digest.endswith("+x") for name, digest in packed.files.items()} == {"a.ts": False, "run.sh": True}
 
 
 def test_a_file_as_it_was_before_an_earlier_pull_is_named_and_kept(tmp_path):
