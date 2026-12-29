@@ -17,8 +17,10 @@ Run them in this order. Each exits with a non-zero code when it fails. `push`, `
    calls. `--fail CONNECTOR/TOOL=CODE` makes a tool fail, to try how the site shows a refusal.
 2. `dynamiq site push` uploads the code as a new version and waits for its checks and build. When it
    fails, it prints why and the end of the build log: fix that and push again.
-3. `dynamiq site publish` puts the version this folder pushed last live. `--version N` publishes
-   another one, which is how a bad version is undone.
+3. `dynamiq site publish` puts the version that this folder pushed or pulled last live. `--version N`
+   publishes another one, which is how a bad version is undone. It asks first when a newer version is
+   live or an SQL file could lose data. `--yes` answers those questions: use it only when the person
+   you work for agreed to what was asked.
 4. `dynamiq site status` shows the address, the live version, its problems and what waits for a
    person. `dynamiq site logs` shows what the site printed. `dynamiq site schedules` shows when each
    job runs next and how it went last.
@@ -29,13 +31,15 @@ The first time, `dynamiq site create --name "NAME"` makes the site and links thi
 ## Working on a site with others
 
 - Run `dynamiq site pull` before you start. It brings the newest version into this folder and keeps
-  what only you changed. When a file changed on both sides, it names the file and writes nothing.
-- A push is refused when somebody pushed a version that this folder's code was not made from. Pull,
-  bring both changes together, and push again.
-- `dynamiq site push --force` replaces that version, and its changes are lost once yours is
-  published. Ask the person you work for first, unless you have brought the changes together. A job
-  that pushes the main branch of a git repository needs it too, since git decides there what is
-  newest.
+  what only you changed. `--version N` brings version N instead.
+- When a file changed on both sides, the pull names it and writes nothing. Copy your files to a place
+  outside this folder, run the pull again with `--force`, which replaces them with the version's, and
+  put your changes back in.
+- A push is refused when somebody pushed a version that this folder's code was not made from, or when
+  a git checkout took out what a pull brought. Pull, and push again.
+- `dynamiq site push --force` goes ahead anyway, and the other person's changes are lost once yours is
+  published. Ask the person you work for first. A job that pushes the main branch of a git repository
+  needs it too, since git decides there what is newest.
 
 ## What the site can rely on
 

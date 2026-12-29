@@ -1,9 +1,10 @@
 import io
+import os
 import tarfile
 
 import pytest
 
-from dynamiq.cli.sites.pull import PullError, apply, plan, take_conflicts, unpack
+from dynamiq.cli.sites.pull import PullError, apply, plan, take_conflicts, undone, unpack
 
 
 def write(folder, files):
@@ -44,7 +45,7 @@ def test_plan_and_apply(tmp_path, here, base, target, want, conflicts):
     assert result.conflicts == (["web/a.ts"] if conflicts else [])
 
     # A conflict that the person settles for the version ends like a change that only it made.
-    take_conflicts(result, target)
+    take_conflicts(result)
     apply(result, root, target)
     assert read(root) == {"same.ts": "same", **({"web/a.ts": want} if want else {})}
     if want is None:
@@ -70,6 +71,98 @@ def test_a_file_that_got_another_case_stays(tmp_path):
     apply(plan(root, base, target), root, target)
 
     assert read(root) == {"app.tsx": "same"}
+
+
+@pytest.fixture
+def ignores_case(tmp_path):
+    (tmp_path / "Case").touch()
+    if not (tmp_path / "case").exists():
+        pytest.skip("The disk keeps names that differ only in case apart.")
+
+
+def test_a_file_with_other_capitals_is_not_overwritten(tmp_path, ignores_case):
+    root = write(tmp_path / "here", {"App.tsx": "mine"})
+    target = write(tmp_path / "target", {"app.tsx": "new"})
+
+    result = plan(root, write(tmp_path / "base", {}), target)
+
+    assert result.conflicts == ["app.tsx"]
+    assert result.write == []
+
+    take_conflicts(result)
+    apply(result, root, target)
+    assert read(root) == {"app.tsx": "new"}
+
+
+def test_a_renamed_file_does_not_count_as_undone(tmp_path):
+    root = write(tmp_path / "here", {"App.tsx": "same"})
+    base = write(tmp_path / "base", {"App.tsx": "same"})
+    target = write(tmp_path / "target", {"app.tsx": "same"})
+    result = plan(root, base, target)
+
+    apply(result, root, target)
+
+    assert undone(root, result.replaced({})) == []
+
+
+def test_unpack_refuses_names_that_the_disk_takes_for_one(tmp_path, ignores_case):
+    target = write(tmp_path / "target", {})
+
+    with pytest.raises(PullError, match="capital letters"):
+        unpack(pack(tmp_path, tarfile.TarInfo("App.tsx"), tarfile.TarInfo("app.tsx")), target)
+
+
+def test_plan_refuses_a_file_where_the_version_has_a_folder(tmp_path):
+    root = write(tmp_path / "here", {"web": "mine", "old.ts": "old"})
+    base = write(tmp_path / "base", {"old.ts": "old"})
+    target = write(tmp_path / "target", {"web/a.ts": "new"})
+
+    with pytest.raises(PullError, match="web is a folder there, and a file here"):
+        plan(root, base, target)
+
+    # A file that the version replaced with a folder is no obstacle.
+    base = write(tmp_path / "base", {"web": "mine"})
+    apply(plan(root, base, target), root, target)
+    assert read(root) == {"web/a.ts": "new"}
+
+
+def test_apply_leaves_a_file_that_was_saved_after_the_plan(tmp_path):
+    root, base = (write(tmp_path / name, {"a.ts": "old"}) for name in ("here", "base"))
+    target = write(tmp_path / "target", {"a.ts": "new"})
+    result = plan(root, base, target)
+    write(root, {"a.ts": "saved"})
+
+    with pytest.raises(PullError, match="a.ts changed while the pull went on"):
+        apply(result, root, target)
+
+    assert read(root) == {"a.ts": "saved"}
+
+
+def test_a_file_that_only_became_executable_is_taken(tmp_path):
+    root, base, target = (write(tmp_path / name, {"run.sh": "same"}) for name in ("here", "base", "target"))
+    (target / "run.sh").chmod(0o755)
+
+    apply(plan(root, base, target), root, target)
+
+    assert os.access(root / "run.sh", os.X_OK)
+
+
+def test_a_file_as_it_was_before_an_earlier_pull_is_taken_again(tmp_path):
+    root, base = (write(tmp_path / name, {"a.ts": "first", "b.ts": "same"}) for name in ("here", "base"))
+    replaced = {}
+    for content in ("second", "third"):
+        target = write(tmp_path / content, {"a.ts": content, "b.ts": "same"})
+        result = plan(root, base, target, replaced)
+        replaced = result.replaced(replaced)
+        base = write(tmp_path / f"base-{content}", read(target))
+        apply(result, root, target)
+    assert undone(root, replaced) == []
+
+    write(root, {"a.ts": "first", "b.ts": "mine"})
+    assert undone(root, replaced) == ["a.ts"]
+
+    result = plan(root, base, base, replaced)
+    assert (result.write, result.kept) == (["a.ts"], ["b.ts"])
 
 
 def test_plan_does_not_write_through_a_link(tmp_path):

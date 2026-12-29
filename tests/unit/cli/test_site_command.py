@@ -1,9 +1,12 @@
 import io
 import json
+import os
+import subprocess
 import tarfile
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -14,7 +17,10 @@ from dynamiq.cli.commands import site as site_module
 from dynamiq.cli.commands.context import DynamiqCtx
 from dynamiq.cli.commands.site import site
 from dynamiq.cli.config import Settings
-from dynamiq.cli.sites.link import LINK_FILE, MANIFEST_FILE, read_versions, write_versions
+from dynamiq.cli.sites import pull as pull_module
+from dynamiq.cli.sites.link import LINK_FILE, MANIFEST_FILE
+from dynamiq.cli.sites.source import pack
+from dynamiq.cli.sites.state import Held, State, read_state, write_state
 
 SITE_ID = "site-1"
 
@@ -68,10 +74,11 @@ class FakeApi:
         self.calls = []
 
     def _answer(self, method, path, **kwargs):
-        self.calls.append((method, path, kwargs))
         if method == "POST" and kwargs.get("files"):
-            handle = kwargs["files"]["source"][1]
-            kwargs["uploaded"] = handle.read()
+            # The command closes the file and changes the fields before it tries again.
+            kwargs["uploaded"] = kwargs["files"]["source"][1].read()
+            kwargs["data"] = dict(kwargs["data"])
+        self.calls.append((method, path, kwargs))
         queue = self.answers.get((method, path))
         if not queue:
             return response(200, {"data": {}})
@@ -95,6 +102,9 @@ class FakeApi:
             time.sleep(delay)
         return LogStream(log)
 
+    def calls_of(self, method):
+        return [kwargs for m, _, kwargs in self.calls if m == method]
+
     def paths(self, method):
         return [path for m, path, _ in self.calls if m == method]
 
@@ -112,7 +122,11 @@ def linked(folder, site_id=SITE_ID, version_id=None):
     (folder / LINK_FILE).parent.mkdir(exist_ok=True)
     (folder / LINK_FILE).write_text(json.dumps({"site_id": site_id}))
     if version_id:
-        write_versions(folder, {site_id: version_id})
+        write_state(folder, State(sites={site_id: Held(version_id)}))
+
+
+def versions(folder):
+    return {site_id: held.version_id for site_id, held in read_state(folder).sites.items()}
 
 
 def run(api, args, api_host="https://api.getdynamiq.ai"):
@@ -267,7 +281,7 @@ def push_api(*answers):
 
 
 def pushed_fields(api):
-    return [kwargs["data"] for method, _, kwargs in api.calls if method == "POST"]
+    return [kwargs["data"] for kwargs in api.calls_of("POST")]
 
 
 def test_push_names_the_version_the_code_was_made_from(folder):
@@ -278,7 +292,6 @@ def test_push_names_the_version_the_code_was_made_from(folder):
     assert run(api, ["push"]).exit_code == 0
 
     assert pushed_fields(api) == [{}, {"base_version_id": "v-6"}]
-    assert (folder / ".dynamiq" / ".gitignore").read_text() == "version.json\n"
 
 
 def test_push_keeps_a_version_for_each_site(folder):
@@ -286,7 +299,7 @@ def test_push_keeps_a_version_for_each_site(folder):
 
     assert run(push_api(), ["push", "--site", SITE_ID]).exit_code == 0
 
-    assert read_versions(folder) == {"other": "v-1", SITE_ID: "v-6"}
+    assert versions(folder) == {"other": "v-1", SITE_ID: "v-6"}
 
 
 def test_push_does_not_replace_a_newer_version_without_a_yes(folder):
@@ -299,7 +312,7 @@ def test_push_does_not_replace_a_newer_version_without_a_yes(folder):
     assert "version 5, which Anna Smith pushed at 2026-12-29T09:41:00Z" in result.output
     assert "dynamiq site pull" in result.output
     assert pushed_fields(api) == [{"base_version_id": "v-3"}]
-    assert read_versions(folder) == {SITE_ID: "v-3"}
+    assert versions(folder) == {SITE_ID: "v-3"}
 
 
 def test_push_with_force_replaces_the_version_it_showed(folder):
@@ -310,7 +323,7 @@ def test_push_with_force_replaces_the_version_it_showed(folder):
 
     assert result.exit_code == 0, result.output
     assert pushed_fields(api)[-1] == {"base_version_id": "v-3", "replace_version_id": "v-5"}
-    assert read_versions(folder) == {SITE_ID: "v-6"}
+    assert versions(folder) == {SITE_ID: "v-6"}
 
 
 def test_push_gives_up_when_the_yes_does_not_help(folder):
@@ -332,7 +345,7 @@ def test_push_remembers_a_version_whose_build_failed(folder):
 
     assert run(api, ["push"]).exit_code == 1
 
-    assert read_versions(folder) == {SITE_ID: "v-6"}
+    assert versions(folder) == {SITE_ID: "v-6"}
 
 
 def archive(files):
@@ -361,7 +374,7 @@ def test_pull_brings_the_newest_version_into_a_new_folder(folder):
 
     assert result.exit_code == 0, result.output
     assert (folder / "web" / "App.tsx").read_text() == "new"
-    assert read_versions(folder) == {SITE_ID: "v-5"}
+    assert versions(folder) == {SITE_ID: "v-5"}
     assert "This folder holds version 5, which Anna Smith pushed" in result.output
 
 
@@ -394,23 +407,215 @@ def test_pull_writes_nothing_when_a_file_changed_on_both_sides(folder):
     assert "other.ts" not in result.output
     assert (folder / "app.ts").read_text() == "mine"
     assert (folder / "other.ts").read_text() == "old"
-    assert read_versions(folder) == {SITE_ID: "v-3"}
+    assert versions(folder) == {SITE_ID: "v-3"}
 
     result = run(pull_api(newest, base), ["pull", "--force"])
 
     assert result.exit_code == 0, result.output
     assert (folder / "app.ts").read_text() == "theirs"
-    assert read_versions(folder) == {SITE_ID: "v-5"}
+    assert versions(folder) == {SITE_ID: "v-5"}
 
 
-def test_pull_has_nothing_to_do_when_the_folder_holds_the_version(folder):
+def test_pull_changes_nothing_when_the_folder_holds_the_version(folder):
     linked(folder, version_id="v-5")
-    api = pull_api({})
+    (folder / "app.ts").write_text("mine")
 
-    result = run(api, ["pull"])
+    result = run(pull_api({MANIFEST_FILE: "name: test\n", "app.ts": "theirs"}), ["pull"])
 
     assert result.exit_code == 0, result.output
-    assert api.paths("STREAM") == []
+    assert (folder / "app.ts").read_text() == "mine"
+    assert "Kept your changes to:\n  app.ts" in result.output
+
+
+def git(folder, *args):
+    identity = ["-c", "user.name=Test", "-c", "user.email=test@example.com", "-c", "commit.gpgsign=false"]
+    subprocess.run(["git", *identity, *args], cwd=folder, check=True, capture_output=True)
+
+
+def uploaded_files(api):
+    with tarfile.open(fileobj=io.BytesIO(api.calls_of("POST")[-1]["uploaded"]), mode="r:gz") as tar:
+        return {m.name: tar.extractfile(m).read().decode() for m in tar.getmembers()}
+
+
+BASE = {MANIFEST_FILE: "name: test\n", "app.ts": "old", "gone.ts": "old"}
+NEWEST = {MANIFEST_FILE: "name: test\n", "app.ts": "theirs", "added.ts": "theirs"}
+
+
+def pulled_into_git(folder):
+    """A git checkout of version 3 into which version 5 was pulled."""
+    linked(folder, version_id="v-3")
+    (folder / "app.ts").write_text("old")
+    (folder / "gone.ts").write_text("old")
+    git(folder, "init", "-q")
+    git(folder, "add", ".")
+    git(folder, "commit", "-qm", "Start")
+    result = run(pull_api(NEWEST, BASE), ["pull"])
+    assert result.exit_code == 0, result.output
+
+
+def test_push_asks_when_a_checkout_took_out_what_a_pull_brought(folder):
+    pulled_into_git(folder)
+    git(folder, "restore", ".")
+
+    api = push_api()
+    result = run(api, ["push"])
+
+    assert result.exit_code == 1
+    assert "  app.ts\n  gone.ts\n" in result.output
+    assert "dynamiq site pull`" in result.output
+    assert api.calls_of("POST") == []
+
+    # A pull brings it back, although the folder counts as made from version 5 already.
+    result = run(pull_api(NEWEST), ["pull"])
+    assert result.exit_code == 0, result.output
+    api = push_api()
+    assert run(api, ["push"]).exit_code == 0
+    assert uploaded_files(api) == NEWEST
+
+
+def test_push_with_force_undoes_what_a_pull_brought_and_asks_no_more(folder):
+    pulled_into_git(folder)
+    git(folder, "restore", ".")
+
+    assert run(push_api(), ["push", "--force"]).exit_code == 0
+
+    api = push_api()
+    result = run(api, ["push"])
+    assert result.exit_code == 0, result.output
+    assert uploaded_files(api)["app.ts"] == "old"
+
+
+def test_push_does_not_ask_about_own_changes_after_a_pull(folder):
+    pulled_into_git(folder)
+    (folder / "app.ts").write_text("theirs and mine")
+    git(folder, "add", ".")
+    git(folder, "commit", "-qm", "Change")
+
+    result = run(push_api(), ["push"])
+
+    assert result.exit_code == 0, result.output
+
+
+def stop_after(monkeypatch, name):
+    """Has the next pull fail when it would write the file after `name`."""
+    replace = os.replace
+
+    def failing(source, target):
+        if Path(source).parent.name == "target":
+            if (Path(source).parent / name).exists():
+                return replace(source, target)
+            raise OSError("No space left on device")
+        return replace(source, target)
+
+    monkeypatch.setattr(pull_module.os, "replace", failing)
+
+
+def test_a_pull_that_stopped_half_way_has_to_finish_first(folder, monkeypatch):
+    linked(folder, version_id="v-5")
+    for name in ("a.ts", "b.ts"):
+        (folder / name).write_text("new")
+    old, new = ({MANIFEST_FILE: "name: test\n", "a.ts": x, "b.ts": x} for x in ("old", "new"))
+    api = pull_api(new, old)
+    api.answers[("GET", f"/v1/sites/{SITE_ID}/versions")] = [
+        response(200, {"data": [NEWER, {**NEWER, "id": "v-3", "version": 3}]})
+    ]
+
+    with monkeypatch.context() as patched:
+        stop_after(patched, "a.ts")
+        result = run(api, ["pull", "--version", "3"])
+    assert result.exit_code == 1
+    assert "No space left on device" in result.output
+    assert {(folder / name).read_text() for name in ("a.ts", "b.ts")} == {"old", "new"}
+
+    for command in (["push"], ["pull"]):
+        result = run(api, command)
+        assert result.exit_code == 1
+        assert "`dynamiq site pull --version 3`" in result.output
+    assert api.calls_of("POST") == []
+
+    result = run(api, ["pull", "--version", "3"])
+    assert result.exit_code == 0, result.output
+    assert {(folder / name).read_text() for name in ("a.ts", "b.ts")} == {"old"}
+    assert versions(folder) == {SITE_ID: "v-3"}
+    assert read_state(folder).pull is None
+    assert [p.name for p in (folder / ".dynamiq").iterdir() if p.is_dir()] == []
+
+
+def test_push_refuses_code_that_a_pull_changed_meanwhile(folder, monkeypatch):
+    linked(folder, version_id="v-3")
+
+    def packing(root):
+        source = pack(root)
+        write_state(root, State(sites={SITE_ID: Held("v-5")}))
+        return source
+
+    monkeypatch.setattr(site_module, "pack", packing)
+    api = push_api()
+
+    result = run(api, ["push"])
+
+    assert result.exit_code == 1
+    assert "Push again." in result.output
+    assert api.calls_of("POST") == []
+
+
+def test_pull_names_the_files_that_a_push_leaves_out(folder):
+    linked(folder)
+    git(folder, "init", "-q")
+    (folder / ".git" / "info" / "exclude").write_text("*.generated.ts\n")
+
+    result = run(pull_api({MANIFEST_FILE: "name: test\n", "api.generated.ts": "new"}), ["pull"])
+
+    assert result.exit_code == 0, result.output
+    assert "leaves out" in result.output
+    assert "  api.generated.ts" in result.output
+
+    git(folder, "add", "--force", "api.generated.ts")
+    result = run(pull_api({MANIFEST_FILE: "name: test\n", "api.generated.ts": "new"}), ["pull"])
+    assert "leaves out" not in result.output
+
+
+@pytest.mark.parametrize(
+    "here, want",
+    [
+        pytest.param("theirs", {"other": "v-1", SITE_ID: "v-5"}, id="no file changed"),
+        pytest.param("old", {SITE_ID: "v-5"}, id="files changed"),
+    ],
+)
+def test_pull_forgets_the_versions_of_other_sites_once_the_code_changes(folder, here, want):
+    linked(folder)
+    write_state(folder, State(sites={"other": Held("v-1"), SITE_ID: Held("v-3")}))
+    (folder / "app.ts").write_text(here)
+    base = {MANIFEST_FILE: "name: test\n", "app.ts": "old"}
+
+    result = run(pull_api({**base, "app.ts": "theirs"}, base), ["pull"])
+
+    assert result.exit_code == 0, result.output
+    assert versions(folder) == want
+
+
+def test_messages_name_the_site_and_the_version_to_use(folder):
+    linked(folder, site_id="other")
+    write_state(folder, State(sites={SITE_ID: Held("v-3")}))
+    (folder / "app.ts").write_text("mine")
+
+    result = run(push_api(response(409, CONFLICT)), ["push", "--site", SITE_ID])
+    assert f"`dynamiq site pull --site {SITE_ID}`" in result.output
+    assert f"`dynamiq site push --site {SITE_ID} --force`" in result.output
+
+    result = run(pull_api(NEWEST, BASE), ["pull", "--site", SITE_ID, "--version", "5"])
+    assert f"`dynamiq site pull --version 5 --site {SITE_ID} --force`" in result.output
+
+
+@pytest.mark.parametrize("command", ["pull", "publish"])
+def test_a_version_below_one_is_refused(folder, command):
+    linked(folder)
+    api = pull_api({})
+
+    result = run(api, [command, "--version", "0"])
+
+    assert result.exit_code == 2
+    assert api.calls == []
 
 
 def test_pull_reports_a_version_it_may_not_read(folder):
@@ -447,7 +652,7 @@ def test_push_reports_a_refused_upload(folder):
 
 
 def publish_api(publish_answers, migrations=None, connectors=None, deployment_status="succeeded"):
-    version = {"id": "v-2", "version": 2, "status": "ready", "migrations": migrations or []}
+    version = {"id": "v-2", "site_id": SITE_ID, "version": 2, "status": "ready", "migrations": migrations or []}
     deployment = {"id": "d-1", "site_version": {"id": "v-2", "version": 2}}
     return FakeApi(
         {
@@ -585,12 +790,40 @@ def test_publish_does_not_replace_a_newer_live_version_without_a_yes(folder):
     assert run(api, ["publish", "--yes"]).exit_code == 0
 
 
+def test_publish_asks_again_when_somebody_publishes_during_a_question(folder, monkeypatch):
+    linked(folder, version_id="v-2")
+    refusal = {"error": {"code": "confirmation_required", "message": "version 1 predates 002_drop.sql"}}
+    api = publish_api([response(409, refusal), response(201, {"data": {"id": "d-1"}})])
+    api.answers[("GET", f"/v1/sites/{SITE_ID}")] = [
+        response(200, {"data": site_body(live_version={"id": "v-1", "version": 1})}),
+        response(200, {"data": site_body(live_version={"id": "v-3", "version": 3})}),
+    ]
+    questions = []
+    monkeypatch.setattr(site_module, "_confirm", questions.append)
+
+    result = run(api, ["publish"])
+
+    assert result.exit_code == 0, result.output
+    assert questions == ["Publish anyway?", "Replace it with version 2?"]
+
+
+def test_publish_refuses_a_version_of_another_site(folder):
+    linked(folder, site_id="other", version_id="v-2")
+    api = publish_api([])
+
+    result = run(api, ["publish"])
+
+    assert result.exit_code == 1
+    assert "belongs to another site" in result.output
+    assert api.calls_of("POST") == []
+
+
 def test_publish_refuses_a_version_that_is_not_built(folder):
     linked(folder)
 
     api = publish_api([])
     api.answers[("GET", "/v1/site-versions/v-3")] = [
-        response(200, {"data": {"id": "v-3", "version": 3, "status": "failed"}})
+        response(200, {"data": {"id": "v-3", "site_id": SITE_ID, "version": 3, "status": "failed"}})
     ]
 
     result = run(api, ["publish", "--version", "3"])

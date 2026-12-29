@@ -39,6 +39,15 @@ def test_list_files_follows_gitignore(tmp_path):
     assert list_files(tmp_path) == [".gitignore", "index.ts"]
 
 
+def test_list_files_takes_the_names_from_the_disk(tmp_path):
+    subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True)
+    (tmp_path / "App.tsx").write_text("x")
+    subprocess.run(["git", "add", "."], cwd=tmp_path, check=True)
+    (tmp_path / "App.tsx").rename(tmp_path / "app.tsx")
+
+    assert list_files(tmp_path) == ["app.tsx"]
+
+
 def test_list_files_without_git(tmp_path, monkeypatch):
     monkeypatch.setattr(source, "_in_git_repository", lambda root: False)
     (tmp_path / "node_modules").mkdir()

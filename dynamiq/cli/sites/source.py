@@ -12,6 +12,7 @@ import shutil
 import subprocess  # nosec B404
 import tarfile
 import tempfile
+import unicodedata
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 
@@ -97,9 +98,40 @@ def _git_files(root: Path) -> list[str] | None:
     except subprocess.CalledProcessError as exc:
         error = exc.stderr.decode(errors="replace").strip()
         raise SourceError(f"git could not list the files to push: {error}") from exc
-    # A file that git still tracks but that was deleted from the folder is gone from the code.
-    names = [n for n in result.stdout.decode().split("\0") if n]
-    return [n for n in names if os.path.lexists(root / n)]
+    # A file that git still tracks but that was deleted from the folder is gone from the code. On a
+    # disk that ignores case, git also keeps the old name of a file that only got another case.
+    spelling = Spelling(root)
+    names = (spelling.of(n) for n in result.stdout.decode().split("\0") if n)
+    return [n for n in names if n is not None]
+
+
+class Spelling:
+    """How the disk spells the paths under `root`: one that ignores case finds "App.tsx" under
+    "app.tsx" too, but the server builds the code on a disk that doesn't."""
+
+    def __init__(self, root: Path) -> None:
+        self._root = root
+        self._names: dict[Path, dict[str, str]] = {}
+
+    def of(self, name: str) -> str | None:
+        """The path as the disk spells it, or None when nothing is there."""
+        folder = self._root
+        for part in PurePosixPath(name).parts:
+            if not os.path.lexists(folder / part):
+                return None
+            if folder not in self._names:
+                self._names[folder] = {_composed(n): n for n in os.listdir(folder)}
+            names = self._names[folder]
+            # macOS may store "é" as two characters. That is the same name, as git takes it too.
+            if _composed(part) not in names:
+                other = (n for composed, n in names.items() if composed.casefold() == _composed(part).casefold())
+                part = next(other, part)
+            folder = folder / part
+        return folder.relative_to(self._root).as_posix()
+
+
+def _composed(name: str) -> str:
+    return unicodedata.normalize("NFC", name)
 
 
 def pack(root: Path) -> Source:
