@@ -193,11 +193,12 @@ function siteResponseHeaders(raw) {
   return headers;
 }
 
-function edgePage(res, status, text) {
+function edgePage(res, status, text, headers = {}) {
   res.writeHead(status, {
     "content-type": "text/plain; charset=utf-8",
     "cache-control": "no-store",
     "content-security-policy": "default-src 'none'",
+    ...headers,
   });
   res.end(text + "\n");
 }
@@ -291,8 +292,13 @@ const edge = http.createServer(answering((req, res) => {
     pipeline(r, res, () => upstream.destroy());
   });
   upstream.on("error", () => {
-    if (!res.headersSent) edgePage(res, 502, "The site is not answering. Its output above says why.");
-    else res.destroy();
+    if (res.headersSent) {
+      res.destroy();
+      return;
+    }
+    // A site restarts when its code changes. An open page that loads right then would stay with this answer.
+    const text = "The site is not answering. This page tries again by itself. If it goes on, the site's output says why.";
+    edgePage(res, 502, text, { refresh: "1" });
   });
   res.on("close", () => {
     if (!res.writableFinished) upstream.destroy();

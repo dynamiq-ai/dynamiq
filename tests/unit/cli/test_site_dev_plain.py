@@ -544,6 +544,16 @@ def test_the_site_runs_behind_the_edge(running, folder):
 
 
 @needs_node
+def test_a_page_opened_while_the_site_restarts_tries_again(running):
+    plain.stop_group(running.site)
+
+    answer = requests.get(f"{running.edge_url}/page", timeout=5)
+
+    assert answer.status_code == 502
+    assert answer.headers["refresh"] == "1"
+
+
+@needs_node
 def test_the_site_gets_nothing_of_the_builders_environment(running):
     env = requests.get(f"{running.edge_url}/env", timeout=5).json()
 
