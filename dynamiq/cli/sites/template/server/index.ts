@@ -5,9 +5,10 @@ import { serveStatic } from "@hono/node-server/serve-static";
 import { app } from "./app.js";
 import { db } from "./db.js";
 
-// The names of these files change with what is in them, so a browser never needs to ask for one again.
+// Vite puts only files here whose names change with what is in them, so a browser never needs to ask
+// for one again.
 app.use(
-  "/assets/*",
+  "/built/*",
   serveStatic({
     root: "./dist/web",
     onFound: (_path, c) => c.header("Cache-Control", "private, max-age=31536000, immutable"),
