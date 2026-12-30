@@ -548,9 +548,13 @@ def test_a_page_opened_while_the_site_restarts_tries_again(running):
     plain.stop_group(running.site)
 
     answer = requests.get(f"{running.edge_url}/page", timeout=5)
-
     assert answer.status_code == 502
     assert answer.headers["refresh"] == "1"
+
+    # The browser would ask again without what a form sent, and hide that it was lost.
+    sent = requests.post(f"{running.edge_url}/page", data={"name": "Ada"}, timeout=5)
+    assert sent.status_code == 502
+    assert "refresh" not in sent.headers
 
 
 @needs_node

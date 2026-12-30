@@ -296,6 +296,10 @@ const edge = http.createServer(answering((req, res) => {
       res.destroy();
       return;
     }
+    if (req.method !== "GET") {
+      edgePage(res, 502, "The site is not answering. Its output above says why.");
+      return;
+    }
     // A site restarts when its code changes. An open page that loads right then would stay with this answer.
     const text = "The site is not answering. This page tries again by itself. If it goes on, the site's output says why.";
     edgePage(res, 502, text, { refresh: "1" });
