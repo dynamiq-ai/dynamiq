@@ -182,6 +182,8 @@ function siteResponseHeaders(raw) {
     console.log(`edge: dropped cookies ${dropped.join(", ")}: a site may set only cookies named __Host-...`);
   }
   const noReferrer = /(^|,)\s*no-referrer\s*(,|$)/i.test([].concat(raw["referrer-policy"] ?? []).join(","));
+  // Browsers otherwise guess how long an answer stays good, and show an old version of the site.
+  if (!raw["cache-control"] && !raw.expires) headers["cache-control"] = "no-cache";
   headers["content-security-policy"] = SITE_POLICY;
   headers["cross-origin-opener-policy"] = "same-origin";
   headers["cross-origin-resource-policy"] = "same-origin";

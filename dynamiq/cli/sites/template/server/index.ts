@@ -5,6 +5,14 @@ import { serveStatic } from "@hono/node-server/serve-static";
 import { app } from "./app.js";
 import { db } from "./db.js";
 
+// The names of these files change with what is in them, so a browser never needs to ask for one again.
+app.use(
+  "/assets/*",
+  serveStatic({
+    root: "./dist/web",
+    onFound: (_path, c) => c.header("Cache-Control", "private, max-age=31536000, immutable"),
+  }),
+);
 app.use("/*", serveStatic({ root: "./dist/web" }));
 app.get("*", serveStatic({ path: "./dist/web/index.html" }));
 

@@ -534,8 +534,10 @@ def group_is_gone(process):
 
 @needs_node
 def test_the_site_runs_behind_the_edge(running, folder):
-    headers = requests.get(f"{running.edge_url}/page", timeout=5).json()
+    answer = requests.get(f"{running.edge_url}/page", timeout=5)
+    headers = answer.json()
 
+    assert answer.headers["cache-control"] == "no-cache"
     assert headers["dynamiq-identity"]
     assert headers["x-forwarded-proto"] == "https"
     assert headers["host"] == headers["x-forwarded-host"] == "8080-box.example.com"
