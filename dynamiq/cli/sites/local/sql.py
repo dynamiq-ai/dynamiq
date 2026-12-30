@@ -22,6 +22,15 @@ class Statement:
         words = self.words[3:4] if self.starts("CREATE", "OR", "REPLACE") else self.words[1:2]
         return self.starts("CREATE") and words in (["FUNCTION"], ["PROCEDURE"])
 
+    def reindexes_many(self) -> bool:
+        """Whether it is a REINDEX of more than a table or an index. Its options can come first."""
+        if not self.starts("REINDEX"):
+            return False
+        words = self.words[1:]
+        if words[:1] == ["("] and ")" in words:
+            words = words[words.index(")") + 1 :]
+        return words[:1] in (["SCHEMA"], ["DATABASE"], ["SYSTEM"])
+
 
 def problems(sql: str) -> list[tuple[int, str]]:
     """The line and the reason of every statement that cannot run in the shared transaction."""
@@ -59,11 +68,9 @@ def _refusal(s: Statement) -> str:
         ("CREATE", "TABLESPACE"),
         ("DROP", "TABLESPACE"),
         ("ALTER", "SYSTEM"),
-        ("REINDEX", "DATABASE"),
-        ("REINDEX", "SYSTEM"),
         ("DISCARD", "ALL"),
     )
-    if any(s.starts(*x) for x in outside):
+    if any(s.starts(*x) for x in outside) or s.reindexes_many():
         return f"{w[0]} cannot run in a transaction"
     if s.starts("COPY") and "STDIN" in w:
         return "use INSERT, as COPY ... FROM STDIN needs psql"
@@ -136,9 +143,13 @@ class _Lexer:
     def sign(self, c: str) -> None:
         self.start()
         if c in "([":
+            if c == "(" and self.current.starts("REINDEX"):
+                self.add(c)
             self.parens += 1
         elif c in ")]":
             self.parens = max(0, self.parens - 1)
+            if c == ")" and self.current.starts("REINDEX"):
+                self.add(c)
         elif c == ",":
             self.add(",")
         self.skip(1)
@@ -163,8 +174,8 @@ class _Lexer:
             self.in_body, self.previous = True, ";"
 
     def add(self, word: str) -> None:
-        # What a WITH does stands in its parentheses, so there they count too.
-        if self.parens == 0 or self.current.starts("WITH"):
+        # What a WITH does and the options of a REINDEX stand in parentheses, so there they count too.
+        if self.parens == 0 or self.current.starts("WITH") or self.current.starts("REINDEX"):
             self.current.words.append(word)
 
     def comment(self) -> None:
