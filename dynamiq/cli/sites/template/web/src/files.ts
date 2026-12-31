@@ -21,6 +21,8 @@ export async function uploadFile(
         "Dynamiq-File-Name": encodeURIComponent(file.name.toWellFormed()),
       },
       body: file,
+      // Otherwise Chrome sends no request for a picture or a video of the page until the file is sent.
+      priority: "low",
     });
   } catch {
     const message = "The file could not be sent. Check your connection and try again.";
