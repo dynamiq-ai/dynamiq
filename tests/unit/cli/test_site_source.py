@@ -6,7 +6,7 @@ import pytest
 
 from dynamiq.cli.sites import source
 from dynamiq.cli.sites.link import find_root, read_site_id, resolve_site_id, write_link
-from dynamiq.cli.sites.source import SourceError, is_skipped, list_files, pack
+from dynamiq.cli.sites.source import SourceError, file_digest, is_skipped, list_files, pack
 
 
 @pytest.mark.parametrize(
@@ -39,6 +39,24 @@ def test_list_files_follows_gitignore(tmp_path):
     assert list_files(tmp_path) == [".gitignore", "index.ts"]
 
 
+def test_list_files_takes_the_names_from_the_disk(tmp_path):
+    subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True)
+    (tmp_path / "App.tsx").write_text("x")
+    subprocess.run(["git", "add", "."], cwd=tmp_path, check=True)
+    (tmp_path / "App.tsx").rename(tmp_path / "app.tsx")
+
+    assert list_files(tmp_path) == ["app.tsx"]
+
+
+def test_list_files_leaves_accents_as_the_disk_has_them(tmp_path):
+    subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True)
+    decomposed = "cafe\u0301.ts"
+    (tmp_path / decomposed).write_text("x")
+
+    # Git on macOS answers with the composed name, which the folder's version doesn't have.
+    assert list_files(tmp_path) == [decomposed]
+
+
 def test_list_files_without_git(tmp_path, monkeypatch):
     monkeypatch.setattr(source, "_in_git_repository", lambda root: False)
     (tmp_path / "node_modules").mkdir()
@@ -62,6 +80,8 @@ def test_pack_is_the_same_for_the_same_code(tmp_path):
         with tarfile.open(first.path) as archive:
             modes = {m.name: m.mode for m in archive.getmembers()}
         assert modes == {"a.ts": 0o644, "run.sh": 0o755}
+        assert first.files == {name: file_digest(tmp_path / name) for name in modes}
+        assert first.files["run.sh"].endswith("+x")
     finally:
         first.path.unlink()
         second.path.unlink()
@@ -100,7 +120,7 @@ def test_pack_leaves_out_paths_under_a_linked_folder(tmp_path):
 
     packed = pack(code)
     try:
-        assert packed.files == ["a.ts"]
+        assert list(packed.files) == ["a.ts"]
         assert packed.links == ["lib", "lib/secret.txt"]
     finally:
         packed.path.unlink()
