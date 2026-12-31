@@ -23,7 +23,6 @@ export async function verifyRun(token: string): Promise<ScheduledRun> {
   const { payload } = await jwtVerify(token, keys, {
     issuer: "dynamiq",
     audience: requiredEnv("DYNAMIQ_IDENTITY_AUDIENCE"),
-    algorithms: ["ES256"],
     typ: "site-schedule+jwt",
     requiredClaims: ["jti", "schedule", "scheduled_for", "exp", "iat"],
     clockTolerance: 5,
