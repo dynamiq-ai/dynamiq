@@ -40,6 +40,10 @@ const SCHEDULE_TOKEN_TYPE = "site-schedule+jwt";
 const TOKEN_TTL = 60;
 const RUN_LIMIT_MS = 5 * 60_000;
 const UPLOAD_LIMIT_MS = 60 * 60_000;
+const RESTART_LIMIT_MS = 30_000;
+const RESTART_INTERVAL_MS = 250;
+// What a connection to a site that isn't running fails with: the first without Docker, the others with it.
+const NOT_RUNNING = new Set(["ECONNREFUSED", "EHOSTUNREACH", "ENOTFOUND", "EAI_AGAIN"]);
 const MAX_FILES_IN_CALL = 10;
 const MAX_KEY_LENGTH = 255;
 
@@ -314,6 +318,21 @@ const edge = http.createServer(answering((req, res) => {
     edgePage(res, 404, "Paths under /_dynamiq/ are answered by Dynamiq, never by the site.");
     return;
   }
+  passToSite(req, res, cfg, mayWait(req) ? Date.now() + RESTART_LIMIT_MS : 0);
+}));
+edge.requestTimeout = UPLOAD_LIMIT_MS;
+
+// mayWait reports whether the request waits while the site restarts, as it does when its code
+// changes. A page opens again by itself, but nothing repeats what an open page asks for, and one
+// whose scripts failed stays blank. What no browser sent, such as a call of curl, gets its answer at once.
+function mayWait(req) {
+  const mode = req.headers["sec-fetch-mode"];
+  const hasBody = "transfer-encoding" in req.headers || Number(req.headers["content-length"] ?? 0) > 0;
+  return req.method === "GET" && !hasBody && mode !== undefined && mode !== "navigate";
+}
+
+// passToSite passes the request on and the answer back. Until waitsUntil, it tries again while the site isn't running.
+function passToSite(req, res, cfg, waitsUntil) {
   const passOn = (r) => {
     const file = r.headers["dynamiq-file"];
     if (file && r.statusCode === 200 && ["GET", "HEAD"].includes(req.method)) {
@@ -332,9 +351,19 @@ const edge = http.createServer(answering((req, res) => {
   };
   const options = { ...SITE, method: req.method, path: req.url, headers: siteRequestHeaders(req, cfg) };
   const upstream = http.request(options, (r) => answering(() => passOn(r))(req, res));
-  upstream.on("error", () => {
+  const leave = () => {
+    if (!res.writableFinished) upstream.destroy();
+  };
+  upstream.on("error", (err) => {
     if (res.headersSent) {
       res.destroy();
+      return;
+    }
+    if (NOT_RUNNING.has(err.code) && Date.now() < waitsUntil) {
+      res.off("close", leave);
+      setTimeout(() => {
+        if (!res.destroyed) answering(() => passToSite(req, res, config(), waitsUntil))(req, res);
+      }, RESTART_INTERVAL_MS);
       return;
     }
     if (req.method !== "GET") {
@@ -345,12 +374,11 @@ const edge = http.createServer(answering((req, res) => {
     const text = "The site is not answering. This page tries again by itself. If it goes on, the site's output says why.";
     edgePage(res, 502, text, { refresh: "1" });
   });
-  res.on("close", () => {
-    if (!res.writableFinished) upstream.destroy();
-  });
-  pipeline(req, upstream, () => {});
-}));
-edge.requestTimeout = UPLOAD_LIMIT_MS;
+  res.on("close", leave);
+  // A request that waits has no body, and could not be read again for the next try.
+  if (waitsUntil) upstream.end();
+  else pipeline(req, upstream, () => {});
+}
 
 function writeHead(socket, status, message, headers) {
   let head = `HTTP/1.1 ${status} ${message}\r\n`;

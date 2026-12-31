@@ -10,6 +10,7 @@ import sys
 import threading
 import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
 from urllib.parse import urlsplit
@@ -1144,6 +1145,27 @@ def test_a_page_opened_while_the_site_restarts_tries_again(running):
     sent = requests.post(f"{running.edge_url}/page", data={"name": "Ada"}, timeout=5)
     assert sent.status_code == 502
     assert "refresh" not in sent.headers
+
+
+@needs_node
+def test_what_an_open_page_asks_for_waits_while_the_site_restarts(running):
+    plain.stop_group(running.site)
+
+    with ThreadPoolExecutor() as pool:
+        script = pool.submit(
+            requests.get, f"{running.edge_url}/page", headers={"Sec-Fetch-Mode": "no-cors"}, timeout=20
+        )
+        time.sleep(1)
+        assert not script.done()
+        running._start_site()
+
+        assert script.result().status_code == 200
+
+    # A page that the browser opens says what goes on, and tries again by itself.
+    plain.stop_group(running.site)
+    opened = requests.get(f"{running.edge_url}/page", headers={"Sec-Fetch-Mode": "navigate"}, timeout=5)
+    assert opened.status_code == 502
+    assert opened.headers["refresh"] == "1"
 
 
 @needs_node
