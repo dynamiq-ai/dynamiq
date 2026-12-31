@@ -314,74 +314,111 @@ def test_a_reset_starts_the_database_over_unless_a_file_fails(folder, database_u
     opened(database_url, folder)
 
 
+def test_a_database_names_the_folder_of_its_uploads_anew_with_each_reset(folder, database_url):
+    write_sql(folder, "0001_a.sql", "")
+    database = opened(database_url, folder)
+    assert database.uploads_id is None
+
+    database.migrate(folder, "migrations")
+    first = database.uploads_id
+    database.migrate(folder, "migrations")
+    assert first == str(uuid.UUID(first)) == database.uploads_id == opened(database_url, folder).uploads_id
+
+    write_sql(folder, "0002_b.sql", "SELECT 1/0;")
+    with pytest.raises(DevError, match="division by zero"):
+        database.migrate(folder, "migrations", reset=True)
+    assert first == database.uploads_id == opened(database_url, folder).uploads_id
+
+    write_sql(folder, "0002_b.sql", "")
+    database.migrate(folder, "migrations", reset=True)
+    assert first != database.uploads_id == opened(database_url, folder).uploads_id
+
+
 @pytest.fixture
 def resetting(folder, programs, monkeypatch):
-    """A run with --reset and a list of the resets of its database, "mine". SQL files that hold "fail" do."""
+    """A run with --reset and a list of the resets of its database, whose uploads are in "before" and then
+    in "after". SQL files that hold "fail" do."""
     run = plain_run(folder, database_url=URL, reset=True)
-    run.uploads.mkdir(parents=True)
     run.resets = []
 
-    def migrate(_, root, migrations, reset):
+    def migrate(database, root, migrations, reset):
         run.resets.append(reset)
         if any("fail" in file.read_text() for file in (root / migrations).iterdir()):
             raise DevError("The SQL files did not run")
+        database.uploads_id = "after" if reset else database.uploads_id
         return []
 
-    monkeypatch.setattr(Database, "open", lambda database: setattr(database, "id", "mine"))
+    monkeypatch.setattr(Database, "open", lambda database: setattr(database, "uploads_id", "before"))
     monkeypatch.setattr(Database, "migrate", migrate)
     monkeypatch.setattr(run, "_start_site", lambda: None)
     yield run
     run.stop()
 
 
-def put_files(run, *databases):
-    """Puts a file of each database, or of none, among the uploads, and names it after the database."""
-    for database in databases:
-        (run.uploads / f"{database}.json").write_text(json.dumps({"database": database}))
-        (run.uploads / str(database)).write_text("content")
+def put_uploads(run, *names):
+    """Puts a file in each of these folders of uploads."""
+    for name in names:
+        folder = run.root.resolve() / local.LOCAL_FOLDER / "files" / run.UPLOADS_FOLDER / name
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / "a").write_text("content")
 
 
-def files_left(run):
-    left = {path.stem for path in run.uploads.iterdir()}
-    assert len(list(run.uploads.iterdir())) == 2 * len(left)
-    return left
+def uploads_left(run):
+    return {path.name for path in run.uploads.parent.iterdir()}
 
 
 def test_a_reset_deletes_the_files_of_its_database_once_and_only_when_it_succeeds(resetting, folder):
     manifest = with_database(folder)
-    put_files(resetting, "mine", "other", None)
+    put_uploads(resetting, "before", "other", plain.NO_DATABASE)
 
     write_sql(folder, "0001_a.sql", "fail")
     with pytest.raises(DevError, match="did not run"):
         resetting.update(manifest)
-    assert files_left(resetting) == {"mine", "other", "None"}
+    assert uploads_left(resetting) == {"before", "other", plain.NO_DATABASE}
 
     write_sql(folder, "0001_a.sql", "")
     resetting.update(manifest)
-    assert files_left(resetting) == {"other"}
+    assert (uploads_left(resetting), resetting.uploads.name) == ({"other"}, "after")
 
-    put_files(resetting, "mine")
+    put_uploads(resetting, "after")
     resetting.update(manifest)
-    assert files_left(resetting) == {"mine", "other"}
+    assert uploads_left(resetting) == {"after", "other"}
     assert resetting.resets == [True, True, False]
 
 
 def test_a_reset_without_the_database_keeps_its_files_until_the_site_has_it_again(resetting, folder):
-    put_files(resetting, "mine", None)
+    put_uploads(resetting, "before", plain.NO_DATABASE)
     resetting.update(local.read_manifest(folder))
-    assert files_left(resetting) == {"mine"}
+    assert (uploads_left(resetting), resetting.uploads.name) == ({"before"}, plain.NO_DATABASE)
 
-    put_files(resetting, None)
+    put_uploads(resetting, plain.NO_DATABASE)
     resetting.update(local.read_manifest(folder))
-    assert files_left(resetting) == {"mine", "None"}
+    assert uploads_left(resetting) == {"before", plain.NO_DATABASE}
 
     resetting.update(with_database(folder))
-    assert (files_left(resetting), resetting.resets) == (set(), [True])
+    assert (uploads_left(resetting), resetting.resets) == ({plain.NO_DATABASE}, [True])
+
+
+def test_a_reset_that_cannot_delete_files_goes_on_and_says_so(resetting, folder, monkeypatch, capsys):
+    monkeypatch.setattr(site_commands, "_wait_until_healthy", lambda *_, **__: None)
+    put_uploads(resetting, "before")
+    stuck = resetting.uploads.parent / "before"
+    with_database(folder)
+    stuck.chmod(0o500)
+    try:
+        site_commands._update_plainly(resetting)
+    finally:
+        stuck.chmod(0o700)
+
+    assert f"could not be deleted. Delete {stuck} yourself." in capsys.readouterr().err
+    assert (resetting.uploads.name, resetting.undeleted) == ("after", [])
+    resetting.update(local.read_manifest(folder))
+    assert resetting.resets == [True, False]
 
 
 def test_a_reset_deletes_nothing_of_code_that_took_the_place_of_this_one(resetting, folder, monkeypatch):
     manifest = with_database(folder)
-    put_files(resetting, "mine")
+    put_uploads(resetting, plain.NO_DATABASE)
 
     def replaced(*_):
         (folder / local.LOCAL_FOLDER / local.COPY_FILE).write_text("another")
@@ -390,19 +427,7 @@ def test_a_reset_deletes_nothing_of_code_that_took_the_place_of_this_one(resetti
     monkeypatch.setattr(Database, "migrate", replaced)
     with pytest.raises(ReplacedError):
         resetting.update(manifest)
-    assert files_left(resetting) == {"mine"}
-
-
-def test_a_database_is_told_from_others_by_where_psql_found_it(folder, programs, monkeypatch):
-    def id_of(host, port, name):
-        monkeypatch.setattr(Database, "_state", lambda _: [host, port, name, "18", "t", "f", "f", ""])
-        database = Database("postgres:///any", folder)
-        database.open()
-        return database.id
-
-    assert id_of("127.0.0.1", "5432", "a") == id_of("localhost", "5432", "a") == id_of("::1", "5432", "a")
-    others = [("localhost", "5432", "a"), ("localhost", "5433", "a"), ("localhost", "5432", "b"), ("/tmp", "5432", "a")]
-    assert len({id_of(*other) for other in others}) == 4
+    assert uploads_left(resetting) == {plain.NO_DATABASE}
 
 
 def test_a_look_at_the_database_does_not_wait_for_a_lock_for_good(folder, database_url, monkeypatch):
@@ -925,8 +950,8 @@ def test_files_stay_for_the_next_run(uploading, folder):
     try:
         again.update(local.read_manifest(folder))
         assert eventually(again.healthy)
-        assert not unfinished.exists()
         assert requests.get(f"{again.edge_url}/show/{kept}", timeout=5).content == PDF
+        assert not unfinished.exists()
         assert error_code(ask_gateway(again, "POST", f"/v1/files/{late}/keep")) == (404, "file_not_found")
 
         assert upload(again).status_code == 201
@@ -939,7 +964,7 @@ def test_files_stay_for_the_next_run(uploading, folder):
     try:
         assert (emptied.uploads / kept).exists()  # The first update may still find a mistake.
         emptied.update(local.read_manifest(folder))
-        assert list(emptied.uploads.iterdir()) == []
+        assert not emptied.uploads.exists()
         assert eventually(emptied.healthy)
         kept = keep(emptied)
         emptied.update(local.read_manifest(folder))
@@ -964,15 +989,22 @@ def test_a_reset_that_finds_no_database_keeps_the_files(uploading, folder):
 
 
 @needs_node
-def test_a_file_belongs_to_the_database_that_the_site_has(uploading):
-    without = upload(uploading).json()["data"]["id"]
-    uploading.manifest.migrations = "migrations"
-    uploading.database = SimpleNamespace(id="mine")
-    uploading.write_config()
-    with_one = upload(uploading).json()["data"]["id"]
+def test_the_site_finds_a_file_only_while_it_has_the_database_that_the_file_came_with(uploading):
+    file, kept = upload(uploading).json()["data"]["id"], keep(uploading)
+    uploading.database = SimpleNamespace(uploads_id="mine")
 
-    facts = [json.loads((uploading.uploads / f"{id}.json").read_text()) for id in (without, with_one)]
-    assert [fact["database"] for fact in facts] == [None, "mine"]
+    def look(migrations):
+        uploading.manifest.migrations = migrations
+        uploading.write_config()
+        return [
+            ask_gateway(uploading, "POST", f"/v1/files/{file}/keep").status_code,
+            ask_gateway(uploading, "GET", f"/v1/files/{kept}/content").status_code,
+            requests.get(f"{uploading.edge_url}/show/{kept}", timeout=5).status_code,
+        ]
+
+    assert look("migrations") == [404, 404, 404]
+    ask_gateway(uploading, "DELETE", f"/v1/files/{kept}")
+    assert look(None) == [200, 200, 200]
 
 
 @needs_node

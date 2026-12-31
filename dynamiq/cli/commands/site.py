@@ -480,6 +480,8 @@ def _update_plainly(run: plain.PlainRun) -> None:
     before = run.site
     for name in run.update(local.read_manifest(run.root)):
         _say(f"Ran {name}")
+    while run.undeleted:
+        _say(f"Some files uploaded before could not be deleted. Delete {run.undeleted.pop()} yourself.")
     if run.site is not before:
         _follow(run.site, "site")
     _wait_until_healthy(run, seconds=20)

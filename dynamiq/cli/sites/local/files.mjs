@@ -1,17 +1,17 @@
 // The files that visitors upload, for edge.mjs. It takes, keeps and shows them by the rules of a
 // live site, but doesn't check them for malware.
 //
-// They lie in the folder in EDGE_FILES: the content of each under its ID, and what is known about
-// it in ID.json beside it.
+// They lie in one folder: the content of each under its ID, and what is known about it in ID.json
+// beside it. Without Docker, each database that the site is given has a folder of its own, so the site
+// finds a file only while it has the database that can hold its record.
 import { randomUUID } from "node:crypto";
 import {
-  closeSync, createReadStream, createWriteStream, openSync, readdirSync, readFileSync, readSync, renameSync, rmSync,
-  writeFileSync,
+  closeSync, createReadStream, createWriteStream, mkdirSync, openSync, readdirSync, readFileSync, readSync, renameSync,
+  rmSync, writeFileSync,
 } from "node:fs";
 import { join } from "node:path";
 import { pipeline } from "node:stream";
 
-const { EDGE_FILES: FOLDER = "/files" } = process.env;
 const MB = 1024 * 1024;
 const MAX_SIZE = 128 * MB;
 const MAX_TOTAL_SIZE = 10 * 1024 * MB;
@@ -128,16 +128,30 @@ export function described({ id, name, size, mime_type }) {
   return { id, name, size, mime_type: mime_type.split(";")[0] };
 }
 
-function save(file) {
-  const path = join(FOLDER, `${file.id}.json`);
+// The folders that were used since the edge started.
+const used = new Set();
+
+// folderOf returns the folder of the files that the site has now, which in Docker is always the same.
+// The first time it deletes what uploads left behind that were going on when the last run ended.
+function folderOf({ uploads: folder = "/files" }) {
+  mkdirSync(folder, { recursive: true });
+  if (used.has(folder)) return folder;
+  const names = readdirSync(folder);
+  for (const name of names) if (ID.test(name) && !names.includes(`${name}.json`)) rmSync(join(folder, name));
+  used.add(folder);
+  return folder;
+}
+
+function save(folder, file) {
+  const path = join(folder, `${file.id}.json`);
   writeFileSync(`${path}.tmp`, JSON.stringify(file));
   renameSync(`${path}.tmp`, path);
 }
 
-function read(id) {
+function read(folder, id) {
   if (!ID.test(id)) return undefined;
   try {
-    return JSON.parse(readFileSync(join(FOLDER, `${id.toLowerCase()}.json`), "utf8"));
+    return JSON.parse(readFileSync(join(folder, `${id.toLowerCase()}.json`), "utf8"));
   } catch {
     return undefined;
   }
@@ -148,27 +162,27 @@ function isExpired(file) {
 }
 
 // findFile returns a file of the site, or nothing when there is none with this ID, or none any more.
-export function findFile(id) {
-  const file = read(id);
+export function findFile(cfg, id) {
+  const file = read(folderOf(cfg), id);
   return file && !isExpired(file) ? file : undefined;
 }
 
-export function findKeptFile(id) {
-  const file = findFile(id);
+export function findKeptFile(cfg, id) {
+  const file = findFile(cfg, id);
   return file?.kept_at ? file : undefined;
 }
 
-export function keepFile(file) {
-  if (!file.kept_at) save({ ...file, kept_at: new Date().toISOString() });
+export function keepFile(cfg, file) {
+  if (!file.kept_at) save(folderOf(cfg), { ...file, kept_at: new Date().toISOString() });
 }
 
-export function deleteFile(id) {
+export function deleteFile(cfg, id) {
   if (!ID.test(id)) return;
-  for (const name of [`${id.toLowerCase()}.json`, id.toLowerCase()]) rmSync(join(FOLDER, name), { force: true });
+  for (const name of [`${id.toLowerCase()}.json`, id.toLowerCase()]) rmSync(join(folderOf(cfg), name), { force: true });
 }
 
-export function openFile(file, range = {}) {
-  return createReadStream(join(FOLDER, file.id), range);
+export function openFile(cfg, file, range = {}) {
+  return createReadStream(join(folderOf(cfg), file.id), range);
 }
 
 // The bytes of the uploads that are going on.
@@ -176,27 +190,17 @@ let arriving = 0;
 
 // takenSize deletes the files that the site didn't keep in time, and returns the size of all others,
 // also of those that are being uploaded.
-function takenSize() {
+function takenSize(cfg) {
+  const folder = folderOf(cfg);
   let size = arriving;
-  for (const name of readdirSync(FOLDER)) {
+  for (const name of readdirSync(folder)) {
     if (!name.endsWith(".json")) continue;
-    const file = read(name.slice(0, -5));
+    const file = read(folder, name.slice(0, -5));
     if (!file) continue;
-    if (isExpired(file)) deleteFile(file.id);
+    if (isExpired(file)) deleteFile(cfg, file.id);
     else size += file.size;
   }
   return size;
-}
-
-// removeUnfinished deletes what uploads left behind that were going on when the last run ended.
-export function removeUnfinished() {
-  let names = [];
-  try {
-    names = readdirSync(FOLDER);
-  } catch {
-    return; // The site takes no files.
-  }
-  for (const name of names) if (ID.test(name) && !names.includes(`${name}.json`)) deleteFile(name);
 }
 
 // takeUpload stores the file that a page of the site sends, and answers with its ID.
@@ -222,11 +226,12 @@ export function takeUpload(req, res, cfg) {
   if (!name || [...name].length > MAX_NAME_LENGTH || /\p{Cc}/u.test(name)) return fail("invalid_file_name");
   if (!cfg.files) return fail("uploads_disabled");
   if (size > cfg.files.max_size_mb * MB) return tooLarge(cfg.files.max_size_mb * MB);
-  if (takenSize() + size > MAX_TOTAL_SIZE) return fail("storage_full");
+  if (takenSize(cfg) + size > MAX_TOTAL_SIZE) return fail("storage_full");
   if (cfg.failures.upload) return fail(cfg.failures.upload);
 
   const id = randomUUID();
-  const path = join(FOLDER, id);
+  const folder = folderOf(cfg); // The site can get another one while the file arrives.
+  const path = join(folder, id);
   arriving += size;
   pipeline(req, createWriteStream(path, { flags: "wx" }), (err) => {
     arriving -= size;
@@ -236,10 +241,9 @@ export function takeUpload(req, res, cfg) {
         id, name, size,
         mime_type: typeOf(path, name),
         uploaded_by: cfg.visitor.user_id,
-        database: cfg.database, // A reset of it deletes the file.
         uploaded_at: new Date().toISOString(),
       };
-      save(file);
+      save(folder, file);
       console.log(`edge: took the file "${name}" (${file.mime_type}, ${size} bytes) as ${id}`);
       answer(res, 201, { data: described(file) });
     } catch (failure) {
@@ -263,10 +267,10 @@ function rangeOf(header, size) {
 
 // showFile sends a file in place of the answer of the site, which named it. `policy` are the headers
 // that say what the browser lets a file do.
-export function showFile(req, res, id, policy) {
-  const file = findKeptFile(id);
+export function showFile(req, res, cfg, id, policy) {
+  const file = findKeptFile(cfg, id);
   if (!file) {
-    const why = findFile(id) ? "the site has not kept it" : "the site has no such file";
+    const why = findFile(cfg, id) ? "the site has not kept it" : "the site has no such file";
     console.log(`edge: can't show the file "${id}" that ${req.url} answered with: ${why}`);
     refuse(res, "file_not_found");
     return;
@@ -305,7 +309,7 @@ export function showFile(req, res, id, policy) {
   }
   res.writeHead(range ? 206 : 200, headers);
   if (req.method === "HEAD") res.end();
-  else pipeline(openFile(file, range), res, () => {});
+  else pipeline(openFile(cfg, file, range), res, () => {});
 }
 
 // fileIDsIn returns the IDs of the files in the input of a tool, each written as {"$file": "ID"}. It

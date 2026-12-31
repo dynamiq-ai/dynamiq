@@ -489,12 +489,6 @@ class BaseRun:
         self.uploads.mkdir(parents=True, exist_ok=True)
         return folder / EDGE_PROGRAM[0]
 
-    def forget_uploads(self) -> None:
-        shutil.rmtree(self.uploads, ignore_errors=True)
-        if self.uploads.exists():
-            raise DevError(f"The files uploaded before can't be deleted. Delete {self.uploads} yourself and try again.")
-        self.uploads.mkdir(parents=True)
-
     def announce(self) -> None:
         """Lets `run-schedule --local` find this run."""
         path = local_folder(self.root) / RUN_FILE
@@ -527,7 +521,9 @@ class Run(BaseRun):
     def reset(self) -> None:
         self.docker.run("rm", "-f", self.db, check=False)
         self.docker.run("volume", "rm", "-f", self.volume)
-        self.forget_uploads()
+        shutil.rmtree(self.uploads, ignore_errors=True)
+        if self.uploads.exists():
+            raise DevError(f"The files uploaded before can't be deleted. Delete {self.uploads} yourself and try again.")
 
     def start(self) -> None:
         self.stop(keep_config=True)

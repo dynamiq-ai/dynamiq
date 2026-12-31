@@ -20,7 +20,7 @@ import http from "node:http";
 import { pipeline } from "node:stream";
 
 import {
-  deleteFile, described, fileIDsIn, findFile, findKeptFile, keepFile, openFile, removeUnfinished, showFile, takeUpload,
+  deleteFile, described, fileIDsIn, findFile, findKeptFile, keepFile, openFile, showFile, takeUpload,
 } from "./files.mjs";
 
 const {
@@ -318,7 +318,7 @@ const edge = http.createServer(answering((req, res) => {
     const file = r.headers["dynamiq-file"];
     if (file && r.statusCode === 200 && ["GET", "HEAD"].includes(req.method)) {
       r.destroy();
-      showFile(req, res, file, browserPolicy(FILE_POLICY, "same-origin"));
+      showFile(req, res, cfg, file, browserPolicy(FILE_POLICY, "same-origin"));
       return;
     }
     if (file) {
@@ -504,26 +504,26 @@ const FILE_ROUTES = {
         "Pass on the identity of the request you are answering.");
       return;
     }
-    const file = findFile(id);
+    const file = findFile(cfg, id);
     if (file?.uploaded_by !== visitor.userId) {
       refuseFile(res, name, id);
       return;
     }
-    keepFile(file);
+    keepFile(cfg, file);
     console.log(`gateway: the site keeps the file "${file.name}"`);
     answer(res, described(file));
   },
-  "GET /content": (req, res, id) => {
-    const file = findKeptFile(id);
+  "GET /content": (req, res, id, cfg) => {
+    const file = findKeptFile(cfg, id);
     if (!file) {
       refuseFile(res, `reading the file ${id}`, id);
       return;
     }
     res.writeHead(200, { "content-type": file.mime_type, "content-length": file.size });
-    pipeline(openFile(file), res, () => {});
+    pipeline(openFile(cfg, file), res, () => {});
   },
-  "DELETE ": (req, res, id) => {
-    deleteFile(id);
+  "DELETE ": (req, res, id, cfg) => {
+    deleteFile(cfg, id);
     console.log(`gateway: the site deleted the file ${id}`);
     res.writeHead(204).end();
   },
@@ -601,7 +601,7 @@ function call(req, res, body) {
     refuseRepeated(res, name, first, hash);
     return;
   }
-  const missing = fileIDs.find((id) => !findKeptFile(id));
+  const missing = fileIDs.find((id) => !findKeptFile(cfg, id));
   if (missing) {
     refuseFile(res, name, missing);
     return;
@@ -640,7 +640,7 @@ function call(req, res, body) {
     return;
   }
   record.status = "succeeded";
-  const got = fileIDs.map((id) => `"${findKeptFile(id).name}"`).join(", ");
+  const got = fileIDs.map((id) => `"${findKeptFile(cfg, id).name}"`).join(", ");
   console.log(`gateway: ${name} answered from samples/${connector}/${tool}.json${got && `. It got ${got}`}`);
   answer(res, { content: data?.content ?? null, structured_content: data?.structured_content ?? null });
 }
@@ -702,7 +702,6 @@ if (EDGE_ENDS_WITH_CLI) {
   });
 }
 
-removeUnfinished();
 edge.listen(Number(EDGE_PORT), EDGE_HOST);
 gateway.listen(Number(EDGE_GATEWAY_PORT), EDGE_GATEWAY_HOST);
 console.log("edge: ready");
