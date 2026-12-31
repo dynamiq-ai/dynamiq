@@ -564,6 +564,7 @@ def verified(token, running):
     (key,) = (k for k in keys if k["kid"] == header["kid"])
     assert (key["kty"], key["alg"], key["use"], header["alg"]) == ("AKP", "ML-DSA-65", "sig", "ML-DSA-65")
     MLDSA65PublicKey.from_public_bytes(decoded(key["pub"])).verify(decoded(signature), signed.encode())
+    assert (claims["iss"], claims["aud"], claims["exp"] - claims["iat"]) == ("dynamiq", [local.AUDIENCE], 60)
     return header["typ"], claims
 
 
