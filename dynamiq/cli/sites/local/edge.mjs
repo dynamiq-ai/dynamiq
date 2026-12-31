@@ -3,7 +3,7 @@
 // - On port 8080, the edge, which takes the place of Dynamiq's in front of the site. It signs the
 //   Dynamiq-Identity header for the builder, keeps only the cookies a site may use, and sets the
 //   browser policy a live site gets.
-// - On port 8081, the gateway for calls to connected services. It serves the identity keys and
+// - On port 8081, the gateway for calls to connected services. It serves the signing keys and
 //   answers calls from the files under samples/, after the checks Dynamiq makes: the tool is
 //   declared, the visitor's identity is valid, and the limit per minute holds.
 //
@@ -374,7 +374,7 @@ function call(req, res, body) {
 }
 
 const gateway = http.createServer((req, res) => {
-  if (req.method === "GET" && req.url === "/v1/identity-keys") {
+  if (req.method === "GET" && req.url === "/v1/signing-keys") {
     res.writeHead(200, { "content-type": "application/json", "cache-control": "public, max-age=300" });
     res.end(JSON.stringify(keySet));
     return;
