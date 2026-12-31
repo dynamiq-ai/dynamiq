@@ -19,7 +19,7 @@ export type Visitor = {
 // The keys are cached for 5 minutes, as their address asks, and fetched again when a token names
 // a key that isn't among them. Each says which algorithm it is for, and no other is accepted, so
 // this code names none and goes on working when Dynamiq changes it.
-const keys = createRemoteJWKSet(new URL(requiredEnv("DYNAMIQ_SIGNING_KEYS_URL")), {
+export const keys = createRemoteJWKSet(new URL(requiredEnv("DYNAMIQ_SIGNING_KEYS_URL")), {
   cacheMaxAge: 5 * 60 * 1000,
   cooldownDuration: 30 * 1000,
 });
@@ -59,7 +59,7 @@ export const requireVisitor: MiddlewareHandler<{ Variables: { visitor: Visitor }
   await next();
 };
 
-function requiredEnv(name: string): string {
+export function requiredEnv(name: string): string {
   const value = process.env[name];
   if (!value) {
     throw new Error(`${name} is not set. Dynamiq sets it; run the site with "dynamiq site dev".`);

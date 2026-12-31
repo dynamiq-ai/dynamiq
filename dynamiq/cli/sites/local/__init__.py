@@ -19,6 +19,7 @@ from dataclasses import dataclass, field
 from importlib import resources
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 
 import yaml
 
@@ -35,6 +36,9 @@ SITE_USER = "1000:1000"
 SITE_MEMORY = "1g"
 SITE_TMP = "2g"
 SITE_PORT = 8080
+
+# Longer than the edge waits for the site.
+RUN_TIMEOUT_SECONDS = 330
 
 AUDIENCE = "local"
 DATABASE = "site"
@@ -73,13 +77,26 @@ class Manifest:
     health: str
     migrations: str | None
     connectors: dict[str, dict[str, Any]] = field(default_factory=dict)
+    schedules: list[str] = field(default_factory=list)
+
+
+class _ManifestLoader(yaml.SafeLoader):
+    """Reads "off", "yes" and the like as text, which is what they are to the server. YAML 1.1 has
+    them as booleans."""
+
+
+_ManifestLoader.yaml_implicit_resolvers = {
+    first: [(tag, pattern) for tag, pattern in resolvers if tag != "tag:yaml.org,2002:bool"]
+    for first, resolvers in yaml.SafeLoader.yaml_implicit_resolvers.items()
+}
 
 
 def read_manifest(root: Path) -> Manifest:
     """The parts of the manifest a local run needs. Raises DevError when it can't be read; the
     server's checks on push are the complete ones."""
     try:
-        data = yaml.safe_load((root / MANIFEST_FILE).read_text(encoding="utf-8")) or {}
+        text = (root / MANIFEST_FILE).read_text(encoding="utf-8")
+        data = yaml.load(text, Loader=_ManifestLoader) or {}  # nosec B506 - it is a SafeLoader
     except (OSError, UnicodeDecodeError, yaml.YAMLError) as exc:
         raise DevError(f"Could not read {MANIFEST_FILE}: {exc}") from exc
     try:
@@ -94,6 +111,7 @@ def read_manifest(root: Path) -> Manifest:
                 "account_owner": connector.get("account_owner") or "site",
                 "tools": tools,
             }
+        schedules = [schedule["name"] for schedule in data.get("schedules") or []]
     except (AttributeError, KeyError, TypeError, ValueError) as exc:
         raise DevError(f"{MANIFEST_FILE} is not valid: {exc!r}. A push shows what is wrong in it.") from exc
     for name, connector in connectors.items():
@@ -103,7 +121,7 @@ def read_manifest(root: Path) -> Manifest:
         raise DevError(f'{MANIFEST_FILE} needs "runtime.health", a path such as "/healthz".')
     if migrations is not None and not isinstance(migrations, str):
         raise DevError(f'"database.migrations" in {MANIFEST_FILE} must be the name of a folder.')
-    return Manifest(health=health, migrations=migrations, connectors=connectors)
+    return Manifest(health=health, migrations=migrations, connectors=connectors, schedules=schedules)
 
 
 def plan_migrations(root: Path, folder: str, applied: dict[str, str]) -> list[Migration]:
@@ -271,7 +289,7 @@ class Run:
     site_token: str = field(default_factory=lambda: secrets.token_urlsafe(24))
 
     def __post_init__(self) -> None:
-        prefix = "dynamiq-dev-" + hashlib.sha256(str(self.root.resolve()).encode()).hexdigest()[:10]
+        prefix = container_prefix(self.root)
         self.prefix = prefix
         self.internal = prefix + "-internal"
         self.public = prefix + "-public"
@@ -340,6 +358,7 @@ class Run:
             "site_token": self.site_token,
             "health": self.manifest.health,
             "connectors": self.manifest.connectors,
+            "schedules": self.manifest.schedules,
             "failures": self.failures,
             "site_url": f"http://localhost:{self.port}",
         }
@@ -475,6 +494,25 @@ class Run:
             self.docker.run("network", "rm", network, check=False)
         if not keep_config:
             shutil.rmtree(self.config_dir, ignore_errors=True)
+
+
+def container_prefix(root: Path) -> str:
+    """How the names of the containers start that run the site in this folder."""
+    return "dynamiq-dev-" + hashlib.sha256(str(root.resolve()).encode()).hexdigest()[:10]
+
+
+def run_schedule(root: Path, name: str, docker: Docker | None = None) -> str | None:
+    """Runs a schedule on the site that `dynamiq site dev` runs from this folder, and returns why it
+    failed, or None. Raises DevError when no site runs."""
+    docker = docker or Docker()
+    edge = container_prefix(root) + "-edge"
+    if docker.run("inspect", "-f", "{{.State.Running}}", edge, check=False).strip() != "true":
+        raise DevError(f"No site runs from {root}. Start it with `dynamiq site dev` and try again.")
+    out = docker.run(
+        "exec", edge, "wget", "-q", "-O", "-", "-T", str(RUN_TIMEOUT_SECONDS), "--post-data", "",
+        f"http://127.0.0.1:8080/_dynamiq/schedules/{quote(name, safe='')}",
+    )  # fmt: skip
+    return json.loads(out)["error"]
 
 
 def host_user() -> str:

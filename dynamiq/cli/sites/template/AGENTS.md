@@ -20,7 +20,8 @@ Run them in this order. Each exits with a non-zero code when it fails. `push`, `
 3. `dynamiq site publish` puts the newest built version live. `--version N` publishes an earlier one,
    which is how a bad version is undone.
 4. `dynamiq site status` shows the address, the live version, its problems and what waits for a
-   person. `dynamiq site logs` shows what the site printed.
+   person. `dynamiq site logs` shows what the site printed. `dynamiq site schedules` shows when each
+   job runs next and how it went last.
 
 The first time, `dynamiq site create --name "NAME"` makes the site and links this folder to it in
 `.dynamiq/site.json`. Commit that file.
@@ -65,6 +66,27 @@ With the visitor's account:
 
 Try all of these on this computer with `--fail CONNECTOR/TOOL=not_connected` and the other codes.
 
+## Jobs at certain times
+
+For work that nobody waits for, such as a report every morning, declare a schedule in
+`dynamiq.site.yaml` and add a route with its name to `server/schedules.ts`. Dynamiq then sends
+`POST /_dynamiq/schedules/NAME` to the live site whenever it is due. Never use a timer in the code
+instead: the site can be stopped and started at any time.
+
+- Finish the work before you answer, within 5 minutes. A status from 200 to 299 says that it is done.
+  Any other status, or no answer, is a failed run, which the dashboard shows. Print why to the log,
+  as what the site answers isn't kept.
+- A failed run isn't tried again: the next one comes at its next time. Write the job so that it picks
+  up what an earlier run left undone, for example by asking the database what is still to do.
+- One run of a schedule goes on at a time. A run that is due while the one before still goes on is
+  skipped, and nothing runs while the site is paused.
+- There is no visitor, so a job uses only the site's own accounts, never one of a visitor. Pass the
+  run's `id` as part of the idempotency key of a call that changes something.
+- `cron` is read in `timezone`. Ask the person which time zone they mean instead of assuming UTC.
+
+Try a job with `dynamiq site run-schedule NAME --local` while `dynamiq site dev` runs. Without
+`--local` it runs on the live site.
+
 ## Rules that break the site when missed
 
 - Declare every tool in `dynamiq.site.yaml` before the code calls it, with a `max_per_minute`. Never
@@ -76,7 +98,7 @@ Try all of these on this computer with `--fail CONNECTOR/TOOL=not_connected` and
 - Use only cookies whose names start with `__Host-`. Dynamiq drops every other cookie.
 - Load scripts, styles, pictures and fonts from the site itself. Pages may not load anything from
   other addresses, and `eval` doesn't run.
-- Don't use paths under `/_dynamiq/`: Dynamiq answers them itself.
+- Don't use paths under `/_dynamiq/` but those of schedules: Dynamiq answers them itself.
 - When a call is refused, show the refusal's message and link to the person as they are, and don't
   retry on your own. A `limit_reached` says how long to wait. After `outcome_unknown` the call may
   have happened: check before repeating one that changes something.

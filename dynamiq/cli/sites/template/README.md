@@ -3,6 +3,7 @@
 A site that Dynamiq runs: React pages, a TypeScript server on Node with Hono, and Postgres.
 
 - `server/` is the server: the health page, the API the pages call, and the pages themselves.
+- `server/schedules.ts` holds the jobs that Dynamiq starts at certain times.
 - `server/dynamiq/` checks who the visitor is and calls connected services. It is your code now.
 - `web/` holds the pages.
 - `migrations/` holds the SQL files that change the database, each run once.

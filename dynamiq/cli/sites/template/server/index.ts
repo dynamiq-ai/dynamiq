@@ -4,6 +4,7 @@ import { Hono } from "hono";
 
 import { db } from "./db.js";
 import { requireVisitor, type Visitor } from "./dynamiq/identity.js";
+import { schedules } from "./schedules.js";
 
 const app = new Hono<{ Variables: { visitor: Visitor } }>();
 
@@ -12,6 +13,11 @@ app.get("/healthz", async (c) => {
   await db.query("SELECT 1");
   return c.text("ok");
 });
+
+// Nobody visits these, so they come before the check of the visitor. A schedule without a route gets
+// 404, which the dashboard explains.
+app.route("/_dynamiq/schedules", schedules);
+app.all("/_dynamiq/*", (c) => c.notFound());
 
 app.use("*", requireVisitor);
 
