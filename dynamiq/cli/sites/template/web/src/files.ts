@@ -21,7 +21,7 @@ export async function uploadFile(
         "Dynamiq-File-Name": encodeURIComponent(file.name.toWellFormed()),
       },
       body: file,
-      // Otherwise Chrome sends no request for a picture or a video of the page until the file is sent.
+      // In Chrome, a large upload otherwise holds back pictures and videos on the same HTTP/2 connection.
       priority: "low",
     });
   } catch {
