@@ -324,11 +324,12 @@ edge.requestTimeout = UPLOAD_LIMIT_MS;
 
 // mayWait reports whether the request waits while the site restarts, as it does when its code
 // changes. A page opens again by itself, but nothing repeats what an open page asks for, and one
-// whose scripts failed stays blank. What no browser sent, such as a call of curl, gets its answer at once.
+// whose scripts failed stays blank. What no browser sent gets its answer at once: only browsers
+// send Sec-Fetch-Site, while the fetch of Node.js sends Sec-Fetch-Mode too.
 function mayWait(req) {
-  const mode = req.headers["sec-fetch-mode"];
+  const asksForPart = "sec-fetch-site" in req.headers && req.headers["sec-fetch-mode"] !== "navigate";
   const hasBody = "transfer-encoding" in req.headers || Number(req.headers["content-length"] ?? 0) > 0;
-  return req.method === "GET" && !hasBody && mode !== undefined && mode !== "navigate";
+  return req.method === "GET" && !hasBody && asksForPart;
 }
 
 // passToSite passes the request on and the answer back. Until waitsUntil, it tries again while the site isn't running.

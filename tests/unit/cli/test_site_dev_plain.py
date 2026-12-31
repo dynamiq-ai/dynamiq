@@ -1151,21 +1151,30 @@ def test_a_page_opened_while_the_site_restarts_tries_again(running):
 def test_what_an_open_page_asks_for_waits_while_the_site_restarts(running):
     plain.stop_group(running.site)
 
+    of_a_page = {"Sec-Fetch-Site": "same-origin", "Sec-Fetch-Mode": "no-cors"}
     with ThreadPoolExecutor() as pool:
-        script = pool.submit(
-            requests.get, f"{running.edge_url}/page", headers={"Sec-Fetch-Mode": "no-cors"}, timeout=20
-        )
+        script = pool.submit(requests.get, f"{running.edge_url}/page", headers=of_a_page, timeout=20)
         time.sleep(1)
         assert not script.done()
         running._start_site()
 
         assert script.result().status_code == 200
 
-    # A page that the browser opens says what goes on, and tries again by itself.
+
+@needs_node
+@pytest.mark.parametrize(
+    "headers",
+    [
+        pytest.param({"Sec-Fetch-Site": "same-origin", "Sec-Fetch-Mode": "navigate"}, id="a page the browser opens"),
+        pytest.param({"Sec-Fetch-Mode": "cors"}, id="fetch of Node.js"),
+    ],
+)
+def test_a_request_that_can_be_sent_again_does_not_wait_for_the_site(running, headers):
     plain.stop_group(running.site)
-    opened = requests.get(f"{running.edge_url}/page", headers={"Sec-Fetch-Mode": "navigate"}, timeout=5)
-    assert opened.status_code == 502
-    assert opened.headers["refresh"] == "1"
+
+    answer = requests.get(f"{running.edge_url}/page", headers=headers, timeout=5)
+
+    assert answer.status_code == 502
 
 
 @needs_node
