@@ -464,8 +464,8 @@ class Run:
         env = {
             "PORT": str(SITE_PORT),
             "DYNAMIQ_GATEWAY_URL": "http://dynamiq:8081",
-            "DYNAMIQ_IDENTITY_KEYS_URL": "http://dynamiq:8081/v1/identity-keys",
-            "DYNAMIQ_IDENTITY_AUDIENCE": AUDIENCE,
+            "DYNAMIQ_SIGNING_KEYS_URL": "http://dynamiq:8081/v1/signing-keys",
+            "DYNAMIQ_TOKEN_AUDIENCE": AUDIENCE,
             "DYNAMIQ_SITE_TOKEN": self.site_token,
         }
         if self.manifest.migrations is not None:
