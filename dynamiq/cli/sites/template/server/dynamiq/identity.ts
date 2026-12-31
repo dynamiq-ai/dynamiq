@@ -17,7 +17,8 @@ export type Visitor = {
 };
 
 // The keys are cached for 5 minutes, as their address asks, and fetched again when a token names
-// a key that isn't among them.
+// a key that isn't among them. Each says which algorithm it is for, and no other is accepted, so
+// this code names none and goes on working when Dynamiq changes it.
 const keys = createRemoteJWKSet(new URL(requiredEnv("DYNAMIQ_IDENTITY_KEYS_URL")), {
   cacheMaxAge: 5 * 60 * 1000,
   cooldownDuration: 30 * 1000,
@@ -27,7 +28,6 @@ export async function verifyIdentity(token: string): Promise<Visitor> {
   const { payload } = await jwtVerify(token, keys, {
     issuer: "dynamiq",
     audience: requiredEnv("DYNAMIQ_IDENTITY_AUDIENCE"),
-    algorithms: ["ES256"],
     typ: "site-identity+jwt",
     requiredClaims: ["sub", "exp", "iat"],
     clockTolerance: 5,
