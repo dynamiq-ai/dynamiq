@@ -1,3 +1,4 @@
+import base64
 import hashlib
 import json
 import os
@@ -14,6 +15,7 @@ from urllib.parse import urlsplit
 import pytest
 import requests
 from click.testing import CliRunner
+from cryptography.hazmat.primitives.asymmetric.mldsa import MLDSA65PublicKey
 
 from dynamiq.cli.commands import site as site_commands
 from dynamiq.cli.commands.site import _run_plainly, _Watch, site
@@ -27,8 +29,13 @@ pytestmark = pytest.mark.skipif(os.name == "nt", reason="Works on Linux and macO
 
 SERVER = """
 import http from "node:http";
+let run = "";
 http.createServer((req, res) => {
-  if (req.url === "/_dynamiq/schedules/tidy") res.writeHead(req.headers["dynamiq-schedule"] ? 204 : 401);
+  if (req.url === "/_dynamiq/schedules/tidy") {
+    run = req.headers["dynamiq-schedule"] ?? "";
+    res.writeHead(run ? 204 : 401);
+  }
+  if (req.url === "/run") return res.end(run);
   res.end(req.url === "/env" ? JSON.stringify(process.env) : JSON.stringify(req.headers));
 }).listen(process.env.PORT, "127.0.0.1");
 """
@@ -543,6 +550,69 @@ def test_the_site_runs_behind_the_edge(running, folder):
     assert headers["host"] == headers["x-forwarded-host"] == "8080-box.example.com"
     assert local.run_schedule(folder, "tidy") is None
     assert requests.post(f"{running.edge_url}/_dynamiq/schedules/tidy", timeout=5).status_code == 404
+
+
+def decoded(part):
+    return base64.urlsafe_b64decode(part + "=" * (-len(part) % 4))
+
+
+def verified(token, running):
+    """The type and the claims of a token, once a key that the gateway serves has verified it."""
+    keys = requests.get(f"http://127.0.0.1:{running.gateway_port}/v1/identity-keys", timeout=5).json()["keys"]
+    signed, _, signature = token.rpartition(".")
+    header, claims = (json.loads(decoded(part)) for part in signed.split("."))
+    (key,) = (k for k in keys if k["kid"] == header["kid"])
+    assert (key["kty"], key["alg"], key["use"], header["alg"]) == ("AKP", "ML-DSA-65", "sig", "ML-DSA-65")
+    MLDSA65PublicKey.from_public_bytes(decoded(key["pub"])).verify(decoded(signature), signed.encode())
+    return header["typ"], claims
+
+
+@needs_node
+def test_the_keys_of_the_gateway_verify_the_tokens_of_the_edge(running, folder):
+    identity = requests.get(f"{running.edge_url}/page", timeout=5).json()["dynamiq-identity"]
+    kind, claims = verified(identity, running)
+    assert (kind, claims["email"]) == ("site-identity+jwt", "ada@example.com")
+
+    local.run_schedule(folder, "tidy")
+    kind, claims = verified(requests.get(f"{running.edge_url}/run", timeout=5).text, running)
+    assert (kind, claims["schedule"]) == ("site-schedule+jwt", "tidy")
+
+
+@needs_node
+def test_the_gateway_takes_the_token_of_a_visitor_only_as_the_edge_signed_it(running):
+    def refusal(identity):
+        headers = {"Authorization": f"Bearer {running.site_token}", "Dynamiq-Identity": identity}
+        body = {"connector_name": "crm", "tool": "find"}
+        answer = requests.post(
+            f"http://127.0.0.1:{running.gateway_port}/v1/call", json=body, headers=headers, timeout=5
+        )
+        return answer.json()["error"]["code"]
+
+    identity = requests.get(f"{running.edge_url}/page", timeout=5).json()["dynamiq-identity"]
+    header, claims, signature = identity.split(".")
+    other = base64.urlsafe_b64encode(decoded(claims).replace(b"ada@", b"eve@")).decode().rstrip("=")
+    changed = ("B" if signature[0] == "A" else "A") + signature[1:]
+
+    assert refusal(identity) == "not_declared"  # What comes after the check of the identity.
+    assert refusal(f"{header}.{other}.{signature}") == "identity_invalid"
+    assert refusal(f"{header}.{claims}.{changed}") == "identity_invalid"
+
+
+@pytest.mark.parametrize(
+    ("node", "found"), [("echo v22.15.0; exit 1", "This is v22.15.0."), ("exit 1", "This one doesn't start.")]
+)
+def test_a_node_that_cannot_sign_the_tokens_is_named(folder, monkeypatch, node, found):
+    programs = folder / "bin"
+    programs.mkdir()
+    for name in ("node", "npm"):
+        (programs / name).write_text(f"#!/bin/sh\n{node}\n")
+        (programs / name).chmod(0o755)
+    monkeypatch.setenv("PATH", str(programs))
+    run = plain_run(folder)
+
+    with pytest.raises(DevError, match=f"needs Node.js 26.*{re.escape(found)}"):
+        run.start()
+    run.stop()
 
 
 @needs_node

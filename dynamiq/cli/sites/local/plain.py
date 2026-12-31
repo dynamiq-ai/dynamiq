@@ -389,10 +389,21 @@ class PlainRun(BaseRun):
         """Starts the edge. The site itself starts with the first update."""
         if not _is_free(self.host, self.port):
             raise DevError(f"Port {self.port} is in use. Choose another one with --port.")
+        self._check_node()
         self.site_port, self.gateway_port = _free_ports(2)
         self.write_config()
         self._start_edge()
         self.announce()
+
+    def _check_node(self) -> None:
+        """Raises DevError when this Node.js can't sign the tokens for the site."""
+        script = "console.log(process.version); require('node:crypto').generateKeyPairSync('ml-dsa-65');"
+        check = subprocess.run([self._node, "-e", script], capture_output=True, text=True, env=_kept_env())  # nosec
+        if check.returncode != 0:
+            found = f"This is {check.stdout.strip()}." if check.stdout else "This one doesn't start."
+            raise DevError(
+                f"--no-docker needs Node.js 26, which can sign the visitor's identity as Dynamiq does. {found}"
+            )
 
     def update(self, manifest: Manifest) -> list[str]:
         """Runs the new SQL files, tells the edge about the manifest and starts the site unless it runs
@@ -528,13 +539,16 @@ def _origin(url: str) -> str:
     return f"{parts.scheme}://{parts.netloc.lower().removesuffix(default_port)}"
 
 
+def _kept_env() -> dict[str, str]:
+    return {name: os.environ[name] for name in _KEPT_ENV if name in os.environ}
+
+
 def _start(command: list[str], env: dict[str, str], folder: Path, stdin: int) -> subprocess.Popen:
     """Starts a process in a group of its own, so that Ctrl+C reaches only the CLI, which then ends
     the whole group."""
-    kept = {name: os.environ[name] for name in _KEPT_ENV if name in os.environ}
     return subprocess.Popen(  # nosec B603
         command,
-        env={**kept, **env},
+        env={**_kept_env(), **env},
         cwd=folder,
         stdin=stdin,
         stdout=subprocess.PIPE,

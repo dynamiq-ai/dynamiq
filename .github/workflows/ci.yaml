@@ -57,6 +57,12 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@v7
 
+      # The runner's own Node.js is too old for the tests of `dynamiq site dev`.
+      - name: Set up Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: "26"
+
       - name: Install uv
         uses: astral-sh/setup-uv@v10.3.0
         with:
@@ -129,6 +135,12 @@ jobs:
     steps:
       - name: Checkout code
         uses: actions/checkout@v7
+
+      # The runner's own Node.js is too old for the tests of `dynamiq site dev`.
+      - name: Set up Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: "26"
 
       - name: Install uv
         uses: astral-sh/setup-uv@v10.3.0
