@@ -317,21 +317,40 @@ def test_a_reset_starts_the_database_over_unless_a_file_fails(folder, database_u
 def test_a_database_names_the_folder_of_its_uploads_anew_with_each_reset(folder, database_url):
     write_sql(folder, "0001_a.sql", "")
     database = opened(database_url, folder)
-    assert database.uploads_id is None
 
-    database.migrate(folder, "migrations")
+    def stored():
+        return sql(database_url, "SELECT id FROM dynamiq.uploads")
+
+    database.migrate(folder, "migrations", reset=True)
     first = database.uploads_id
+    assert (str(uuid.UUID(first)), database.emptied_id) == (stored(), None)
     database.migrate(folder, "migrations")
-    assert first == str(uuid.UUID(first)) == database.uploads_id == opened(database_url, folder).uploads_id
+    assert (database.uploads_id, database.emptied_id, stored()) == (first, None, first)
 
     write_sql(folder, "0002_b.sql", "SELECT 1/0;")
     with pytest.raises(DevError, match="division by zero"):
         database.migrate(folder, "migrations", reset=True)
-    assert first == database.uploads_id == opened(database_url, folder).uploads_id
+    assert (database.uploads_id, database.emptied_id, stored()) == (first, None, first)
 
     write_sql(folder, "0002_b.sql", "")
     database.migrate(folder, "migrations", reset=True)
-    assert first != database.uploads_id == opened(database_url, folder).uploads_id
+    assert first != database.uploads_id == stored()
+    assert database.emptied_id == first
+
+
+@pytest.mark.parametrize("reset", [True, False])
+def test_a_database_that_takes_the_place_of_another_gets_uploads_of_its_own(folder, server, database_url, reset):
+    write_sql(folder, "0001_a.sql", "")
+    database = opened(database_url, folder)
+    database.migrate(folder, "migrations")
+    first, name = database.uploads_id, database_url.rpartition("/")[2]
+    sql(f"{server}/postgres", f'ALTER DATABASE "{name}" RENAME TO "{name}_backup"')
+    sql(f"{server}/postgres", f'CREATE DATABASE "{name}"')
+
+    database.migrate(folder, "migrations", reset)
+
+    assert database.uploads_id != first
+    assert database.emptied_id is None
 
 
 @pytest.fixture
@@ -345,10 +364,10 @@ def resetting(folder, programs, monkeypatch):
         run.resets.append(reset)
         if any("fail" in file.read_text() for file in (root / migrations).iterdir()):
             raise DevError("The SQL files did not run")
-        database.uploads_id = "after" if reset else database.uploads_id
+        database.uploads_id, database.emptied_id = ("after", "before") if reset else (database.uploads_id, None)
         return []
 
-    monkeypatch.setattr(Database, "open", lambda database: setattr(database, "uploads_id", "before"))
+    monkeypatch.setattr(Database, "open", lambda _: None)
     monkeypatch.setattr(Database, "migrate", migrate)
     monkeypatch.setattr(run, "_start_site", lambda: None)
     yield run
@@ -399,21 +418,39 @@ def test_a_reset_without_the_database_keeps_its_files_until_the_site_has_it_agai
     assert (uploads_left(resetting), resetting.resets) == ({plain.NO_DATABASE}, [True])
 
 
-def test_a_reset_that_cannot_delete_files_goes_on_and_says_so(resetting, folder, monkeypatch, capsys):
+def test_a_reset_that_cannot_delete_files_goes_on_without_them_and_says_so(resetting, folder, monkeypatch, capsys):
     monkeypatch.setattr(site_commands, "_wait_until_healthy", lambda *_, **__: None)
-    put_uploads(resetting, "before")
-    stuck = resetting.uploads.parent / "before"
+    put_uploads(resetting, "before", plain.NO_DATABASE)
     with_database(folder)
-    stuck.chmod(0o500)
+    for path in resetting.uploads.parent.iterdir():
+        path.chmod(0o500)
     try:
         site_commands._update_plainly(resetting)
     finally:
-        stuck.chmod(0o700)
+        for path in resetting.uploads.parent.iterdir():
+            path.chmod(0o700)
 
-    assert f"could not be deleted. Delete {stuck} yourself." in capsys.readouterr().err
+    left = uploads_left(resetting)
+    assert len(left) == 2 and "before" in left and plain.NO_DATABASE not in left
+    said = capsys.readouterr().err
+    assert all(f"could not be deleted. Delete {resetting.uploads.parent / name} yourself." in said for name in left)
     assert (resetting.uploads.name, resetting.undeleted) == ("after", [])
     resetting.update(local.read_manifest(folder))
     assert resetting.resets == [True, False]
+
+
+def test_a_reset_that_cannot_set_files_aside_is_tried_again(resetting, folder):
+    put_uploads(resetting, plain.NO_DATABASE)
+    manifest = local.read_manifest(folder)
+    resetting.uploads.parent.chmod(0o500)
+    try:
+        with pytest.raises(DevError, match="can't be deleted"):
+            resetting.update(manifest)
+    finally:
+        resetting.uploads.parent.chmod(0o700)
+
+    resetting.update(manifest)
+    assert uploads_left(resetting) == set()
 
 
 def test_a_reset_deletes_nothing_of_code_that_took_the_place_of_this_one(resetting, folder, monkeypatch):
@@ -1016,6 +1053,38 @@ def test_the_gateway_goes_on_after_a_file_cannot_be_saved(uploading):
     finally:
         uploading.uploads.chmod(0o700)
     assert ask_gateway(uploading, "POST", f"/v1/files/{file}/keep").status_code == 200
+
+
+@needs_node
+def test_the_edge_goes_on_when_it_cannot_delete_what_an_upload_left_behind(uploading, folder):
+    kept = keep(uploading)
+    uploading.stop()
+    unfinished = uploading.uploads / str(uuid.uuid4())
+    unfinished.write_bytes(b"part")
+
+    again = plain_run(folder)
+    again.start()
+    uploading.uploads.chmod(0o500)
+    try:
+        again.update(local.read_manifest(folder))
+        assert eventually(again.healthy)
+        assert requests.get(f"{again.edge_url}/show/{kept}", timeout=5).content == PDF
+        assert error_code(upload(again)) == (500, "internal")
+        assert unfinished.exists()
+    finally:
+        uploading.uploads.chmod(0o700)
+        again.stop()
+
+
+@needs_node
+def test_the_edge_goes_on_when_it_cannot_use_the_folder_of_the_files(uploading):
+    kept = keep(uploading)
+    uploading.database = SimpleNamespace(uploads_id=f"{plain.NO_DATABASE}/{kept}/x")  # Below a file.
+    uploading.manifest.migrations = "migrations"
+    uploading.write_config()
+
+    assert requests.get(f"{uploading.edge_url}/show/{kept}", timeout=5).status_code == 502
+    assert uploading.healthy()
 
 
 def replace_node(folder, monkeypatch, script):

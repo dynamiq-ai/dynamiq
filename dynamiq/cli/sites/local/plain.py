@@ -90,10 +90,12 @@ SELECT :'HOST', :'PORT', current_database(), current_setting('server_version_num
   coalesce(obj_description(to_regnamespace('dynamiq'), 'pg_namespace'), '');
 """  # nosec B608
 
-_UPLOADS_ID_SQL = r"""
-SELECT to_regclass('dynamiq.uploads') IS NOT NULL AS found \gset
-\if :found
-  SELECT id FROM dynamiq.uploads;
+# Leaves the ID in the database, or nothing, in a variable of psql.
+_EMPTIED_ID_SQL = r"""
+\set dynamiq_emptied ''
+SELECT to_regclass('dynamiq.uploads') IS NOT NULL AS dynamiq_found \gset
+\if :dynamiq_found
+  SELECT coalesce(max(id::text), '') AS dynamiq_emptied FROM dynamiq.uploads \gset
 \endif
 """
 
@@ -183,7 +185,11 @@ class Database:
 
         # Names the folder of the files whose records are in the database. The database holds it, and gets
         # another one with each reset, so no address and no failure can mix up the files of two databases.
-        self.uploads_id: str | None = None
+        # Only migrate reads it, as another database can take the place of this one meanwhile.
+        self.uploads_id = ""
+
+        # The ID that the last migrate took from the database with a reset, if any.
+        self.emptied_id: str | None = None
 
     def open(self) -> None:
         """Checks that the database is fit for the site. Raises DatabaseError when it isn't."""
@@ -207,7 +213,6 @@ class Database:
         # Logins belong to the whole server, so another site's database there needs another one.
         self.login = "site_dev_" + hashlib.sha256(name.encode()).hexdigest()[:10]
         self.address = _address(self._parts, host, port, name)
-        self.uploads_id = self._query(_UPLOADS_ID_SQL).strip() or None
         self.version = int(version)
         self.opened = True
 
@@ -227,17 +232,16 @@ class Database:
                 # Only now is it sure whose files these are: the look at the database may have waited while
                 # another copy of the code took the place of this one.
                 self._copy.require()
-            uploads_id = str(uuid.uuid4()) if reset or self.uploads_id is None else self.uploads_id
-            first = self._claim(reset, uploads_id)
-            script = migration_script(".", pending, self.login, self._login_password, first=first)
+            script = migration_script(".", pending, self.login, self._login_password, first=self._claim(reset))
             try:
-                self._transact(script.removesuffix("COMMIT;\n"), Path(copies))
+                ids = self._transact(script.removesuffix("COMMIT;\n"), Path(copies))
             except DevError as exc:
                 raise DevError(f"The SQL files did not run, and nothing changed:\n{exc}") from exc
-        self.uploads_id = uploads_id
+        self.uploads_id = ids[0]
+        self.emptied_id = ids[1] if reset and len(ids) > 1 else None
         return [m.name for m in pending]
 
-    def _claim(self, reset: bool, uploads_id: str) -> str:
+    def _claim(self, reset: bool) -> str:
         """SQL that marks an empty database as this site's, and fails for one that is neither empty
         nor marked. A `reset` empties the marked one. Another run waits until the transaction ended."""
         mark = self._mark.replace("'", "''")
@@ -251,12 +255,13 @@ BEGIN
     RAISE EXCEPTION 'The database holds something that no run of this site made.';
   END IF;
 END $claim$;
+{_EMPTIED_ID_SQL}
 {_RESET_SQL if reset else ""}
 CREATE SCHEMA IF NOT EXISTS dynamiq;
 COMMENT ON SCHEMA dynamiq IS '{mark}';
 CREATE TABLE IF NOT EXISTS dynamiq.uploads (id uuid NOT NULL);
-DELETE FROM dynamiq.uploads;
-INSERT INTO dynamiq.uploads VALUES ('{uploads_id}');
+INSERT INTO dynamiq.uploads SELECT '{uuid.uuid4()}'::uuid WHERE NOT EXISTS (SELECT FROM dynamiq.uploads);
+SELECT max(id::text) AS dynamiq_uploads FROM dynamiq.uploads \\gset
 """  # nosec B608
 
     def _applied(self) -> dict[str, str]:
@@ -280,12 +285,14 @@ INSERT INTO dynamiq.uploads VALUES ('{uploads_id}');
             raise DevError(_reason(result.stderr))
         return result.stdout.decode(errors="replace")
 
-    def _transact(self, script: str, folder: Path) -> None:
+    def _transact(self, script: str, folder: Path) -> list[str]:
         """Runs the script in `folder`, which starts a transaction, and commits. When this process is
-        killed before the end, psql finds its input closed, and nothing stays."""
+        killed before the end, psql finds its input closed, and nothing stays. Returns the ID of the
+        uploads and, when the database had one before, that one."""
         (folder / _SCRIPT).write_text(script, encoding="utf-8")
         done = secrets.token_hex(16)
         errors = b""
+        ids: list[str] = []
         process = subprocess.Popen(  # nosec B603
             self._command(),
             stdin=subprocess.PIPE,
@@ -297,16 +304,18 @@ INSERT INTO dynamiq.uploads VALUES ('{uploads_id}');
         try:
             with suppress(BrokenPipeError):  # Its error output says why it ended.
                 # \warn writes to the error output, and only once the script succeeded.
-                process.stdin.write(f"\\i ./{_SCRIPT}\n\\warn {done}\n".encode())
+                process.stdin.write(f"\\i ./{_SCRIPT}\n\\warn {done} :dynamiq_uploads :dynamiq_emptied\n".encode())
                 process.stdin.flush()
             for line in process.stderr:
-                if line.strip() == done.encode():
+                if line.startswith(done.encode()):
+                    ids = line.decode().split()[1:]
                     process.stdin.write(b"COMMIT;\n")
                     process.stdin.close()
                 else:
                     errors += line
             if process.wait() != 0:
                 raise DevError(_reason(errors))
+            return ids
         finally:
             process.kill()
             process.wait()
@@ -457,14 +466,13 @@ class PlainRun(BaseRun):
         ran = []
         if manifest.migrations is not None:
             self._open_database()
-            emptied = self.database.uploads_id if self.reset else None
             ran = self.database.migrate(self.root, manifest.migrations, self.reset)
             self.reset = False
-            if emptied:
-                self._delete_uploads(emptied)
+            if self.database.emptied_id:
+                self._delete_uploads(super().uploads / self.database.emptied_id)
         if self._reset_uploads:  # Only now, as a run that could not start should change nothing.
+            self._delete_uploads(self._set_aside(super().uploads / NO_DATABASE))
             self._reset_uploads = False
-            self._delete_uploads(NO_DATABASE)
         same_env = (manifest.migrations is None) == (self.manifest.migrations is None)
         self.manifest = manifest
         if not (same_env and self.running(self.site)):
@@ -473,11 +481,21 @@ class PlainRun(BaseRun):
         self.write_config()
         return ran
 
-    def _delete_uploads(self, name: str) -> None:
-        """Deletes one folder of uploaded files. The site can run without that, so a folder that stays is
-        only noted."""
+    def _set_aside(self, folder: Path) -> Path:
+        """Renames a folder of uploaded files, so that the site doesn't find them even if they can't be
+        deleted, and returns its new path."""
         self.copy.require()  # The SQL files may have run for long.
-        folder = super().uploads / name
+        aside = folder.with_name(f"{folder.name}-{uuid.uuid4()}")
+        try:
+            folder.rename(aside)
+        except FileNotFoundError:
+            pass  # Nothing was uploaded.
+        except OSError as exc:
+            raise DevError(f"The files uploaded before can't be deleted: {exc}. Delete {folder} yourself.") from exc
+        return aside
+
+    def _delete_uploads(self, folder: Path) -> None:
+        """Deletes a folder of uploaded files that the site no longer finds. One that stays is only noted."""
         shutil.rmtree(folder, ignore_errors=True)
         if folder.exists():
             self.undeleted.append(folder)

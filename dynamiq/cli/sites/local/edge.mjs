@@ -314,7 +314,7 @@ const edge = http.createServer(answering((req, res) => {
     edgePage(res, 404, "Paths under /_dynamiq/ are answered by Dynamiq, never by the site.");
     return;
   }
-  const upstream = http.request({ ...SITE, method: req.method, path: req.url, headers: siteRequestHeaders(req, cfg) }, (r) => {
+  const passOn = (r) => {
     const file = r.headers["dynamiq-file"];
     if (file && r.statusCode === 200 && ["GET", "HEAD"].includes(req.method)) {
       r.destroy();
@@ -329,7 +329,9 @@ const edge = http.createServer(answering((req, res) => {
     // Either side going away ends the other, as it does live: a stream the visitor closed stops at
     // the site, and an answer the site broke off reaches the browser broken off.
     pipeline(r, res, () => upstream.destroy());
-  });
+  };
+  const options = { ...SITE, method: req.method, path: req.url, headers: siteRequestHeaders(req, cfg) };
+  const upstream = http.request(options, (r) => answering(() => passOn(r))(req, res));
   upstream.on("error", () => {
     if (res.headersSent) {
       res.destroy();

@@ -128,6 +128,15 @@ export function described({ id, name, size, mime_type }) {
   return { id, name, size, mime_type: mime_type.split(";")[0] };
 }
 
+// discard deletes a part of a file that nothing names. One that can't be deleted only takes room.
+function discard(path) {
+  try {
+    rmSync(path, { force: true });
+  } catch (err) {
+    console.log(`edge: could not delete ${path}: ${err.message}`);
+  }
+}
+
 // The folders that were used since the edge started.
 const used = new Set();
 
@@ -136,9 +145,9 @@ const used = new Set();
 function folderOf({ uploads: folder = "/files" }) {
   mkdirSync(folder, { recursive: true });
   if (used.has(folder)) return folder;
-  const names = readdirSync(folder);
-  for (const name of names) if (ID.test(name) && !names.includes(`${name}.json`)) rmSync(join(folder, name));
   used.add(folder);
+  const names = readdirSync(folder);
+  for (const name of names) if (ID.test(name) && !names.includes(`${name}.json`)) discard(join(folder, name));
   return folder;
 }
 
@@ -247,7 +256,7 @@ export function takeUpload(req, res, cfg) {
       console.log(`edge: took the file "${name}" (${file.mime_type}, ${size} bytes) as ${id}`);
       answer(res, 201, { data: described(file) });
     } catch (failure) {
-      rmSync(path, { force: true });
+      discard(path);
       if (["ECONNRESET", "ERR_STREAM_PREMATURE_CLOSE"].includes(failure.code)) return fail("upload_interrupted");
       console.log(`edge: could not store the file "${name}": ${failure.message}`);
       refuse(res, "internal");
