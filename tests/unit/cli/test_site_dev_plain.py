@@ -558,7 +558,7 @@ def decoded(part):
 
 def verified(token, running):
     """The type and the claims of a token, once a key that the gateway serves has verified it."""
-    keys = requests.get(f"http://127.0.0.1:{running.gateway_port}/v1/identity-keys", timeout=5).json()["keys"]
+    keys = requests.get(f"http://127.0.0.1:{running.gateway_port}/v1/signing-keys", timeout=5).json()["keys"]
     signed, _, signature = token.rpartition(".")
     header, claims = (json.loads(decoded(part)) for part in signed.split("."))
     (key,) = (k for k in keys if k["kid"] == header["kid"])

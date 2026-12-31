@@ -475,8 +475,8 @@ class PlainRun(BaseRun):
         env = {
             "PORT": str(self.site_port),
             "DYNAMIQ_GATEWAY_URL": gateway,
-            "DYNAMIQ_IDENTITY_KEYS_URL": f"{gateway}/v1/identity-keys",
-            "DYNAMIQ_IDENTITY_AUDIENCE": AUDIENCE,
+            "DYNAMIQ_SIGNING_KEYS_URL": f"{gateway}/v1/signing-keys",
+            "DYNAMIQ_TOKEN_AUDIENCE": AUDIENCE,
             "DYNAMIQ_SITE_TOKEN": self.site_token,
             "DYNAMIQ_DEV_URL": self.url,
             "TZ": "UTC",
