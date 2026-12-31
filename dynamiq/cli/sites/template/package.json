@@ -7,6 +7,7 @@
     "node": ">=26"
   },
   "scripts": {
+    "dev": "tsx watch --clear-screen=false --include \"server/**/*\" server/dev.ts",
     "build": "vite build && tsc -p tsconfig.server.json",
     "start": "node dist/server/index.js",
     "typecheck": "tsc -p tsconfig.server.json --noEmit && tsc -p tsconfig.web.json --noEmit"
@@ -25,6 +26,7 @@
     "@vitejs/plugin-react": "^6.4.0",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",
+    "tsx": "^4.23.16",
     "typescript": "^7.1.2",
     "vite": "^8.4.6"
   }

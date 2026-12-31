@@ -8,19 +8,29 @@
 //   declared, the visitor's identity is valid and there when a call uses the visitor's account, and
 //   the limit per minute holds.
 //
-// The edge also runs a schedule when `dynamiq site run-schedule --local` asks for it from inside the
-// container. It never does so by itself.
+// The edge also runs a schedule when `dynamiq site run-schedule --local` asks for it, with the key that
+// only the folder of the site holds. It never does so by itself.
 //
-// The configuration comes from /config/config.json, which the CLI writes and rewrites; it is read
-// again for every request.
+// The configuration comes from a file that the CLI writes and rewrites; it is read again for every
+// request. The defaults of the settings below are those of the container; without Docker the CLI sets
+// them all.
 import { createHash, generateKeyPairSync, randomUUID, sign, verify } from "node:crypto";
 import { readFileSync } from "node:fs";
 import http from "node:http";
 import { pipeline } from "node:stream";
 
-const CONFIG_FILE = "/config/config.json";
-const SAMPLES = "/project/samples";
-const SITE = { host: "site", port: 8080 };
+const {
+  EDGE_CONFIG: CONFIG_FILE = "/config/config.json",
+  EDGE_SAMPLES: SAMPLES = "/project/samples",
+  EDGE_SITE_HOST = "site",
+  EDGE_SITE_PORT = "8080",
+  EDGE_HOST,
+  EDGE_PORT = "8080",
+  EDGE_GATEWAY_HOST,
+  EDGE_GATEWAY_PORT = "8081",
+  EDGE_ENDS_WITH_CLI,
+} = process.env;
+const SITE = { host: EDGE_SITE_HOST, port: Number(EDGE_SITE_PORT) };
 const TOKEN_TYPE = "site-identity+jwt";
 const SCHEDULE_TOKEN_TYPE = "site-schedule+jwt";
 const TOKEN_TTL = 60;
@@ -122,11 +132,19 @@ function siteRequestHeaders(req, cfg) {
     .map((c) => c.trim())
     .filter((c) => isSiteCookie(c.split("=")[0]));
   if (cookies.length) headers.cookie = cookies.join("; ");
+  // What passes requests on to the edge may name itself here instead of the address in the browser.
+  const host = cfg.host ?? req.headers.host ?? "";
+  headers.host = host;
   headers["x-forwarded-for"] = req.socket.remoteAddress ?? "";
-  headers["x-forwarded-host"] = req.headers.host ?? "";
-  headers["x-forwarded-proto"] = "http";
+  headers["x-forwarded-host"] = host;
+  headers["x-forwarded-proto"] = protocol(cfg);
   headers["dynamiq-identity"] = signIdentity(cfg);
   return headers;
+}
+
+// protocol is the one the browser uses, which is HTTPS when something in front of the edge ends it.
+function protocol(cfg) {
+  return new URL(cfg.site_url).protocol.slice(0, -1);
 }
 
 function isSiteCookie(name) {
@@ -161,6 +179,8 @@ function siteResponseHeaders(raw) {
     console.log(`edge: dropped cookies ${dropped.join(", ")}: a site may set only cookies named __Host-...`);
   }
   const noReferrer = /(^|,)\s*no-referrer\s*(,|$)/i.test([].concat(raw["referrer-policy"] ?? []).join(","));
+  // Browsers otherwise guess how long an answer stays good, and show an old version of the site.
+  if (!raw["cache-control"] && !raw.expires) headers["cache-control"] = "no-cache";
   headers["content-security-policy"] = SITE_POLICY;
   headers["cross-origin-opener-policy"] = "same-origin";
   headers["cross-origin-resource-policy"] = "same-origin";
@@ -172,11 +192,12 @@ function siteResponseHeaders(raw) {
   return headers;
 }
 
-function edgePage(res, status, text) {
+function edgePage(res, status, text, headers = {}) {
   res.writeHead(status, {
     "content-type": "text/plain; charset=utf-8",
     "cache-control": "no-store",
     "content-security-policy": "default-src 'none'",
+    ...headers,
   });
   res.end(text + "\n");
 }
@@ -211,7 +232,7 @@ function runSchedule(res, name, cfg) {
       "user-agent": "Dynamiq",
       "content-length": "0",
       "x-forwarded-host": host,
-      "x-forwarded-proto": "http",
+      "x-forwarded-proto": protocol(cfg),
       "dynamiq-schedule": token,
     },
   }, (r) => {
@@ -226,10 +247,23 @@ function runSchedule(res, name, cfg) {
   request.end();
 }
 
-const edge = http.createServer((req, res) => {
+// answering ends a request whose handling fails with an error page, so that the edge goes on.
+function answering(handle) {
+  return (req, res) => {
+    try {
+      handle(req, res);
+    } catch (err) {
+      console.log(`edge: ${req.method} ${req.url} failed: ${err.message}`);
+      if (!res.headersSent) edgePage(res, 502, "The request could not be passed on.");
+      else res.destroy();
+    }
+  };
+}
+
+const edge = http.createServer(answering((req, res) => {
   const cfg = config();
   const schedule = /^\/_dynamiq\/schedules\/([^/?]+)$/.exec(req.url)?.[1];
-  if (schedule && req.method === "POST" && /^(::1|(::ffff:)?127\.)/.test(req.socket.remoteAddress ?? "")) {
+  if (schedule && req.method === "POST" && req.headers["dynamiq-run-key"] === cfg.run_key) {
     runSchedule(res, schedule, cfg);
     return;
   }
@@ -257,14 +291,23 @@ const edge = http.createServer((req, res) => {
     pipeline(r, res, () => upstream.destroy());
   });
   upstream.on("error", () => {
-    if (!res.headersSent) edgePage(res, 502, "The site is not answering. Its output above says why.");
-    else res.destroy();
+    if (res.headersSent) {
+      res.destroy();
+      return;
+    }
+    if (req.method !== "GET") {
+      edgePage(res, 502, "The site is not answering. Its output above says why.");
+      return;
+    }
+    // A site restarts when its code changes. An open page that loads right then would stay with this answer.
+    const text = "The site is not answering. This page tries again by itself. If it goes on, the site's output says why.";
+    edgePage(res, 502, text, { refresh: "1" });
   });
   res.on("close", () => {
     if (!res.writableFinished) upstream.destroy();
   });
   pipeline(req, upstream, () => {});
-});
+}));
 
 function writeHead(socket, status, message, headers) {
   let head = `HTTP/1.1 ${status} ${message}\r\n`;
@@ -276,6 +319,15 @@ function writeHead(socket, status, message, headers) {
 
 // A WebSocket handshake passes the same rules as any other request, both ways.
 edge.on("upgrade", (req, socket, head) => {
+  try {
+    upgrade(req, socket, head);
+  } catch (err) {
+    console.log(`edge: ${req.url} failed: ${err.message}`);
+    socket.destroy();
+  }
+});
+
+function upgrade(req, socket, head) {
   const headers = siteRequestHeaders(req, config());
   headers.connection = "Upgrade";
   headers.upgrade = req.headers.upgrade;
@@ -317,7 +369,7 @@ edge.on("upgrade", (req, socket, head) => {
   upstream.on("error", () => socket.destroy());
   socket.on("error", () => upstream.destroy());
   upstream.end();
-});
+}
 
 const STATUS = {
   limit_reached: 429,
@@ -477,6 +529,32 @@ const gateway = http.createServer((req, res) => {
   res.end(JSON.stringify({ error: { code: "not_found", message: "Not found." } }));
 });
 
-edge.listen(8080);
-gateway.listen(8081);
+// Without Docker, nothing else would end the edge and the site when the CLI is killed. The ports are
+// free at once for the next run, while the site has a moment to end by itself.
+if (EDGE_ENDS_WITH_CLI) {
+  process.stdin.resume().on("end", () => {
+    for (const server of [edge, gateway]) {
+      server.close();
+      server.closeAllConnections();
+    }
+    const group = config().site_group;
+    if (!group) process.exit();
+    const signal = (name) => {
+      try {
+        process.kill(-group, name);
+      } catch {
+        process.exit(); // The site has ended.
+      }
+    };
+    signal("SIGTERM");
+    setInterval(() => signal(0), 100);
+    setTimeout(() => {
+      signal("SIGKILL");
+      process.exit(); // On Linux the group stays for as long as nobody collects its ended processes.
+    }, 3000);
+  });
+}
+
+edge.listen(Number(EDGE_PORT), EDGE_HOST);
+gateway.listen(Number(EDGE_GATEWAY_PORT), EDGE_GATEWAY_HOST);
 console.log("edge: ready");

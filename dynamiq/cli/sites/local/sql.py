@@ -18,6 +18,19 @@ class Statement:
     def starts(self, *words: str) -> bool:
         return self.words[: len(words)] == list(words)
 
+    def makes_function(self) -> bool:
+        words = self.words[3:4] if self.starts("CREATE", "OR", "REPLACE") else self.words[1:2]
+        return self.starts("CREATE") and words in (["FUNCTION"], ["PROCEDURE"])
+
+    def reindexes_many(self) -> bool:
+        """Whether it is a REINDEX of more than a table or an index. Its options can come first."""
+        if not self.starts("REINDEX"):
+            return False
+        words = self.words[1:]
+        if words[:1] == ["("] and ")" in words:
+            words = words[words.index(")") + 1 :]
+        return words[:1] in (["SCHEMA"], ["DATABASE"], ["SYSTEM"])
+
 
 def problems(sql: str) -> list[tuple[int, str]]:
     """The line and the reason of every statement that cannot run in the shared transaction."""
@@ -34,7 +47,7 @@ def _refusal(s: Statement) -> str:
     if s.meta:
         return '"\\" commands work only in psql'
     if s.unclosed:
-        return "a quote or a comment is not closed"
+        return "a quote, a comment or the BEGIN of a function is not closed"
     if s.starts("BEGIN") or s.starts("START", "TRANSACTION"):
         return f"remove {w[0]}, Dynamiq starts the transaction"
     if any(s.starts(*x) for x in (("COMMIT",), ("END",), ("ROLLBACK",), ("ABORT",), ("PREPARE", "TRANSACTION"))):
@@ -55,11 +68,9 @@ def _refusal(s: Statement) -> str:
         ("CREATE", "TABLESPACE"),
         ("DROP", "TABLESPACE"),
         ("ALTER", "SYSTEM"),
-        ("REINDEX", "DATABASE"),
-        ("REINDEX", "SYSTEM"),
         ("DISCARD", "ALL"),
     )
-    if any(s.starts(*x) for x in outside):
+    if any(s.starts(*x) for x in outside) or s.reindexes_many():
         return f"{w[0]} cannot run in a transaction"
     if s.starts("COPY") and "STDIN" in w:
         return "use INSERT, as COPY ... FROM STDIN needs psql"
@@ -86,9 +97,12 @@ class _Lexer:
         self.current = Statement()
         self.started = False
         self.parens = 0
-        # How many END are missing in a function body of the form BEGIN ATOMIC ... END, whose
-        # semicolons do not end the statement.
-        self.body = 0
+        # Whether this is a function body of the form BEGIN ATOMIC ... END, whose semicolons do not
+        # end the statement.
+        self.in_body = False
+        # The word before the current one, or ";" where a statement of a function body starts. It is
+        # empty after anything else.
+        self.previous = ""
 
     def run(self) -> list[Statement]:
         sql = self.sql
@@ -97,7 +111,7 @@ class _Lexer:
             if c in " \t\r\n\f\v":
                 self.skip(1)
             elif sql.startswith("--", self.pos):
-                self.skip_line(keep_newline=False)
+                self.skip_comment_line()
             elif sql.startswith("/*", self.pos):
                 self.comment()
             elif c in "'\"":
@@ -110,50 +124,58 @@ class _Lexer:
                 self.dollar()
             elif c == ";":
                 self.skip(1)
-                if self.parens == 0 and self.body == 0:
+                self.previous = ";" if self.in_body and self.parens == 0 else ""
+                if self.parens == 0 and not self.in_body:
                     self.end()
             elif c == "\\":
                 self.start()
                 self.current.meta = True
-                self.skip_line(keep_newline=True)
+                self.skip_line()
                 self.end()
             elif _word_start(c):
                 self.word()
             else:
                 self.sign(c)
+        self.current.unclosed = self.current.unclosed or self.in_body
         self.end()
         return self.statements
 
     def sign(self, c: str) -> None:
         self.start()
         if c in "([":
+            if c == "(" and self.current.starts("REINDEX"):
+                self.add(c)
             self.parens += 1
         elif c in ")]":
             self.parens = max(0, self.parens - 1)
+            if c == ")" and self.current.starts("REINDEX"):
+                self.add(c)
         elif c == ",":
             self.add(",")
         self.skip(1)
 
     def word(self) -> None:
+        previous = self.previous
         self.start()
         n = 1
         while self.pos + n < len(self.sql) and _word_part(self.sql[self.pos + n]):
             n += 1
         word = self.sql[self.pos : self.pos + n].upper()
         self.skip(n)
-        if self.body > 0:
-            if word == "CASE":
-                self.body += 1
-            elif word == "END":
-                self.body -= 1
+        self.previous = word
+        if self.in_body:
+            # Anywhere else END closes a CASE or is a name.
+            if word == "END" and previous == ";":
+                self.in_body = False
             return
         self.add(word)
-        if word == "ATOMIC" and self.current.starts("CREATE") and self.parens == 0:
-            self.body = 1
+        # BEGIN alone can be a name.
+        if word == "ATOMIC" and previous == "BEGIN" and self.parens == 0 and self.current.makes_function():
+            self.in_body, self.previous = True, ";"
 
     def add(self, word: str) -> None:
-        # What a WITH does stands in its parentheses, so there they count too.
-        if self.parens == 0 or self.current.starts("WITH"):
+        # What a WITH does and the options of a REINDEX stand in parentheses, so there they count too.
+        if self.parens == 0 or self.current.starts("WITH") or self.current.starts("REINDEX"):
             self.current.words.append(word)
 
     def comment(self) -> None:
@@ -188,12 +210,14 @@ class _Lexer:
             i += 1
         self.unclosed()
 
-    def skip_line(self, keep_newline: bool) -> None:
+    def skip_line(self) -> None:
         i = self.sql.find("\n", self.pos)
-        if i < 0:
-            self.skip(len(self.sql) - self.pos)
-        else:
-            self.skip(i - self.pos + (0 if keep_newline else 1))
+        self.skip((len(self.sql) if i < 0 else i) - self.pos)
+
+    def skip_comment_line(self) -> None:
+        """Skips a comment that a carriage return ends too."""
+        while self.pos < len(self.sql) and self.sql[self.pos] not in "\r\n":
+            self.pos += 1
 
     def dollar(self) -> None:
         """Skips a string between two of the same $tag$, or a parameter such as $1."""
@@ -218,6 +242,7 @@ class _Lexer:
         self.skip(len(self.sql) - self.pos)
 
     def start(self) -> None:
+        self.previous = ""
         if not self.started:
             self.started = True
             self.current.line = self.line

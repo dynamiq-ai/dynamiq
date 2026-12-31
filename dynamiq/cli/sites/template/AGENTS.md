@@ -15,6 +15,16 @@ Run them in this order. Each exits with a non-zero code when it fails. `push`, `
    It needs Docker. Calls to connected services are answered from `samples/CONNECTOR/TOOL.json`,
    which holds `{"content": ..., "structured_content": ...}`: add one for every tool the site
    calls. `--fail CONNECTOR/TOOL=CODE` makes a tool fail, to try how the site shows a refusal.
+
+   Where there is no Docker, `dynamiq site dev --no-docker` runs the `dev` script of `package.json`
+   instead. A change to a page shows at once, and one to the server within a second. A mistake is
+   printed, and the site is back once you mended it. It needs `npm install`, `psql` and, when the site
+   has a database, the address of an empty Postgres 18 database for this site alone, in `--database` or
+   `DYNAMIQ_SITE_DEV_DATABASE`. Its login must be able to make others, as `postgres` can.
+
+   Write a new SQL file in one go: it runs as soon as it is saved, and a change after that needs a start
+   with `--reset`. This way doesn't show whether the `Dockerfile` builds or whether the site needs more
+   than it gets live, such as the internet or a folder to write to. A push checks the build.
 2. `dynamiq site push` uploads the code as a new version and waits for its checks and build. When it
    fails, it prints why and the end of the build log: fix that and push again.
 3. `dynamiq site publish` puts the version that this folder pushed or pulled last live. `--version N`

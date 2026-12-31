@@ -4,6 +4,8 @@ Three containers share a Docker network with no way out to the internet: the sit
 own Dockerfile out of the files a push would upload; Postgres 18, when the manifest has a
 database; and edge.mjs, which stands in for Dynamiq's edge and for the gateway to connected
 services. Only the edge is reachable, on localhost.
+
+plain.py runs the same without Docker, for places that have none.
 """
 
 import hashlib
@@ -15,17 +17,21 @@ import shutil
 import subprocess  # nosec B404
 import tempfile
 import time
+from contextlib import suppress
 from dataclasses import dataclass, field
+from email.utils import parseaddr
 from importlib import resources
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote
 
+import requests
 import yaml
 
 from dynamiq.cli.sites.link import MANIFEST_FILE
 from dynamiq.cli.sites.local import sql
 from dynamiq.cli.sites.source import list_files, pack
+from dynamiq.cli.sites.state import LOCAL_FOLDER, local_folder
 
 POSTGRES_IMAGE = "postgres:18"
 EDGE_IMAGE = "node:26-alpine"
@@ -40,12 +46,20 @@ SITE_PORT = 8080
 # Longer than the edge waits for the site.
 RUN_TIMEOUT_SECONDS = 330
 
+# Where a run says how `run-schedule --local` reaches it, for as long as it goes on.
+RUN_FILE = "dev.json"
+COPY_FILE = "copy-id"
+
 AUDIENCE = "local"
 DATABASE = "site"
 OWNER_PASSWORD = "owner"  # nosec B105 - the database is reachable only on the run's own network
 SITE_LOGIN = "site"
 SITE_PASSWORD = "site"  # nosec B105
 
+_HEALTH_PATH = re.compile(r"/(?!/)[^?#\s\\]*")
+_OCTAL = re.compile(r"[-+]?0[0-7]+")
+_PREFIXED = re.compile(r"[-+]?0([xX][0-9a-fA-F]+|[oO][0-7]+|[bB][01]+)")
+_DECIMAL = re.compile(r"[-+]?(\.[0-9]+|[0-9]+(\.[0-9]*)?)([eE][-+]?[0-9]+)?")
 _MIGRATION_NAME = re.compile(r"^([0-9]{1,20})[_-][A-Za-z0-9._-]{1,150}\.sql$")
 
 
@@ -81,14 +95,28 @@ class Manifest:
 
 
 class _ManifestLoader(yaml.SafeLoader):
-    """Reads "off", "yes" and the like as text, which is what they are to the server. YAML 1.1 has
-    them as booleans."""
+    """Reads "off", "2026-12-29" and the like as text, as the server does where it expects text. YAML
+    would make a boolean and a date of them."""
 
 
 _ManifestLoader.yaml_implicit_resolvers = {
-    first: [(tag, pattern) for tag, pattern in resolvers if tag != "tag:yaml.org,2002:bool"]
+    first: [(tag, pattern) for tag, pattern in resolvers if tag.rpartition(":")[2] in ("null", "merge")]
     for first, resolvers in yaml.SafeLoader.yaml_implicit_resolvers.items()
 }
+
+
+class _Quoted(str):
+    """A text in quotes, which the server takes for no number."""
+
+
+def _construct_text(loader: _ManifestLoader, node: yaml.ScalarNode) -> str:
+    text = loader.construct_scalar(node)
+    return _Quoted(text) if node.style else text
+
+
+_ManifestLoader.add_constructor("tag:yaml.org,2002:str", _construct_text)
+for _tag in ("int", "float"):  # "!!int 30" is as good as 30.
+    _ManifestLoader.add_constructor(f"tag:yaml.org,2002:{_tag}", yaml.SafeLoader.construct_scalar)
 
 
 def read_manifest(root: Path) -> Manifest:
@@ -97,7 +125,7 @@ def read_manifest(root: Path) -> Manifest:
     try:
         text = (root / MANIFEST_FILE).read_text(encoding="utf-8")
         data = yaml.load(text, Loader=_ManifestLoader) or {}  # nosec B506 - it is a SafeLoader
-    except (OSError, UnicodeDecodeError, yaml.YAMLError) as exc:
+    except (OSError, ValueError, yaml.YAMLError) as exc:
         raise DevError(f"Could not read {MANIFEST_FILE}: {exc}") from exc
     try:
         health = (data.get("runtime") or {}).get("health")
@@ -105,23 +133,66 @@ def read_manifest(root: Path) -> Manifest:
         migrations = database.get("migrations") if isinstance(database, dict) else None
         connectors = {}
         for connector in data.get("connectors") or []:
-            tools = {t["name"]: int(t.get("max_per_minute", 0)) for t in connector.get("tools") or []}
-            connectors[connector["name"]] = {
-                "slug": connector.get("connector_slug"),
+            tools = {_text(t["name"]): _number(t.get("max_per_minute")) for t in connector.get("tools") or []}
+            connectors[_text(connector["name"])] = {
+                "slug": _text(connector.get("connector_slug") or ""),
                 "account_owner": connector.get("account_owner") or "site",
                 "tools": tools,
             }
-        schedules = [schedule["name"] for schedule in data.get("schedules") or []]
+        schedules = [_text(schedule["name"]) for schedule in data.get("schedules") or []]
     except (AttributeError, KeyError, TypeError, ValueError) as exc:
         raise DevError(f"{MANIFEST_FILE} is not valid: {exc!r}. A push shows what is wrong in it.") from exc
     for name, connector in connectors.items():
         if connector["account_owner"] not in ("site", "visitor"):
             raise DevError(f'"account_owner" of the connector "{name}" in {MANIFEST_FILE} must be "site" or "visitor".')
-    if not isinstance(health, str) or not health.startswith("/"):
+    if not isinstance(health, str) or not _HEALTH_PATH.fullmatch(health):
         raise DevError(f'{MANIFEST_FILE} needs "runtime.health", a path such as "/healthz".')
     if migrations is not None and not isinstance(migrations, str):
         raise DevError(f'"database.migrations" in {MANIFEST_FILE} must be the name of a folder.')
     return Manifest(health=health, migrations=migrations, connectors=connectors, schedules=schedules)
+
+
+def _text(value: Any) -> str:
+    if not isinstance(value, str):
+        raise TypeError(f"{value!r} is not text")
+    return value
+
+
+def _number(value: Any) -> int:
+    """A number as the server reads it, for which both 010 and 08 are 8, and both 3e1 and 30.7 are 30."""
+    if value is None:
+        return 0
+    text = _text(value)
+    if isinstance(text, _Quoted):
+        raise TypeError(f"{value!r} is text and not a number")
+    digits = text if text.startswith(("_", ".")) else text.replace("_", "")
+    if _OCTAL.fullmatch(digits):
+        number = int(digits, 8)
+    elif _PREFIXED.fullmatch(digits):
+        number = int(digits, 0)
+    elif _DECIMAL.fullmatch(digits):
+        number = int(digits) if digits.lstrip("+-").isdigit() else float(digits)
+    else:
+        raise TypeError(f"{value!r} is not a number")
+    if not -(2**63) <= number < 2**63:
+        raise TypeError(f"{value!r} is too large")
+    return int(number)
+
+
+def copy_id(root: Path) -> str:
+    """Tells this copy of the code from every other one, also from the next in the same folder."""
+    if known := known_copy_id(root):
+        return known
+    made = secrets.token_hex(16)
+    (local_folder(root) / COPY_FILE).write_text(made + "\n", encoding="utf-8")
+    return made
+
+
+def known_copy_id(root: Path) -> str | None:
+    """The ID that `copy_id` gave the code in the folder, or None when it gave none."""
+    with suppress(FileNotFoundError, NotADirectoryError):
+        return (root / LOCAL_FOLDER / COPY_FILE).read_text(encoding="utf-8").strip() or None
+    return None
 
 
 def plan_migrations(root: Path, folder: str, applied: dict[str, str]) -> list[Migration]:
@@ -157,13 +228,18 @@ def plan_migrations(root: Path, folder: str, applied: dict[str, str]) -> list[Mi
         if number in numbers:
             raise DevError(f'"{numbers[number]}" and "{name}" have the same number.')
         numbers[number] = name
-        content = path.read_bytes()
+        try:
+            content = path.read_bytes()
+        except OSError as exc:
+            raise DevError(f'Could not read "{name}": {exc.strerror}.') from exc
         try:
             text = content.decode("utf-8")
         except UnicodeDecodeError:
             text = None
         if text is None or "\0" in text:
             raise DevError(f'"{name}" is not UTF-8 text.')
+        if text.startswith("\ufeff"):
+            raise DevError(f'Save "{name}" as UTF-8 without a byte order mark, which Postgres takes for SQL.')
         problems += [f"{name}, line {line}: {reason}" for line, reason in sql.problems(text)]
         files.append(Migration(name=name, checksum=hashlib.sha256(content).hexdigest()))
     if problems:
@@ -190,51 +266,65 @@ def plan_migrations(root: Path, folder: str, applied: dict[str, str]) -> list[Mi
     return pending
 
 
-def migration_script(folder_in_container: str, pending: list[Migration]) -> str:
-    """The psql script that runs the files in one transaction and records them, as a publish does.
-    Names are safe to quote as they match the pattern of file names."""
+def migration_script(
+    folder: str, pending: list[Migration], login: str = SITE_LOGIN, password: str = SITE_PASSWORD, first: str = ""
+) -> str:
+    """The psql script that runs the files in one transaction and records them, as a publish does,
+    and gives the site's login its rights. `first` is SQL to run before them in the same transaction.
+    Names are safe to quote as they match the pattern of file names; the folder, the login and the
+    password must be safe as they are."""
     lines = [
         "\\set ON_ERROR_STOP on",
         "SET client_min_messages = warning;",
         "BEGIN;",
+        first,
         "CREATE SCHEMA IF NOT EXISTS dynamiq;",
         "CREATE TABLE IF NOT EXISTS dynamiq.migration "
         "(name text PRIMARY KEY, checksum text NOT NULL, applied_at timestamptz NOT NULL);",
     ]
     for m in pending:
-        lines.append(f"\\i {folder_in_container}/{m.name}")
+        lines.append(f"\\i {folder}/{m.name}")
         lines.append(f"INSERT INTO dynamiq.migration VALUES ('{m.name}', '{m.checksum}', now());")  # nosec B608
-    lines.append(RIGHTS_SQL)
+    lines.append(_rights_sql(login, password))
     lines.append("COMMIT;")
     return "\n".join(lines) + "\n"
 
 
-# The site's login, SITE_LOGIN, may read and write rows of every table but not change tables, as
-# live.
-RIGHTS_SQL = """
+def _rights_sql(login: str, password: str) -> str:
+    """Lets the site's login read and write rows of every table but not change tables, as live."""
+    return f"""
 DO $$
 DECLARE s text;
 BEGIN
-  IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = 'site') THEN
-    CREATE ROLE site LOGIN PASSWORD 'site';
+  IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = '{login}') THEN
+    CREATE ROLE {login} LOGIN;
   END IF;
-  EXECUTE 'REVOKE ALL ON SCHEMA dynamiq FROM PUBLIC, site';
+  ALTER ROLE {login} PASSWORD '{password}';
+  EXECUTE 'REVOKE ALL ON SCHEMA dynamiq FROM PUBLIC, {login}';
   EXECUTE 'REVOKE CREATE ON SCHEMA public FROM PUBLIC';
   FOR s IN SELECT nspname FROM pg_namespace
     WHERE nspname NOT IN ('dynamiq', 'information_schema') AND nspname NOT LIKE 'pg\\_%'
   LOOP
-    EXECUTE format('GRANT USAGE ON SCHEMA %I TO site', s);
-    EXECUTE format('GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA %I TO site', s);
-    EXECUTE format('GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA %I TO site', s);
+    EXECUTE format('GRANT USAGE ON SCHEMA %I TO {login}', s);
+    EXECUTE format('GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA %I TO {login}', s);
+    EXECUTE format('GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA %I TO {login}', s);
   END LOOP;
 END $$;
-"""
+"""  # nosec B608
 
 
 def default_visitor() -> Visitor:
     """The builder, as git knows them, or a stand-in."""
     email = _git_config("user.email") or "builder@example.com"
     return Visitor(email=email, name=_git_config("user.name") or email.split("@")[0])
+
+
+def parse_visitor(value: str) -> Visitor:
+    """The visitor given as an address, or as "Name <address>"."""
+    name, email = parseaddr(value)
+    if "@" not in email:
+        raise DevError(f'--as takes an email address, such as "Ada Lovelace <ada@example.com>", not "{value}".')
+    return Visitor(email=email, name=name or email.split("@")[0])
 
 
 def _git_config(key: str) -> str:
@@ -278,29 +368,34 @@ class Docker:
 
 
 @dataclass
-class Run:
-    """One `dynamiq site dev`: the names of its containers and what they share."""
+class BaseRun:
+    """One `dynamiq site dev`, with Docker or without: its lock, and what it tells the edge."""
 
     root: Path
     port: int
     visitor: Visitor
     failures: dict[str, str]
-    docker: Docker = field(default_factory=Docker)
     site_token: str = field(default_factory=lambda: secrets.token_urlsafe(24))
+    run_key: str = field(default_factory=lambda: secrets.token_urlsafe(24))
 
     def __post_init__(self) -> None:
-        prefix = container_prefix(self.root)
-        self.prefix = prefix
-        self.internal = prefix + "-internal"
-        self.public = prefix + "-public"
-        self.db = prefix + "-db"
-        self.volume = prefix + "-db"
-        self.site = prefix + "-site"
-        self.edge = prefix + "-edge"
-        self.image = prefix + "-site"
+        self.manifest = self.first_manifest()
+        self.prefix = container_prefix(self.root)
         self.config_dir = Path(tempfile.mkdtemp(prefix="dynamiq-site-dev-"))
-        self.manifest = read_manifest(self.root)
         self._lock: Any = None
+
+    def first_manifest(self) -> Manifest:
+        return read_manifest(self.root)
+
+    @property
+    def url(self) -> str:
+        """The address a browser opens the site at."""
+        return f"http://localhost:{self.port}"
+
+    @property
+    def edge_url(self) -> str:
+        """The address the edge answers at on this computer."""
+        return f"http://127.0.0.1:{self.port}"
 
     def lock(self) -> None:
         """Makes sure no other run uses this folder, whose containers it would replace. Raises
@@ -324,6 +419,53 @@ class Run:
             shutil.rmtree(self.config_dir, ignore_errors=True)
             raise DevError(f"dynamiq site dev already runs for {self.root}. Stop it first, or use that one.") from exc
         self._lock = handle
+
+    def write_config(self) -> None:
+        """Tells the edge how the site runs, which it reads for every request."""
+        path = self.config_dir / "config.json"
+        temporary = path.with_suffix(".tmp")
+        temporary.write_text(json.dumps(self.edge_config()), encoding="utf-8")
+        temporary.replace(path)
+
+    def edge_config(self) -> dict[str, Any]:
+        return {
+            "visitor": self.visitor.__dict__,
+            "audience": AUDIENCE,
+            "site_token": self.site_token,
+            "run_key": self.run_key,
+            "health": self.manifest.health,
+            "connectors": self.manifest.connectors,
+            "schedules": self.manifest.schedules,
+            "failures": self.failures,
+            "site_url": self.url,
+        }
+
+    def announce(self) -> None:
+        """Lets `run-schedule --local` find this run."""
+        path = local_folder(self.root) / RUN_FILE
+        path.write_text(json.dumps({"url": self.edge_url, "run_key": self.run_key}) + "\n", encoding="utf-8")
+
+    def clean_up(self) -> None:
+        (self.root / LOCAL_FOLDER / RUN_FILE).unlink(missing_ok=True)
+        shutil.rmtree(self.config_dir, ignore_errors=True)
+
+
+@dataclass
+class Run(BaseRun):
+    """A run in Docker: the names of its containers and what they share."""
+
+    docker: Docker = field(default_factory=Docker)
+
+    def __post_init__(self) -> None:
+        super().__post_init__()
+        prefix = self.prefix
+        self.internal = prefix + "-internal"
+        self.public = prefix + "-public"
+        self.db = prefix + "-db"
+        self.volume = prefix + "-db"
+        self.site = prefix + "-site"
+        self.edge = prefix + "-edge"
+        self.image = prefix + "-site"
 
     def reset(self) -> None:
         self.docker.run("rm", "-f", self.db, check=False)
@@ -350,22 +492,6 @@ class Run:
         self.write_config()
         self.start_site()
         return ran
-
-    def write_config(self) -> None:
-        config = {
-            "visitor": self.visitor.__dict__,
-            "audience": AUDIENCE,
-            "site_token": self.site_token,
-            "health": self.manifest.health,
-            "connectors": self.manifest.connectors,
-            "schedules": self.manifest.schedules,
-            "failures": self.failures,
-            "site_url": f"http://localhost:{self.port}",
-        }
-        path = self.config_dir / "config.json"
-        temporary = path.with_suffix(".tmp")
-        temporary.write_text(json.dumps(config), encoding="utf-8")
-        temporary.replace(path)
 
     def start_database(self) -> None:
         self.docker.run(
@@ -441,6 +567,7 @@ class Run:
             EDGE_IMAGE, "node", "/edge/edge.mjs",
         )  # fmt: skip
         self.docker.run("network", "connect", "--alias", "dynamiq", self.internal, self.edge)
+        self.announce()
 
     def build(self) -> None:
         """Builds the site's image from exactly what a push would upload."""
@@ -484,6 +611,11 @@ class Run:
         )
         return out.strip().startswith("2")
 
+    def output(self, name: str) -> subprocess.Popen:
+        """Prints what a container writes, from its start: a site that fails at once has written
+        already."""
+        return self.docker.stream("logs", "-f", name)
+
     def running(self, name: str) -> bool:
         return self.docker.run("inspect", "-f", "{{.State.Running}}", name, check=False).strip() == "true"
 
@@ -493,7 +625,7 @@ class Run:
         for network in (self.internal, self.public):
             self.docker.run("network", "rm", network, check=False)
         if not keep_config:
-            shutil.rmtree(self.config_dir, ignore_errors=True)
+            self.clean_up()
 
 
 def container_prefix(root: Path) -> str:
@@ -501,18 +633,23 @@ def container_prefix(root: Path) -> str:
     return "dynamiq-dev-" + hashlib.sha256(str(root.resolve()).encode()).hexdigest()[:10]
 
 
-def run_schedule(root: Path, name: str, docker: Docker | None = None) -> str | None:
+def run_schedule(root: Path, name: str) -> str | None:
     """Runs a schedule on the site that `dynamiq site dev` runs from this folder, and returns why it
     failed, or None. Raises DevError when no site runs."""
-    docker = docker or Docker()
-    edge = container_prefix(root) + "-edge"
-    if docker.run("inspect", "-f", "{{.State.Running}}", edge, check=False).strip() != "true":
-        raise DevError(f"No site runs from {root}. Start it with `dynamiq site dev` and try again.")
-    out = docker.run(
-        "exec", edge, "wget", "-q", "-O", "-", "-T", str(RUN_TIMEOUT_SECONDS), "--post-data", "",
-        f"http://127.0.0.1:8080/_dynamiq/schedules/{quote(name, safe='')}",
-    )  # fmt: skip
-    return json.loads(out)["error"]
+    try:
+        run = json.loads((root / LOCAL_FOLDER / RUN_FILE).read_text(encoding="utf-8"))
+        url = f"{run['url']}/_dynamiq/schedules/{quote(name, safe='')}"
+        response = ask_edge("POST", url, RUN_TIMEOUT_SECONDS, headers={"Dynamiq-Run-Key": run["run_key"]})
+        return response.json()["error"]
+    # A run that was killed leaves its file behind, and something else may answer at its address.
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        raise DevError(f"No site runs from {root}. Start it with `dynamiq site dev` and try again.") from exc
+
+
+def ask_edge(method: str, url: str, timeout: float, headers: dict[str, str] | None = None) -> requests.Response:
+    with requests.Session() as session:
+        session.trust_env = False  # No proxy: the edge is on this computer.
+        return session.request(method, url, headers=headers, timeout=timeout)
 
 
 def host_user() -> str:

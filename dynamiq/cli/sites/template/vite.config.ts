@@ -7,5 +7,7 @@ export default defineConfig({
   build: {
     outDir: "../dist/web",
     emptyOutDir: true,
+    // Browsers keep these files for good, see server/index.ts.
+    assetsDir: "built",
   },
 });

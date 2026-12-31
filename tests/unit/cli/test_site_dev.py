@@ -1,5 +1,8 @@
 import hashlib
+import json
+import threading
 import time
+from http.server import BaseHTTPRequestHandler, HTTPServer
 
 import pytest
 
@@ -70,6 +73,78 @@ def test_read_manifest_keeps_names_that_yaml_has_another_meaning_for(tmp_path):
     assert local.read_manifest(tmp_path).schedules == ["off", "true"]
 
 
+@pytest.mark.parametrize("name", ["2026-12-29", "007", "1e3", ".inf"])
+def test_read_manifest_takes_every_name_as_it_is_written(tmp_path, name):
+    manifest(
+        tmp_path,
+        f"connectors:\n  - name: {name}\n    connector_slug: {name}\n    tools:\n"
+        f"      - name: {name}\n        max_per_minute: 30\n"
+        f"schedules:\n  - name: {name}\n    cron: 0 8 * * *\n",
+    )
+
+    m = local.read_manifest(tmp_path)
+
+    assert m.schedules == [name]
+    assert m.connectors == {name: {"slug": name, "account_owner": "site", "tools": {name: 30}}}
+
+
+@pytest.mark.parametrize(
+    ("limit", "want"),
+    [
+        ("30", 30),
+        ("+5", 5),
+        ("-5", -5),
+        ("010", 8),
+        ("08", 8),
+        ("019", 19),
+        ("0_8", 8),
+        ("0O10", 8),
+        ("-0o7", -7),
+        ("0x1F", 31),
+        ("0b11", 3),
+        ("1_000", 1000),
+        ("1_", 1),
+        ("30.7", 30),
+        ("3.", 3),
+        (".5", 0),
+        ("1_0.5", 10),
+        ("3e1", 30),
+        ("1e-1", 0),
+        ("1e18", 10**18),
+        ("9223372036854775807", 2**63 - 1),
+        ("null", 0),
+        ("~", 0),
+        ("", 0),
+        ("!!int 30", 30),
+        ("!!float 30.7", 30),
+    ],
+)
+def test_read_manifest_reads_numbers_as_the_server_does(tmp_path, limit, want):
+    manifest(tmp_path, f"connectors:\n  - name: a\n    tools:\n      - name: b\n        max_per_minute: {limit}\n")
+
+    assert local.read_manifest(tmp_path).connectors["a"]["tools"] == {"b": want}
+
+
+@pytest.mark.parametrize(
+    "limit",
+    ["many", "on", "true", "_1", ".5_", "0o9", "0x", "1:30", "3 0", "2026-12-29", ".inf", ".nan", "1e400", "1e19", "١"]
+    + [str(2**63), "'30'", '"30"', '""', "[]", "{}"],
+)
+def test_read_manifest_refuses_a_number_that_the_server_refuses(tmp_path, limit):
+    manifest(tmp_path, f"connectors:\n  - name: a\n    tools:\n      - name: b\n        max_per_minute: {limit}\n")
+
+    with pytest.raises(DevError, match="dynamiq.site.yaml is not valid"):
+        local.read_manifest(tmp_path)
+
+
+@pytest.mark.parametrize("name", ["!!timestamp 2026-12-29", "!!timestamp 2026-13-45", "!!set {a}", "[a]", "null"])
+def test_read_manifest_refuses_a_name_that_is_not_text(tmp_path, name):
+    manifest(tmp_path, f"schedules:\n  - name: {name}\n    cron: 0 8 * * *\n")
+
+    with pytest.raises(DevError, match="dynamiq.site.yaml"):
+        local.read_manifest(tmp_path)
+
+
 def test_read_manifest_with_empty_lists(tmp_path):
     manifest(tmp_path, "connectors: null\nschedules: ~\n")
 
@@ -109,8 +184,31 @@ def test_plan_runs_new_files_in_order(tmp_path):
         ({"0001_a.sql": "BEGIN;\nSELECT 1;"}, {}, "0001_a.sql, line 1: remove BEGIN"),
         ({"0001_a.sql": "SELECT 1;\ncommit;"}, {}, "line 2: remove COMMIT"),
         ({"0001_a.sql": "CREATE INDEX CONCURRENTLY i ON t (a);"}, {}, "remove CONCURRENTLY"),
+        ({"0001_a.sql": "REINDEX (VERBOSE, CONCURRENTLY) INDEX i;"}, {}, "remove CONCURRENTLY"),
+        ({"0001_a.sql": "REINDEX SCHEMA public;"}, {}, "REINDEX cannot run in a transaction"),
+        ({"0001_a.sql": "REINDEX (VERBOSE) DATABASE;"}, {}, "REINDEX cannot run in a transaction"),
         ({"0001_a.sql": "\\i other.sql"}, {}, "work only in psql"),
         ({"0001_a.sql": "SELECT 'x;"}, {}, "not closed"),
+        ({"0001_a.sql": "CREATE PROCEDURE p() BEGIN ATOMIC SELECT 1; COMMIT;"}, {}, "not closed"),
+        (
+            {"0001_a.sql": "CREATE FUNCTION f() RETURNS int BEGIN ATOMIC SELECT 1 AS case; END;\nCOMMIT;"},
+            {},
+            "line 2: remove COMMIT",
+        ),
+        (
+            {"0001_a.sql": "CREATE PROCEDURE p() BEGIN ATOMIC SELECT CASE WHEN true THEN 1_000. END; END;\nCOMMIT;"},
+            {},
+            "line 2: remove COMMIT",
+        ),
+        (
+            {"0001_a.sql": "CREATE FUNCTION begin.atomic() RETURNS int LANGUAGE sql AS 'select 1';\nCOMMIT;"},
+            {},
+            "line 2: remove COMMIT",
+        ),
+        ({"0001_a.sql": "-- a\rCOMMIT;"}, {}, "remove COMMIT"),
+        ({"0001_a.sql": "CREATE TABLE atomic (i int);\nCOMMIT;"}, {}, "line 2: remove COMMIT"),
+        ({"0001_a.sql": "CREATE OR REPLACE VIEW begin AS SELECT 1;\nEND;"}, {}, "line 2: remove END"),
+        ({"0001_a.sql": "\ufeffCOMMIT;"}, {}, "without a byte order mark"),
         ({"0001_a.sql": "x", "02_b.sql": "y"}, {}, "as many digits"),
         ({"0001_a.sql": "x", "0001_b.sql": "y"}, {}, "have the same number"),
         ({"0002_a.down.sql": "x"}, {}, "never undone"),
@@ -132,6 +230,13 @@ def test_plan_refuses_what_a_publish_refuses(tmp_path, files, applied, message):
         "CREATE FUNCTION f() RETURNS int AS $$ BEGIN RETURN 1; END $$ LANGUAGE plpgsql;",
         "CREATE FUNCTION f() RETURNS int AS $body$\nBEGIN\n  COMMIT;\nEND\n$body$ LANGUAGE plpgsql;",
         "CREATE FUNCTION f() RETURNS int LANGUAGE sql BEGIN ATOMIC SELECT 1; SELECT CASE WHEN true THEN 1 END; END;",
+        "CREATE FUNCTION f() RETURNS int BEGIN ATOMIC SELECT begin FROM a; END; SELECT 1;",
+        "CREATE FUNCTION f() RETURNS int BEGIN /* x */ ATOMIC SELECT a.case AS end, 1 end FROM a; SELECT 2; END;",
+        "CREATE PROCEDURE p() BEGIN ATOMIC SELECT CASE WHEN true THEN 1. END; END; SELECT 1;",
+        "CREATE PROCEDURE p() BEGIN ATOMIC SELECT 1; -- a\rEND;",
+        "CREATE PROCEDURE p() BEGIN ATOMIC END; SELECT 1;",
+        "CREATE FUNCTION begin() RETURNS int LANGUAGE sql AS 'select 1';",
+        "REINDEX (VERBOSE) INDEX i; REINDEX TABLE system;",
         "DO $$ BEGIN PERFORM 1; END $$;",
         "INSERT INTO t VALUES ('BEGIN; COMMIT;'); -- COMMIT;\n/* BEGIN; /* nested */ COMMIT; */ SELECT 1;",
         "SELECT E'it\\'s; BEGIN';",
@@ -142,6 +247,25 @@ def test_plan_allows_transaction_words_that_start_no_statement(tmp_path, sql):
     (tmp_path / "migrations" / "0001_a.sql").write_text(sql)
 
     assert [m.name for m in plan_migrations(tmp_path, "migrations", {})] == ["0001_a.sql"]
+
+
+def test_plan_names_a_file_that_cannot_be_read(tmp_path):
+    manifest(tmp_path)
+    (tmp_path / "migrations" / "0001_a.sql").mkdir()
+
+    with pytest.raises(DevError, match='Could not read "0001_a.sql"'):
+        plan_migrations(tmp_path, "migrations", {})
+
+
+@pytest.mark.parametrize("health", ["up", "//up", "/up page", "/up?a", "/"])
+def test_read_manifest_takes_the_health_pages_that_a_push_takes(tmp_path, health):
+    (tmp_path / "dynamiq.site.yaml").write_text(f"version: 1\nruntime:\n  health: {health}\n")
+
+    if health == "/":
+        assert local.read_manifest(tmp_path).health == "/"
+        return
+    with pytest.raises(DevError, match="runtime.health"):
+        local.read_manifest(tmp_path)
 
 
 def test_plan_refuses_files_in_folders(tmp_path):
@@ -158,8 +282,6 @@ def test_plan_refuses_files_in_folders(tmp_path):
     [
         "- a\n",
         "version: 1\nruntime: up\n",
-        "version: 1\nruntime:\n  health: /up\nconnectors:\n  - name: crm\n    tools:\n      - name: a\n"
-        "        max_per_minute: many\n",
         "version: 1\nruntime:\n  health: /up\nconnectors:\n  - tools: []\n",
         "version: 1\nruntime:\n  health: /up\ndatabase:\n  migrations: [a]\n",
         "version: 1\nruntime:\n  health: /up\nschedules:\n  - cron: 0 8 * * *\n",
@@ -279,26 +401,81 @@ def test_only_the_edge_is_published_and_only_on_localhost(tmp_path):
     run.stop()
 
 
-class EdgeDocker(FakeDocker):
-    def __init__(self, running, answer=""):
-        super().__init__()
-        self.answers = {"inspect": "true\n" if running else "", "exec": answer}
+class Edge(BaseHTTPRequestHandler):
+    """Answers as the edge does to somebody who has its key."""
 
-    def run(self, *args, input=None, check=True):
-        super().run(*args)
-        return self.answers[args[0]]
+    def do_POST(self):
+        known = self.headers["Dynamiq-Run-Key"] == "key"
+        self.send_response(200 if known else 404)
+        self.end_headers()
+        answer = json.dumps({"status": "failed", "error": f"why {self.path}"})
+        self.wfile.write(answer.encode() if known else b"Not found")
+
+    def log_message(self, *args):
+        pass
 
 
-def test_run_schedule_asks_the_edge_of_this_folder(tmp_path):
-    docker = EdgeDocker(running=True, answer='{"status": "failed", "error": "why"}')
+@pytest.fixture
+def edge():
+    server = HTTPServer(("127.0.0.1", 0), Edge)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    yield f"http://127.0.0.1:{server.server_port}"
+    server.shutdown()
+    server.server_close()
 
-    assert local.run_schedule(tmp_path, "a/b", docker) == "why"
 
-    args = docker.calls[-1]
-    assert args[:2] == ("exec", local.container_prefix(tmp_path) + "-edge")
-    assert args[-1] == "http://127.0.0.1:8080/_dynamiq/schedules/a%2Fb"
+def announce(root, url, key="key"):
+    folder = root / ".dynamiq" / "local"
+    folder.mkdir(parents=True)
+    (folder / "dev.json").write_text(json.dumps({"url": url, "run_key": key}))
+
+
+def test_run_schedule_asks_the_edge_of_this_folder(tmp_path, edge, monkeypatch):
+    monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:1")
+    announce(tmp_path, edge)
+
+    assert local.run_schedule(tmp_path, "a/b") == "why /_dynamiq/schedules/a%2Fb"
 
 
 def test_run_schedule_needs_a_site_that_runs(tmp_path):
     with pytest.raises(DevError, match="dynamiq site dev"):
-        local.run_schedule(tmp_path, "report", EdgeDocker(running=False))
+        local.run_schedule(tmp_path, "report")
+
+
+def test_run_schedule_does_not_take_another_server_for_the_site(tmp_path, edge):
+    announce(tmp_path, edge, key="the key of a run that was killed")
+
+    with pytest.raises(DevError, match="No site runs"):
+        local.run_schedule(tmp_path, "report")
+
+
+def test_a_run_says_where_it_is_until_it_stops(tmp_path):
+    manifest(tmp_path)
+    run = Run(
+        root=tmp_path, port=9000, visitor=Visitor(email="a@example.com", name="A"), failures={}, docker=FakeDocker()
+    )
+    file = tmp_path / ".dynamiq" / "local" / "dev.json"
+
+    run.start_edge()
+    assert json.loads(file.read_text()) == {"url": "http://127.0.0.1:9000", "run_key": run.run_key}
+
+    run.stop()
+    assert not file.exists()
+
+
+@pytest.mark.parametrize(
+    ("value", "email", "name"),
+    [
+        ("ada@example.com", "ada@example.com", "ada"),
+        ("Ada Lovelace <ada@example.com>", "ada@example.com", "Ada Lovelace"),
+    ],
+)
+def test_parse_visitor(value, email, name):
+    visitor = local.parse_visitor(value)
+
+    assert (visitor.email, visitor.name) == (email, name)
+
+
+def test_parse_visitor_needs_an_address():
+    with pytest.raises(DevError, match="--as takes an email address"):
+        local.parse_visitor("ada")
