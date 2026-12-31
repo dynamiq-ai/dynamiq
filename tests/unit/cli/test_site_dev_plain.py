@@ -725,6 +725,19 @@ def test_an_upload_that_breaks_off_leaves_nothing(uploading):
 
 
 @needs_node
+def test_uploads_at_the_same_time_share_the_room(uploading):
+    other = {"id": str(uuid.uuid4()), "size": 10 * 1024**3 - 9, "uploaded_at": "2026-12-31T00:00:00Z", "kept_at": "x"}
+    (uploading.uploads / f"{other['id']}.json").write_text(json.dumps(other))
+    parts = urlsplit(uploading.edge_url)
+    with socket.create_connection((parts.hostname, parts.port)) as connection:
+        head = "POST /_dynamiq/files HTTP/1.1\r\nHost: x\r\nDynamiq-File-Name: a\r\nContent-Length: 9\r\n\r\npart"
+        connection.sendall(head.encode())
+        assert eventually(lambda: len(list(uploading.uploads.iterdir())) == 2)
+        assert error_code(upload(uploading, b"a")) == (409, "storage_full")
+    assert eventually(lambda: upload(uploading, b"a" * 9).status_code == 201)
+
+
+@needs_node
 @pytest.mark.parametrize(
     ("content", "name", "kind", "shown"),
     [
@@ -765,6 +778,9 @@ def test_a_browser_can_ask_for_a_part_of_a_file(uploading):
     assert ask("HEAD", Range="bytes=1-3") == (200, b"", None)
     etag = requests.get(show, timeout=5).headers["etag"]
     assert ask(**{"If-None-Match": etag}) == (304, b"", None)
+    assert ask(**{"If-None-Match": "*"}) == (304, b"", None)
+    assert ask(Range="bytes=1-3", **{"If-Range": etag}) == (206, b"PDF", "bytes 1-3/16")
+    assert ask(Range="bytes=1-3", **{"If-Range": '"another"'}) == (200, PDF, None)
 
 
 @needs_node
@@ -791,7 +807,7 @@ def test_only_the_visitor_who_uploaded_a_file_can_have_it_kept(uploading):
     assert error_code(ask_gateway(uploading, "POST", "/v1/files/receipt.pdf/keep")) == (404, "file_not_found")
 
     answer = requests.delete(f"http://127.0.0.1:{uploading.gateway_port}/v1/files/{file}", timeout=5)
-    assert answer.status_code == 401
+    assert error_code(answer) == (401, "unauthorized")
 
 
 @needs_node
@@ -815,6 +831,9 @@ def test_a_call_hands_kept_files_over(uploading):
         {"files": [{"$file": kept}] * 11},
     ):
         assert error_code(call(wrong)) == (400, "bad_request"), wrong
+    assert error_code(call([{"file": {"$file": kept}}])) == (400, "malformed_body")
+    assert call(None).status_code == call({}, "k" * 255).status_code == 200
+    assert error_code(call({}, "k" * 256)) == (400, "bad_request")
 
     ask_gateway(uploading, "DELETE", f"/v1/files/{kept}")
     assert error_code(call(hand_over, "1")) == (409, "duplicate_call")
@@ -842,6 +861,13 @@ def test_files_stay_for_the_next_run(uploading, folder):
         assert not late_facts.exists()
     finally:
         again.stop()
+
+    emptied = plain_run(folder, reset=True)
+    emptied.start()
+    try:
+        assert list(emptied.uploads.iterdir()) == []
+    finally:
+        emptied.stop()
 
 
 def replace_node(folder, monkeypatch, script):

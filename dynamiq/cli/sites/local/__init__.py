@@ -23,7 +23,7 @@ from dataclasses import dataclass, field
 from email.utils import parseaddr
 from importlib import resources
 from pathlib import Path
-from typing import Any
+from typing import Any, ClassVar
 from urllib.parse import quote
 
 import requests
@@ -50,7 +50,6 @@ RUN_TIMEOUT_SECONDS = 330
 # Where a run says how `run-schedule --local` reaches it, for as long as it goes on.
 RUN_FILE = "dev.json"
 COPY_FILE = "copy-id"
-UPLOADS_FOLDER = "files"
 
 EDGE_PROGRAM = ("edge.mjs", "files.mjs")
 
@@ -402,6 +401,9 @@ class Docker:
 class BaseRun:
     """One `dynamiq site dev`, with Docker or without: its lock, and what it tells the edge."""
 
+    # The files belong to the database of a run, and Docker and a run without it have one each.
+    UPLOADS_FOLDER: ClassVar[str]
+
     root: Path
     port: int
     visitor: Visitor
@@ -421,7 +423,7 @@ class BaseRun:
     @property
     def uploads(self) -> Path:
         """The folder of the files that visitors upload."""
-        return self.root.resolve() / LOCAL_FOLDER / UPLOADS_FOLDER
+        return self.root.resolve() / LOCAL_FOLDER / "files" / self.UPLOADS_FOLDER
 
     @property
     def url(self) -> str:
@@ -484,7 +486,7 @@ class BaseRun:
             with resources.as_file(resources.files("dynamiq.cli.sites.local") / name) as file:
                 shutil.copyfile(file, folder / name)
         local_folder(self.root)
-        self.uploads.mkdir(exist_ok=True)
+        self.uploads.mkdir(parents=True, exist_ok=True)
         return folder / EDGE_PROGRAM[0]
 
     def forget_uploads(self) -> None:
@@ -505,6 +507,8 @@ class BaseRun:
 class Run(BaseRun):
     """A run in Docker: the names of its containers and what they share."""
 
+    UPLOADS_FOLDER = "docker"
+
     docker: Docker = field(default_factory=Docker)
 
     def __post_init__(self) -> None:
@@ -520,7 +524,7 @@ class Run(BaseRun):
 
     def reset(self) -> None:
         self.docker.run("rm", "-f", self.db, check=False)
-        self.docker.run("volume", "rm", "-f", self.volume, check=False)
+        self.docker.run("volume", "rm", "-f", self.volume)
         self.forget_uploads()
 
     def start(self) -> None:

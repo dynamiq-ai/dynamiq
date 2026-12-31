@@ -41,6 +41,7 @@ const TOKEN_TTL = 60;
 const RUN_LIMIT_MS = 5 * 60_000;
 const UPLOAD_LIMIT_MS = 60 * 60_000;
 const MAX_FILES_IN_CALL = 10;
+const MAX_KEY_LENGTH = 255;
 
 // Where the link of a refused call leads, in place of the dashboard.
 const DASHBOARD_PATH = "/_dynamiq/dashboard";
@@ -467,7 +468,9 @@ function badRequest(res, code, message) {
 function fromSite(req, res, cfg) {
   if ((req.headers.authorization ?? "") === `Bearer ${cfg.site_token}`) return true;
   res.writeHead(401, { "content-type": "application/json" });
-  res.end(JSON.stringify({ error: { code: "missing_credentials", message: "Send DYNAMIQ_SITE_TOKEN as a bearer token." } }));
+  res.end(JSON.stringify({
+    error: { code: "unauthorized", message: "Send DYNAMIQ_SITE_TOKEN as a bearer token." },
+  }));
   return false;
 }
 
@@ -497,7 +500,8 @@ const FILE_ROUTES = {
     if (!visitor) return;
     if (!visitor.userId) {
       console.log(`gateway: ${name} refused: identity_required`);
-      refuse(res, "identity_required", "Only the visitor who uploaded a file can have it kept. Pass on the identity of the request you are answering.");
+      refuse(res, "identity_required", "Only the visitor who uploaded a file can have it kept. " +
+        "Pass on the identity of the request you are answering.");
       return;
     }
     const file = findFile(id);
@@ -528,13 +532,20 @@ const FILE_ROUTES = {
 function refuseRepeated(res, name, first, hash) {
   // Live never answers a call twice: the second learns only what became of the first.
   console.log(`gateway: ${name} refused: duplicate_call`);
-  refuse(res, "duplicate_call", first.hash === hash ? FIRST_CALL[first.status] : "The idempotency key was used for a different call.",
-    { status: first.status });
+  const message = first.hash === hash
+    ? FIRST_CALL[first.status]
+    : "The idempotency key was used for a different call.";
+  refuse(res, "duplicate_call", message, { status: first.status });
 }
 
 function call(req, res, body) {
   const cfg = config();
   if (!fromSite(req, res, cfg)) return;
+  const key = req.headers["idempotency-key"];
+  if (key?.length > MAX_KEY_LENGTH) {
+    badRequest(res, "bad_request", `The idempotency key is longer than ${MAX_KEY_LENGTH} characters.`);
+    return;
+  }
   let payload;
   try {
     payload = JSON.parse(body);
@@ -542,9 +553,14 @@ function call(req, res, body) {
     badRequest(res, "malformed_body", "The body is not JSON.");
     return;
   }
+  const input = payload?.input ?? {};
+  if (typeof input !== "object" || Array.isArray(input)) {
+    badRequest(res, "malformed_body", "The input of a tool must be an object.");
+    return;
+  }
   const { connector_name: connector, tool } = payload ?? {};
   const name = `${connector}/${tool}`;
-  const fileIDs = fileIDsIn(payload?.input);
+  const fileIDs = fileIDsIn(input);
   if (!fileIDs || fileIDs.length > MAX_FILES_IN_CALL) {
     const message = fileIDs
       ? `A call can take ${MAX_FILES_IN_CALL} files at most.`
@@ -578,7 +594,6 @@ function call(req, res, body) {
   // visitors for two different calls. The name that the manifest gives the connector doesn't count.
   const account = usesVisitorAccount ? `visitor ${userId}` : "site";
   const counted = `${account} ${cfg.connectors[connector].slug}/${tool}`;
-  const key = req.headers["idempotency-key"];
   const hash = createHash("sha256").update(`${account}\n${body}`).digest("hex");
   const first = key ? idempotent.get(key) : undefined;
   if (first && fileIDs.length) {

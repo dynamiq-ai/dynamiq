@@ -334,6 +334,8 @@ def _address(parts: SplitResult, host: str, port: str, name: str) -> str:
 class PlainRun(BaseRun):
     """A run without Docker: its two processes, and the database it was given."""
 
+    UPLOADS_FOLDER = "no-docker"
+
     host: str = LOCALHOST
     public_url: str | None = None
     database_url: str | None = None
@@ -397,6 +399,8 @@ class PlainRun(BaseRun):
         self._check_node()
         self.site_port, self.gateway_port = _free_ports(2)
         self.write_config()
+        if self.reset and self.manifest.migrations is None:
+            self.forget_uploads()
         self._start_edge()
         self.announce()
 

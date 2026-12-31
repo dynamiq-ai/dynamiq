@@ -157,9 +157,13 @@ export function openFile(file, range = {}) {
   return createReadStream(join(FOLDER, file.id), range);
 }
 
-// takenSize deletes the files that the site didn't keep in time, and returns the size of all others.
+// The bytes of the uploads that are going on.
+let arriving = 0;
+
+// takenSize deletes the files that the site didn't keep in time, and returns the size of all others,
+// also of those that are being uploaded.
 function takenSize() {
-  let size = 0;
+  let size = arriving;
   for (const name of readdirSync(FOLDER)) {
     if (!name.endsWith(".json")) continue;
     const file = findFile(name.slice(0, -5));
@@ -209,7 +213,9 @@ export function takeUpload(req, res, cfg) {
 
   const id = randomUUID();
   const path = join(FOLDER, id);
+  arriving += size;
   pipeline(req, createWriteStream(path, { flags: "wx" }), (err) => {
+    arriving -= size;
     try {
       if (err) throw err;
       const file = {
@@ -264,11 +270,14 @@ export function showFile(req, res, id, policy) {
     // In front of a draft, Dynamiq sets a policy of its own on what is a file.
     "dynamiq-file": file.id,
   };
-  if (req.headers["if-none-match"]?.includes(etag)) {
+  const known = req.headers["if-none-match"];
+  if (known === "*" || known?.includes(etag)) {
     res.writeHead(304, headers).end();
     return;
   }
-  const range = req.method === "GET" ? rangeOf(req.headers.range, file.size) : undefined;
+  // A browser that has a part of another file must get the whole one.
+  const samePart = [undefined, etag].includes(req.headers["if-range"]);
+  const range = req.method === "GET" && samePart ? rangeOf(req.headers.range, file.size) : undefined;
   if (range === null) {
     res.writeHead(416, { ...headers, "content-range": `bytes */${file.size}` }).end();
     return;

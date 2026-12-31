@@ -117,9 +117,16 @@ Dynamiq, which checks it for malware, and the site works with its ID:
 // );
 app.post("/api/receipts", async (c) => {
   const visitor = c.get("visitor");
-  const { file_id } = await c.req.json<{ file_id: string }>();
+  const { file_id } = await c.req.json<{ file_id?: unknown }>();
+  if (!isFileID(file_id)) {
+    return c.json({ error: { code: "invalid_file", message: "Choose a file." } }, 400);
+  }
   const receipt = await inTransaction(async (client) => {
-    await client.query("INSERT INTO receipts (file_id, owner_id) VALUES ($1, $2)", [file_id, visitor.userId]);
+    // The same form can come twice.
+    await client.query(
+      "INSERT INTO receipts (file_id, owner_id) VALUES ($1, $2) ON CONFLICT (file_id) DO NOTHING",
+      [file_id, visitor.userId],
+    );
     const file = await keepFile(file_id, visitor);
     const { rows } = await client.query(
       "UPDATE receipts SET file_name = $2 WHERE file_id = $1 RETURNING id, file_name",
@@ -137,15 +144,29 @@ app.get("/api/receipts/:id/file", async (c) => {
   );
   return rows[0] ? sendFile(c, rows[0].file_id) : c.notFound();
 });
+
+app.delete("/api/receipts/:id", async (c) => {
+  const found = await inTransaction(async (client) => {
+    const { rows } = await client.query(
+      "DELETE FROM receipts WHERE id = $1 AND owner_id = $2 RETURNING file_id",
+      [c.req.param("id"), c.get("visitor").userId],
+    );
+    if (rows[0]) await deleteFile(rows[0].file_id);
+    return rows.length > 0;
+  });
+  return found ? c.body(null, 204) : c.notFound();
+});
 ```
 
 - Dynamiq doesn't know who may see a file: the site decides. Before `sendFile`, `openFile`,
   `deleteFile` or a call with a file, look up its record, check that this visitor may use it, and take
   the file's ID from the record. Never take it from the request, but for `keepFile`, which refuses
   what another visitor uploaded.
-- Save the record, keep the file, then commit, as above. The other way round leaves records without a
-  file or files that nobody can find. Give each file one record.
-- To delete, delete the record first and then the file. Files without a record still take room.
+- Save the record, keep the file, then commit, as above, so that no record is left without its file.
+  Should the commit fail, the file is kept without a record, and sending the form again mends that.
+- Delete the record, delete the file, then commit, as above. When a step fails, the record is still
+  there and the visitor can try again. Files without a record take room that nobody sees.
+- Give each file one record. If two records share a file, deleting one takes it from the other.
 - Pass `max_size_mb` of the manifest to `uploadFile`, so that a file that is too large is refused before
   it is sent. Show the message of an error as it is. While a large file is on its way, show that.
 - The type of a file comes from its content. Don't refuse a table only because its type is
