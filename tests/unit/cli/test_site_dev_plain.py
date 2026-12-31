@@ -596,21 +596,48 @@ def test_the_gateway_takes_the_token_of_a_visitor_only_as_the_edge_signed_it(run
     assert refusal(identity) == "not_declared"  # What comes after the check of the identity.
     assert refusal(f"{header}.{other}.{signature}") == "identity_invalid"
     assert refusal(f"{header}.{claims}.{changed}") == "identity_invalid"
+    assert refusal(f"{identity}.more") == "identity_invalid"
+
+
+def replace_node(folder, monkeypatch, script):
+    programs = folder / "bin"
+    programs.mkdir()
+    for name, content in (("node", script), ("npm", "exit 1")):  # Not every computer has an npm.
+        (programs / name).write_text(f"#!/bin/sh\n{content}\n")
+        (programs / name).chmod(0o755)
+    monkeypatch.setenv("PATH", f"{programs}{os.pathsep}{os.environ['PATH']}")
+
+
+@needs_node
+def test_a_node_that_can_sign_but_not_check_the_tokens_is_named(folder, monkeypatch):
+    (folder / "old.cjs").write_text(
+        """
+Object.defineProperty(process, "version", { value: "v24.6.0" });
+const { subtle } = require("node:crypto").webcrypto;
+for (const name of ["generateKey", "importKey"]) {
+  Object.getPrototypeOf(subtle)[name] = async () => {
+    throw new DOMException("Unrecognized algorithm name", "NotSupportedError");
+  };
+}
+"""
+    )
+    replace_node(folder, monkeypatch, f"exec '{shutil.which('node')}' --require '{folder / 'old.cjs'}' \"$@\"")
+    run = plain_run(folder)
+
+    with pytest.raises(DevError, match=r"needs Node.js 26.*This is v24\.6\.0\."):
+        run.start()
+    run.stop()
 
 
 @pytest.mark.parametrize(
-    ("node", "found"), [("echo v22.15.0; exit 1", "This is v22.15.0."), ("exit 1", "This one doesn't start.")]
+    ("script", "message"), [("echo broken >&2; exit 1", "This one failed:\nbroken"), ("exec sleep 60", "doesn't start")]
 )
-def test_a_node_that_cannot_sign_the_tokens_is_named(folder, monkeypatch, node, found):
-    programs = folder / "bin"
-    programs.mkdir()
-    for name in ("node", "npm"):
-        (programs / name).write_text(f"#!/bin/sh\n{node}\n")
-        (programs / name).chmod(0o755)
-    monkeypatch.setenv("PATH", str(programs))
+def test_a_node_that_does_not_work_is_named(folder, monkeypatch, script, message):
+    monkeypatch.setattr(plain, "NODE_CHECK_SECONDS", 1)
+    replace_node(folder, monkeypatch, script)
     run = plain_run(folder)
 
-    with pytest.raises(DevError, match=f"needs Node.js 26.*{re.escape(found)}"):
+    with pytest.raises(DevError, match=message):
         run.start()
     run.stop()
 

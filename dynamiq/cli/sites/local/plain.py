@@ -50,6 +50,7 @@ DATABASE_ENV = "DYNAMIQ_SITE_DEV_DATABASE"
 POSTGRES_VERSION = 18
 
 STOP_SECONDS = 5
+NODE_CHECK_SECONDS = 30
 
 # What the comment on the schema "dynamiq" starts with. The copy of the code and its folder follow.
 _MARK = "dynamiq site dev: "
@@ -60,6 +61,11 @@ _KEPT_ENV = ("PATH", "HOME", "USER", "LOGNAME", "SHELL", "TERM", "TMPDIR", "LANG
 
 # How long an SQL statement waits for another one that holds its table, such as one of the site.
 _LOCK_TIMEOUT = "10s"
+
+_NODE_CHECK = """
+console.log(process.version);
+require("node:crypto").webcrypto.subtle.generateKey("ML-DSA-65", false, ["sign", "verify"]);
+"""
 
 _SCRIPT = "script.sql"
 
@@ -396,14 +402,22 @@ class PlainRun(BaseRun):
         self.announce()
 
     def _check_node(self) -> None:
-        """Raises DevError when this Node.js can't sign the tokens for the site."""
-        script = "console.log(process.version); require('node:crypto').generateKeyPairSync('ml-dsa-65');"
-        check = subprocess.run([self._node, "-e", script], capture_output=True, text=True, env=_kept_env())  # nosec
-        if check.returncode != 0:
-            found = f"This is {check.stdout.strip()}." if check.stdout else "This one doesn't start."
-            raise DevError(
-                f"--no-docker needs Node.js 26, which can sign the visitor's identity as Dynamiq does. {found}"
+        """Raises DevError when this Node.js can't check the tokens for the site, which its code does with
+        the Web Crypto API. A Node.js that can also signs them, as the edge does."""
+        try:
+            check = subprocess.run(  # nosec B603
+                [self._node, "-e", _NODE_CHECK],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                env=_kept_env(),
+                timeout=NODE_CHECK_SECONDS,
             )
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            raise DevError(f"--no-docker needs Node.js 26, but {self._node} doesn't start.") from exc
+        if check.returncode != 0:
+            found = f"This is {check.stdout.strip()}." if check.stdout else f"This one failed:\n{check.stderr.strip()}"
+            raise DevError(f"--no-docker needs Node.js 26, which knows how Dynamiq signs a visitor's identity. {found}")
 
     def update(self, manifest: Manifest) -> list[str]:
         """Runs the new SQL files, tells the edge about the manifest and starts the site unless it runs
