@@ -300,9 +300,13 @@ def site_guide():
     "as git knows you.",
 )
 @click.option(
-    "--fail", "failures", multiple=True, metavar="CONNECTOR/TOOL=CODE", help="Make a tool's calls fail with this code."
+    "--fail",
+    "failures",
+    multiple=True,
+    metavar="CONNECTOR/TOOL=CODE",
+    help="Make a tool's calls fail with this code. upload=CODE makes the uploads of files fail.",
 )
-@click.option("--reset", is_flag=True, help="Start from an empty database.")
+@click.option("--reset", is_flag=True, help="Start from an empty database and without the files uploaded before.")
 @click.option("--watch", is_flag=True, help="Build and start again when a file changes.")
 @click.option(
     "--no-docker", is_flag=True, help="Run the site's own dev script instead. See above for what it leaves out."
@@ -476,6 +480,8 @@ def _update_plainly(run: plain.PlainRun) -> None:
     before = run.site
     for name in run.update(local.read_manifest(run.root)):
         _say(f"Ran {name}")
+    while run.undeleted:
+        _say(f"Some files uploaded before could not be deleted. Delete {run.undeleted.pop()} yourself.")
     if run.site is not before:
         _follow(run.site, "site")
     _wait_until_healthy(run, seconds=20)

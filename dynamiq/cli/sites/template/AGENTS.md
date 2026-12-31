@@ -97,6 +97,96 @@ With the visitor's account:
 
 Try all of these on this computer with `--fail CONNECTOR/TOOL=not_connected` and the other codes.
 
+## Files that visitors upload
+
+Declare `files` with `max_size_mb` in `dynamiq.site.yaml`. A page then sends a file straight to
+Dynamiq, which checks it for malware, and the site works with its ID:
+
+1. The page calls `uploadFile` of `web/src/files.ts` and sends the ID it gets to a route of the site.
+2. The route saves a record with the ID and keeps the file with `keepFile` of
+   `server/dynamiq/files.ts`. Dynamiq deletes a file that isn't kept within a day.
+3. From then on the site can show the file with `sendFile`, read it with `openFile`, delete it with
+   `deleteFile` and hand it to a connected service.
+
+```ts
+// CREATE TABLE receipts (
+//     id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+//     file_id uuid NOT NULL UNIQUE,
+//     file_name text NOT NULL DEFAULT '',
+//     owner_id text NOT NULL
+// );
+app.post("/api/receipts", async (c) => {
+  const visitor = c.get("visitor");
+  const { file_id } = await c.req.json<{ file_id?: unknown }>();
+  if (!isFileID(file_id)) {
+    return c.json({ error: { code: "invalid_file", message: "Choose a file." } }, 400);
+  }
+  const receipt = await inTransaction(async (client) => {
+    // The same form can come twice.
+    await client.query(
+      "INSERT INTO receipts (file_id, owner_id) VALUES ($1, $2) ON CONFLICT (file_id) DO NOTHING",
+      [file_id, visitor.userId],
+    );
+    const file = await keepFile(file_id, visitor);
+    const { rows } = await client.query(
+      "UPDATE receipts SET file_name = $2 WHERE file_id = $1 RETURNING id, file_name",
+      [file_id, file.name],
+    );
+    return rows[0];
+  });
+  return c.json({ data: receipt }, 201);
+});
+
+app.get("/api/receipts/:id/file", async (c) => {
+  const { rows } = await db.query(
+    "SELECT file_id FROM receipts WHERE id = $1 AND owner_id = $2",
+    [c.req.param("id"), c.get("visitor").userId],
+  );
+  return rows[0] ? sendFile(c, rows[0].file_id) : c.notFound();
+});
+
+app.delete("/api/receipts/:id", async (c) => {
+  const found = await inTransaction(async (client) => {
+    const { rows } = await client.query(
+      "DELETE FROM receipts WHERE id = $1 AND owner_id = $2 RETURNING file_id",
+      [c.req.param("id"), c.get("visitor").userId],
+    );
+    if (rows[0]) await deleteFile(rows[0].file_id);
+    return rows.length > 0;
+  });
+  return found ? c.body(null, 204) : c.notFound();
+});
+```
+
+- Dynamiq doesn't know who may see a file: the site decides. Before `sendFile`, `openFile`,
+  `deleteFile` or a call with a file, look up its record, check that this visitor may use it, and take
+  the file's ID from the record. Never take it from the request, but for `keepFile`, which refuses
+  what another visitor uploaded.
+- Save the record, keep the file, then commit, as above, so that no record is left without its file.
+  Should the commit fail, the file is kept without a record, and sending the form again mends that.
+- Delete the record, delete the file, then commit, as above. When a step fails, the record is still
+  there and the visitor can try again. Files without a record take room that nobody sees.
+- Give each file one record. If two records share a file, deleting one takes it from the other.
+- Pass `max_size_mb` of the manifest to `uploadFile`, so that a file that is too large is refused before
+  it is sent. Show the message of an error as it is. While a large file is on its way, show that.
+- The type of a file comes from its content. Don't refuse a table only because its type is
+  `text/plain`: a CSV file can have that one. This computer tells CSV and JSON by the name instead.
+- To import a spreadsheet, open the file on the server and read it with a package from npm. Check every
+  row before you save it, and say which ones are wrong.
+- PDFs, pictures, sound, video and plain text open in the browser, and everything else is downloaded.
+  Show a PDF in an `<iframe>`, never in an `<embed>` or `<object>`, and put a link next to it that opens
+  the file in a new tab: Chrome shows no PDF in a frame while the site is a draft.
+- To hand a file to a connected service, write `{ $file: ID }` where the tool takes a file, or the
+  address of one. A call takes up to 10. When the tool has a field for the name of the file, fill it in
+  too, as the service doesn't always learn it from the file. For Slack, call only
+  `slack_complete_file_upload` with `file_id: { $file: ID }`, and declare only that one: Dynamiq does the
+  steps before it.
+- Only visitors can upload. What the site makes itself, such as a report, is the answer of a route.
+- A file can have up to 128 MB, and all files of a site 10 GB together.
+
+`dynamiq site dev` keeps the files in `.dynamiq/local/files` and doesn't check them for malware. Try
+what the page shows after a refusal with `--fail upload=file_blocked` and the other codes.
+
 ## Jobs at certain times
 
 For work that nobody waits for, such as a report every morning, declare a schedule in
@@ -129,7 +219,7 @@ Try a job with `dynamiq site run-schedule NAME --local` while `dynamiq site dev`
 - Use only cookies whose names start with `__Host-`. Dynamiq drops every other cookie.
 - Load scripts, styles, pictures and fonts from the site itself. Pages may not load anything from
   other addresses, and `eval` doesn't run.
-- Don't use paths under `/_dynamiq/` but those of schedules: Dynamiq answers them itself.
+- Don't add routes under `/_dynamiq/` but those of schedules: Dynamiq answers the others itself.
 - When a call is refused, show the refusal's message and link to the person as they are, and don't
   retry on your own. A `limit_reached` says how long to wait. After `outcome_unknown` the call may
   have happened: check before repeating one that changes something.

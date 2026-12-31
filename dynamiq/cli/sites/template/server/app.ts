@@ -1,6 +1,7 @@
 import { Hono } from "hono";
 
 import { db } from "./db.js";
+import { FileRefusedError } from "./dynamiq/files.js";
 import { requireVisitor, type Visitor } from "./dynamiq/identity.js";
 import { schedules } from "./schedules.js";
 
@@ -47,5 +48,6 @@ app.post("/api/items", async (c) => {
 
 app.onError((err, c) => {
   console.error(err);
+  if (err instanceof FileRefusedError) return c.json({ error: err.refusal }, 409);
   return c.json({ error: { code: "internal", message: "Something went wrong." } }, 500);
 });

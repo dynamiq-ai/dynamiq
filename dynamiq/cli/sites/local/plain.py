@@ -17,10 +17,10 @@ import socket
 import stat
 import subprocess  # nosec B404
 import tempfile
+import uuid
 from collections.abc import Iterator
 from contextlib import suppress
 from dataclasses import dataclass
-from importlib import resources
 from pathlib import Path
 from typing import Any
 from urllib.parse import SplitResult, parse_qsl, quote, unquote, urlencode, urlsplit
@@ -69,6 +69,9 @@ require("node:crypto").webcrypto.subtle.generateKey("ML-DSA-65", false, ["sign",
 
 _SCRIPT = "script.sql"
 
+# The folder of the files that came while the site had no database.
+NO_DATABASE = "no-database"
+
 # Whether the database has anything that a reset would drop.
 _IN_USE = r"""
 EXISTS (
@@ -86,6 +89,15 @@ SELECT :'HOST', :'PORT', current_database(), current_setting('server_version_num
   to_regclass('dynamiq.migration') IS NOT NULL,
   coalesce(obj_description(to_regnamespace('dynamiq'), 'pg_namespace'), '');
 """  # nosec B608
+
+# Leaves the ID in the database, or nothing, in a variable of psql.
+_EMPTIED_ID_SQL = r"""
+\set dynamiq_emptied ''
+SELECT to_regclass('dynamiq.uploads') IS NOT NULL AS dynamiq_found \gset
+\if :dynamiq_found
+  SELECT coalesce(max(id::text), '') AS dynamiq_emptied FROM dynamiq.uploads \gset
+\endif
+"""
 
 _RESET_SQL = r"""
 DO $$
@@ -171,6 +183,14 @@ class Database:
         self.login = ""
         self.address = ""
 
+        # Names the folder of the files whose records are in the database. The database holds it, and gets
+        # another one with each reset, so no address and no failure can mix up the files of two databases.
+        # Only migrate reads it, as another database can take the place of this one meanwhile.
+        self.uploads_id = ""
+
+        # The ID that the last migrate took from the database with a reset, if any.
+        self.emptied_id: str | None = None
+
     def open(self) -> None:
         """Checks that the database is fit for the site. Raises DatabaseError when it isn't."""
         self._mark = f"{_MARK}{self._copy.id} {self._root.resolve()}"
@@ -214,9 +234,11 @@ class Database:
                 self._copy.require()
             script = migration_script(".", pending, self.login, self._login_password, first=self._claim(reset))
             try:
-                self._transact(script.removesuffix("COMMIT;\n"), Path(copies))
+                ids = self._transact(script.removesuffix("COMMIT;\n"), Path(copies))
             except DevError as exc:
                 raise DevError(f"The SQL files did not run, and nothing changed:\n{exc}") from exc
+        self.uploads_id = ids[0]
+        self.emptied_id = ids[1] if reset and len(ids) > 1 else None
         return [m.name for m in pending]
 
     def _claim(self, reset: bool) -> str:
@@ -233,9 +255,13 @@ BEGIN
     RAISE EXCEPTION 'The database holds something that no run of this site made.';
   END IF;
 END $claim$;
+{_EMPTIED_ID_SQL}
 {_RESET_SQL if reset else ""}
 CREATE SCHEMA IF NOT EXISTS dynamiq;
 COMMENT ON SCHEMA dynamiq IS '{mark}';
+CREATE TABLE IF NOT EXISTS dynamiq.uploads (id uuid NOT NULL);
+INSERT INTO dynamiq.uploads SELECT '{uuid.uuid4()}'::uuid WHERE NOT EXISTS (SELECT FROM dynamiq.uploads);
+SELECT max(id::text) AS dynamiq_uploads FROM dynamiq.uploads \\gset
 """  # nosec B608
 
     def _applied(self) -> dict[str, str]:
@@ -259,12 +285,14 @@ COMMENT ON SCHEMA dynamiq IS '{mark}';
             raise DevError(_reason(result.stderr))
         return result.stdout.decode(errors="replace")
 
-    def _transact(self, script: str, folder: Path) -> None:
+    def _transact(self, script: str, folder: Path) -> list[str]:
         """Runs the script in `folder`, which starts a transaction, and commits. When this process is
-        killed before the end, psql finds its input closed, and nothing stays."""
+        killed before the end, psql finds its input closed, and nothing stays. Returns the ID of the
+        uploads and, when the database had one before, that one."""
         (folder / _SCRIPT).write_text(script, encoding="utf-8")
         done = secrets.token_hex(16)
         errors = b""
+        ids: list[str] = []
         process = subprocess.Popen(  # nosec B603
             self._command(),
             stdin=subprocess.PIPE,
@@ -276,16 +304,18 @@ COMMENT ON SCHEMA dynamiq IS '{mark}';
         try:
             with suppress(BrokenPipeError):  # Its error output says why it ended.
                 # \warn writes to the error output, and only once the script succeeded.
-                process.stdin.write(f"\\i ./{_SCRIPT}\n\\warn {done}\n".encode())
+                process.stdin.write(f"\\i ./{_SCRIPT}\n\\warn {done} :dynamiq_uploads :dynamiq_emptied\n".encode())
                 process.stdin.flush()
             for line in process.stderr:
-                if line.strip() == done.encode():
+                if line.startswith(done.encode()):
+                    ids = line.decode().split()[1:]
                     process.stdin.write(b"COMMIT;\n")
                     process.stdin.close()
                 else:
                     errors += line
             if process.wait() != 0:
                 raise DevError(_reason(errors))
+            return ids
         finally:
             process.kill()
             process.wait()
@@ -335,6 +365,8 @@ def _address(parts: SplitResult, host: str, port: str, name: str) -> str:
 class PlainRun(BaseRun):
     """A run without Docker: its two processes, and the database it was given."""
 
+    UPLOADS_FOLDER = "no-docker"
+
     host: str = LOCALHOST
     public_url: str | None = None
     database_url: str | None = None
@@ -353,6 +385,10 @@ class PlainRun(BaseRun):
         self.database = Database(self.database_url, self.root) if self.database_url else None
         super().__post_init__()
         self.copy = Copy(self.root)
+        self._reset_uploads = self.reset
+
+        # Folders that a reset could not delete.
+        self.undeleted: list[Path] = []
         self._sql_folder: str | None = None
         self._digests: dict[str, tuple[tuple[int, ...], str]] = {}
 
@@ -364,6 +400,11 @@ class PlainRun(BaseRun):
     def first_manifest(self) -> Manifest:
         # The first update reads the real one, whose mistakes can be mended while the edge runs.
         return Manifest(health="/", migrations=None)
+
+    @property
+    def uploads(self) -> Path:
+        """The folder of the files that came while the site had the database that it has now."""
+        return super().uploads / (self.database.uploads_id if self.manifest.migrations is not None else NO_DATABASE)
 
     @property
     def url(self) -> str:
@@ -427,6 +468,11 @@ class PlainRun(BaseRun):
             self._open_database()
             ran = self.database.migrate(self.root, manifest.migrations, self.reset)
             self.reset = False
+            if self.database.emptied_id:
+                self._delete_uploads(super().uploads / self.database.emptied_id)
+        if self._reset_uploads:  # Only now, as a run that could not start should change nothing.
+            self._delete_uploads(self._set_aside(super().uploads / NO_DATABASE))
+            self._reset_uploads = False
         same_env = (manifest.migrations is None) == (self.manifest.migrations is None)
         self.manifest = manifest
         if not (same_env and self.running(self.site)):
@@ -434,6 +480,26 @@ class PlainRun(BaseRun):
             self._start_site()
         self.write_config()
         return ran
+
+    def _set_aside(self, folder: Path) -> Path:
+        """Renames a folder of uploaded files, so that the site doesn't find them even if they can't be
+        deleted, and returns its new path."""
+        self.copy.require()
+        aside = folder.with_name(f"{folder.name}-{uuid.uuid4()}")
+        try:
+            folder.rename(aside)
+        except FileNotFoundError:
+            pass  # Nothing was uploaded.
+        except OSError as exc:
+            raise DevError(f"The files uploaded before can't be deleted: {exc}. Delete {folder} yourself.") from exc
+        return aside
+
+    def _delete_uploads(self, folder: Path) -> None:
+        """Deletes a folder of uploaded files that the site no longer finds. One that stays is only noted."""
+        self.copy.require()  # The SQL files may have run for long.
+        shutil.rmtree(folder, ignore_errors=True)
+        if folder.exists():
+            self.undeleted.append(folder)
 
     def _open_database(self) -> None:
         if self.database is None:
@@ -448,13 +514,12 @@ class PlainRun(BaseRun):
         return {
             **super().edge_config(),
             "site_group": self.site.pid if self.site else None,
+            "uploads": str(self.uploads),
             "host": urlsplit(self.public_url).netloc if self.public_url else None,
         }
 
     def _start_edge(self) -> None:
-        with resources.as_file(resources.files("dynamiq.cli.sites.local") / "edge.mjs") as script:
-            copy = self.config_dir / "edge.mjs"
-            shutil.copyfile(script, copy)
+        program = self.copy_edge(self.config_dir / "edge")
         env = {
             "EDGE_CONFIG": str(self.config_dir / "config.json"),
             "EDGE_SAMPLES": str(self.root.resolve() / "samples"),
@@ -467,7 +532,7 @@ class PlainRun(BaseRun):
             "EDGE_ENDS_WITH_CLI": "1",
         }
         # Its input stays open for as long as this process lives, and is how the edge notices the end.
-        self.edge = _start([self._node, str(copy)], env, self.config_dir, stdin=subprocess.PIPE)
+        self.edge = _start([self._node, str(program)], env, self.config_dir, stdin=subprocess.PIPE)
 
     def _start_site(self) -> None:
         self.copy.require()  # The SQL files may have run for long.

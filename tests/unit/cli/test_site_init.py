@@ -18,7 +18,15 @@ def test_init_copies_the_template(tmp_path):
     result = init(folder)
 
     assert result.exit_code == 0, result.output
-    for name in ("dynamiq.site.yaml", "Dockerfile", "AGENTS.md", "server/dynamiq/identity.ts", ".gitignore"):
+    names = (
+        "dynamiq.site.yaml",
+        "Dockerfile",
+        "AGENTS.md",
+        ".gitignore",
+        "server/dynamiq/files.ts",
+        "web/src/files.ts",
+    )
+    for name in names:
         assert (folder / name).is_file(), name
     assert not (folder / "gitignore").exists()
     assert json.loads((folder / "package.json").read_text())["name"] == "team-board"

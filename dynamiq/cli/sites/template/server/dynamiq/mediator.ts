@@ -22,6 +22,9 @@ export type Refusal = {
     | "identity_required"
     | "identity_expired"
     | "identity_invalid"
+    | "file_not_found"
+    | "file_blocked"
+    | "file_scan_pending"
     | "unreachable"
     | "outcome_unknown"
     | (string & {});
@@ -106,17 +109,21 @@ export async function call<T = unknown>(
     return { ok: true, content: body.data.content, structuredContent: body.data.structured_content };
   }
 
-  const error = body?.error;
-  const retryAfter = Number(response.headers.get("Retry-After")) || undefined;
+  return { ok: false, refusal: refusalOf(response, body, `The call to ${connector}`) };
+}
+
+// refusalOf reads the refusal in an answer of Dynamiq. `what` failed when it holds none.
+export function refusalOf(
+  response: Response,
+  body: { error?: { code?: string; message?: string; url?: string; status?: string } } | null,
+  what: string,
+): Refusal {
   return {
-    ok: false,
-    refusal: {
-      code: error?.code ?? "unknown",
-      message: error?.message ?? `The call to ${connector} failed with HTTP ${response.status}.`,
-      url: error?.url || undefined,
-      status: error?.status || undefined,
-      retryAfter,
-    },
+    code: body?.error?.code ?? "unknown",
+    message: body?.error?.message ?? `${what} failed with HTTP ${response.status}.`,
+    url: body?.error?.url || undefined,
+    status: body?.error?.status || undefined,
+    retryAfter: Number(response.headers.get("Retry-After")) || undefined,
   };
 }
 
