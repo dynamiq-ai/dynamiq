@@ -76,12 +76,12 @@ function signIdentity(cfg) {
 
 // verifyIdentity returns "" for a valid token of this site, or the code of the refusal.
 function verifyIdentity(token, cfg) {
-  const [header, payload, signature] = token.split(".");
+  const [header, payload, signature, ...more] = token.split(".");
   try {
     const h = JSON.parse(Buffer.from(header, "base64url"));
     const p = JSON.parse(Buffer.from(payload, "base64url"));
     const valid =
-      h.alg === alg && h.typ === TOKEN_TYPE && h.kid === kid &&
+      !more.length && h.alg === alg && h.typ === TOKEN_TYPE && h.kid === kid &&
       verify(null, Buffer.from(`${header}.${payload}`), publicKey, Buffer.from(signature, "base64url")) &&
       p.iss === "dynamiq" && [].concat(p.aud).includes(cfg.audience) && p.sub;
     if (!valid) return "identity_invalid";
