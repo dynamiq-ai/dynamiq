@@ -23,7 +23,7 @@ from dataclasses import dataclass, field
 from email.utils import parseaddr
 from importlib import resources
 from pathlib import Path
-from typing import Any
+from typing import Any, ClassVar
 from urllib.parse import quote
 
 import requests
@@ -401,6 +401,9 @@ class Docker:
 class BaseRun:
     """One `dynamiq site dev`, with Docker or without: its lock, and what it tells the edge."""
 
+    # The records of the files are in the database of a run, and Docker has one of its own.
+    UPLOADS_FOLDER: ClassVar[str]
+
     root: Path
     port: int
     visitor: Visitor
@@ -418,14 +421,9 @@ class BaseRun:
         return read_manifest(self.root)
 
     @property
-    def uploads_folder(self) -> str:
-        return "docker"
-
-    @property
     def uploads(self) -> Path:
-        """The folder of the files that visitors upload. Each database has its own, with the files that
-        its records name."""
-        return self.root.resolve() / LOCAL_FOLDER / "files" / self.uploads_folder
+        """The folder of the files that visitors upload."""
+        return self.root.resolve() / LOCAL_FOLDER / "files" / self.UPLOADS_FOLDER
 
     @property
     def url(self) -> str:
@@ -510,6 +508,8 @@ class BaseRun:
 @dataclass
 class Run(BaseRun):
     """A run in Docker: the names of its containers and what they share."""
+
+    UPLOADS_FOLDER = "docker"
 
     docker: Docker = field(default_factory=Docker)
 

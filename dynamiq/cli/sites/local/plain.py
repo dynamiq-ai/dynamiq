@@ -160,7 +160,6 @@ class Database:
         # Every process of this computer can see the arguments of psql, so the password stays out.
         query = f"?{parts.query}" if parts.query else ""
         self._url = f"postgresql://{f'{name}@' if name else ''}{address}{parts.path}{query}"
-        self.id = _database_id(parts)
         self._password = unquote(password)
         self._login_password = secrets.token_hex(16)
         self._root = root
@@ -170,6 +169,9 @@ class Database:
         self.version = 0
         self.login = ""
         self.address = ""
+
+        # Tells the database from others that a run of this site can be given.
+        self.id = ""
 
     def open(self) -> None:
         """Checks that the database is fit for the site. Raises DatabaseError when it isn't."""
@@ -193,6 +195,8 @@ class Database:
         # Logins belong to the whole server, so another site's database there needs another one.
         self.login = "site_dev_" + hashlib.sha256(name.encode()).hexdigest()[:10]
         self.address = _address(self._parts, host, port, name)
+        server = "localhost" if host in (LOCALHOST, "::1") else host
+        self.id = hashlib.sha256(json.dumps([server, port, name]).encode()).hexdigest()[:10]
         self.version = int(version)
         self.opened = True
 
@@ -297,14 +301,6 @@ COMMENT ON SCHEMA dynamiq IS '{mark}';
         return {**os.environ, "PGCONNECT_TIMEOUT": "10", **({"PGPASSWORD": self._password} if self._password else {})}
 
 
-def _database_id(parts: SplitResult) -> str:
-    """What tells the database from any other, whoever signs in to it and however."""
-    server = parts.netloc.rpartition("@")[2].lower().removesuffix(":5432")
-    server = re.sub(r"^(127\.0\.0\.1|\[::1\])(?=:|$)", "localhost", server)
-    query = [(k, v) for k, v in sorted(parse_qsl(parts.query)) if k in ("host", "port", "dbname")]
-    return hashlib.sha256(json.dumps([server, parts.path, query]).encode()).hexdigest()[:10]
-
-
 def _copy_file(folder: Path, migration: Migration, target: Path) -> None:
     try:
         content = (folder / migration.name).read_bytes()
@@ -343,6 +339,8 @@ def _address(parts: SplitResult, host: str, port: str, name: str) -> str:
 class PlainRun(BaseRun):
     """A run without Docker: its two processes, and the database it was given."""
 
+    UPLOADS_FOLDER = "no-docker"
+
     host: str = LOCALHOST
     public_url: str | None = None
     database_url: str | None = None
@@ -373,10 +371,6 @@ class PlainRun(BaseRun):
     def first_manifest(self) -> Manifest:
         # The first update reads the real one, whose mistakes can be mended while the edge runs.
         return Manifest(health="/", migrations=None)
-
-    @property
-    def uploads_folder(self) -> str:
-        return f"no-docker-{self.database.id}" if self.database else "no-docker"
 
     @property
     def url(self) -> str:
@@ -439,17 +433,36 @@ class PlainRun(BaseRun):
         if manifest.migrations is not None:
             self._open_database()
             ran = self.database.migrate(self.root, manifest.migrations, self.reset)
+            self._reset_uploads |= self.reset
             self.reset = False
+        same_env = (manifest.migrations is None) == (self.manifest.migrations is None)
+        self.manifest = manifest
         if self._reset_uploads:  # Only now, as the records of the files are still there when an SQL file fails.
             self.forget_uploads()
             self._reset_uploads = False
-        same_env = (manifest.migrations is None) == (self.manifest.migrations is None)
-        self.manifest = manifest
         if not (same_env and self.running(self.site)):
             stop_group(self.site)
             self._start_site()
         self.write_config()
         return ran
+
+    def forget_uploads(self) -> None:
+        """Deletes the files that came while the site had this database, and those that came while it had
+        none, which no record names. The files of its other databases stay."""
+        self.copy.require()  # The SQL files may have run for long.
+        try:
+            for facts in self.uploads.glob("*.json"):
+                if json.loads(facts.read_text(encoding="utf-8")).get("database") in (None, self._database_id):
+                    facts.unlink(missing_ok=True)
+                    facts.with_suffix("").unlink(missing_ok=True)
+        except (OSError, ValueError) as exc:
+            raise DevError(
+                f"The files uploaded before can't be deleted: {exc}. Delete {self.uploads} yourself and try again."
+            ) from exc
+
+    @property
+    def _database_id(self) -> str | None:
+        return self.database.id if self.manifest.migrations is not None else None
 
     def _open_database(self) -> None:
         if self.database is None:
@@ -464,6 +477,7 @@ class PlainRun(BaseRun):
         return {
             **super().edge_config(),
             "site_group": self.site.pid if self.site else None,
+            "database": self._database_id,
             "host": urlsplit(self.public_url).netloc if self.public_url else None,
         }
 

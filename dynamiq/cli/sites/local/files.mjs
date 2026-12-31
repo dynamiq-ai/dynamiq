@@ -236,6 +236,7 @@ export function takeUpload(req, res, cfg) {
         id, name, size,
         mime_type: typeOf(path, name),
         uploaded_by: cfg.visitor.user_id,
+        database: cfg.database, // A reset of it deletes the file.
         uploaded_at: new Date().toISOString(),
       };
       save(file);

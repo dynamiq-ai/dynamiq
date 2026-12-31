@@ -10,7 +10,6 @@ import sys
 import threading
 import time
 import uuid
-from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace
 from urllib.parse import urlsplit
@@ -315,31 +314,95 @@ def test_a_reset_starts_the_database_over_unless_a_file_fails(folder, database_u
     opened(database_url, folder)
 
 
-def test_a_reset_happens_once(folder, programs, monkeypatch):
+@pytest.fixture
+def resetting(folder, programs, monkeypatch):
+    """A run with --reset and a list of the resets of its database, "mine". SQL files that hold "fail" do."""
     run = plain_run(folder, database_url=URL, reset=True)
-    resets = []
-    monkeypatch.setattr(Database, "open", lambda _: None)
-    monkeypatch.setattr(run, "_start_site", lambda: None)
+    run.uploads.mkdir(parents=True)
+    run.resets = []
 
     def migrate(_, root, migrations, reset):
-        resets.append(reset)
-        if len(resets) == 1:
+        run.resets.append(reset)
+        if any("fail" in file.read_text() for file in (root / migrations).iterdir()):
             raise DevError("The SQL files did not run")
         return []
 
+    monkeypatch.setattr(Database, "open", lambda database: setattr(database, "id", "mine"))
     monkeypatch.setattr(Database, "migrate", migrate)
-    manifest = with_database(folder)
-    run.uploads.mkdir(parents=True)
-    left = []
-    for refused in (True, False, False):
-        (run.uploads / "a").write_text("content")
-        with pytest.raises(DevError) if refused else nullcontext():
-            run.update(manifest)
-        left.append((run.uploads / "a").exists())
+    monkeypatch.setattr(run, "_start_site", lambda: None)
+    yield run
     run.stop()
 
-    assert resets == [True, True, False]
-    assert left == [True, False, True]
+
+def put_files(run, *databases):
+    """Puts a file of each database, or of none, among the uploads, and names it after the database."""
+    for database in databases:
+        (run.uploads / f"{database}.json").write_text(json.dumps({"database": database}))
+        (run.uploads / str(database)).write_text("content")
+
+
+def files_left(run):
+    left = {path.stem for path in run.uploads.iterdir()}
+    assert len(list(run.uploads.iterdir())) == 2 * len(left)
+    return left
+
+
+def test_a_reset_deletes_the_files_of_its_database_once_and_only_when_it_succeeds(resetting, folder):
+    manifest = with_database(folder)
+    put_files(resetting, "mine", "other", None)
+
+    write_sql(folder, "0001_a.sql", "fail")
+    with pytest.raises(DevError, match="did not run"):
+        resetting.update(manifest)
+    assert files_left(resetting) == {"mine", "other", "None"}
+
+    write_sql(folder, "0001_a.sql", "")
+    resetting.update(manifest)
+    assert files_left(resetting) == {"other"}
+
+    put_files(resetting, "mine")
+    resetting.update(manifest)
+    assert files_left(resetting) == {"mine", "other"}
+    assert resetting.resets == [True, True, False]
+
+
+def test_a_reset_without_the_database_keeps_its_files_until_the_site_has_it_again(resetting, folder):
+    put_files(resetting, "mine", None)
+    resetting.update(local.read_manifest(folder))
+    assert files_left(resetting) == {"mine"}
+
+    put_files(resetting, None)
+    resetting.update(local.read_manifest(folder))
+    assert files_left(resetting) == {"mine", "None"}
+
+    resetting.update(with_database(folder))
+    assert (files_left(resetting), resetting.resets) == (set(), [True])
+
+
+def test_a_reset_deletes_nothing_of_code_that_took_the_place_of_this_one(resetting, folder, monkeypatch):
+    manifest = with_database(folder)
+    put_files(resetting, "mine")
+
+    def replaced(*_):
+        (folder / local.LOCAL_FOLDER / local.COPY_FILE).write_text("another")
+        return []
+
+    monkeypatch.setattr(Database, "migrate", replaced)
+    with pytest.raises(ReplacedError):
+        resetting.update(manifest)
+    assert files_left(resetting) == {"mine"}
+
+
+def test_a_database_is_told_from_others_by_where_psql_found_it(folder, programs, monkeypatch):
+    def id_of(host, port, name):
+        monkeypatch.setattr(Database, "_state", lambda _: [host, port, name, "18", "t", "f", "f", ""])
+        database = Database("postgres:///any", folder)
+        database.open()
+        return database.id
+
+    assert id_of("127.0.0.1", "5432", "a") == id_of("localhost", "5432", "a") == id_of("::1", "5432", "a")
+    others = [("localhost", "5432", "a"), ("localhost", "5433", "a"), ("localhost", "5432", "b"), ("/tmp", "5432", "a")]
+    assert len({id_of(*other) for other in others}) == 4
 
 
 def test_a_look_at_the_database_does_not_wait_for_a_lock_for_good(folder, database_url, monkeypatch):
@@ -900,17 +963,16 @@ def test_a_reset_that_finds_no_database_keeps_the_files(uploading, folder):
         run.stop()
 
 
-def test_each_database_has_its_own_files(folder, programs):
-    def uploads(url):
-        run = plain_run(folder, database_url=url)
-        run.stop()
-        return run.uploads
+@needs_node
+def test_a_file_belongs_to_the_database_that_the_site_has(uploading):
+    without = upload(uploading).json()["data"]["id"]
+    uploading.manifest.migrations = "migrations"
+    uploading.database = SimpleNamespace(id="mine")
+    uploading.write_config()
+    with_one = upload(uploading).json()["data"]["id"]
 
-    mine = uploads("postgres://postgres:a@localhost/mine")
-    for same in ("postgres://postgres:b@127.0.0.1:5432/mine?sslmode=disable", "postgresql://other@[::1]/mine"):
-        assert uploads(same) == mine
-    others = ("localhost/other", "localhost:5433/mine", "db.example.com/mine", "/mine?host=/tmp")
-    assert len({mine, uploads(None), *(uploads(f"postgres://{address}") for address in others)}) == 6
+    facts = [json.loads((uploading.uploads / f"{id}.json").read_text()) for id in (without, with_one)]
+    assert [fact["database"] for fact in facts] == [None, "mine"]
 
 
 @needs_node
