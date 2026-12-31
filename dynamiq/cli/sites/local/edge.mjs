@@ -45,12 +45,10 @@ const REFUSED_RESPONSE = new Set([
 ]);
 const OWN_COOKIES = new Set(["__host-dynamiq-site", "__host-dynamiq-site-sign-in"]);
 
-const { privateKey, publicKey } = generateKeyPairSync("ec", { namedCurve: "P-256" });
-const jwk = publicKey.export({ format: "jwk" });
-const kid = createHash("sha256")
-  .update(`{"crv":"P-256","kty":"EC","x":"${jwk.x}","y":"${jwk.y}"}`)
-  .digest("base64url");
-const keySet = { keys: [{ kty: "EC", crv: "P-256", x: jwk.x, y: jwk.y, kid, use: "sig", alg: "ES256" }] };
+const { privateKey, publicKey } = generateKeyPairSync("ml-dsa-65");
+const { kty, alg, pub } = publicKey.export({ format: "jwk" });
+const kid = createHash("sha256").update(JSON.stringify({ alg, kty, pub })).digest("base64url");
+const keySet = { keys: [{ kty, alg, pub, kid, use: "sig" }] };
 
 function config() {
   return JSON.parse(readFileSync(CONFIG_FILE, "utf8"));
@@ -62,7 +60,7 @@ function b64(value) {
 
 function signIdentity(cfg) {
   const now = Math.floor(Date.now() / 1000);
-  const body = `${b64({ alg: "ES256", kid, typ: TOKEN_TYPE })}.${b64({
+  const body = `${b64({ alg, kid, typ: TOKEN_TYPE })}.${b64({
     iss: "dynamiq",
     aud: [cfg.audience],
     sub: cfg.visitor.user_id,
@@ -72,7 +70,7 @@ function signIdentity(cfg) {
     name: cfg.visitor.name,
     org_id: cfg.visitor.org_id,
   })}`;
-  const signature = sign("sha256", Buffer.from(body), { key: privateKey, dsaEncoding: "ieee-p1363" });
+  const signature = sign(null, Buffer.from(body), privateKey);
   return `${body}.${signature.toString("base64url")}`;
 }
 
@@ -83,9 +81,8 @@ function verifyIdentity(token, cfg) {
     const h = JSON.parse(Buffer.from(header, "base64url"));
     const p = JSON.parse(Buffer.from(payload, "base64url"));
     const valid =
-      h.alg === "ES256" && h.typ === TOKEN_TYPE && h.kid === kid &&
-      verify("sha256", Buffer.from(`${header}.${payload}`), { key: publicKey, dsaEncoding: "ieee-p1363" },
-        Buffer.from(signature, "base64url")) &&
+      h.alg === alg && h.typ === TOKEN_TYPE && h.kid === kid &&
+      verify(null, Buffer.from(`${header}.${payload}`), publicKey, Buffer.from(signature, "base64url")) &&
       p.iss === "dynamiq" && [].concat(p.aud).includes(cfg.audience) && p.sub;
     if (!valid) return "identity_invalid";
     return p.exp + 5 < Date.now() / 1000 ? "identity_expired" : "";
