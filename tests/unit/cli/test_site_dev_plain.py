@@ -864,6 +864,7 @@ def test_files_stay_for_the_next_run(uploading, folder):
         assert eventually(again.healthy)
         assert not unfinished.exists()
         assert requests.get(f"{again.edge_url}/show/{kept}", timeout=5).content == PDF
+        assert error_code(ask_gateway(again, "POST", f"/v1/files/{late}/keep")) == (404, "file_not_found")
 
         assert upload(again).status_code == 201
         assert not late_facts.exists()
@@ -873,9 +874,54 @@ def test_files_stay_for_the_next_run(uploading, folder):
     emptied = plain_run(folder, reset=True)
     emptied.start()
     try:
+        assert (emptied.uploads / kept).exists()  # The first update may still find a mistake.
+        emptied.update(local.read_manifest(folder))
         assert list(emptied.uploads.iterdir()) == []
+        assert eventually(emptied.healthy)
+        kept = keep(emptied)
+        emptied.update(local.read_manifest(folder))
+        assert (emptied.uploads / kept).exists()
     finally:
         emptied.stop()
+
+
+@needs_node
+def test_a_reset_that_finds_no_database_keeps_the_files(uploading, folder):
+    kept = keep(uploading)
+    uploading.stop()
+
+    run = plain_run(folder, reset=True)
+    run.start()
+    try:
+        with pytest.raises(DatabaseError, match="Give its address with --database"):
+            run.update(with_database(folder))
+        assert (run.uploads / kept).exists()
+    finally:
+        run.stop()
+
+
+def test_each_database_has_its_own_files(folder, programs):
+    def uploads(url):
+        run = plain_run(folder, database_url=url)
+        run.stop()
+        return run.uploads
+
+    mine = uploads("postgres://postgres:a@localhost/mine")
+    for same in ("postgres://postgres:b@127.0.0.1:5432/mine?sslmode=disable", "postgresql://other@[::1]/mine"):
+        assert uploads(same) == mine
+    others = ("localhost/other", "localhost:5433/mine", "db.example.com/mine", "/mine?host=/tmp")
+    assert len({mine, uploads(None), *(uploads(f"postgres://{address}") for address in others)}) == 6
+
+
+@needs_node
+def test_the_gateway_goes_on_after_a_file_cannot_be_saved(uploading):
+    file = upload(uploading).json()["data"]["id"]
+    uploading.uploads.chmod(0o500)
+    try:
+        assert error_code(ask_gateway(uploading, "POST", f"/v1/files/{file}/keep")) == (500, "internal")
+    finally:
+        uploading.uploads.chmod(0o700)
+    assert ask_gateway(uploading, "POST", f"/v1/files/{file}/keep").status_code == 200
 
 
 def replace_node(folder, monkeypatch, script):

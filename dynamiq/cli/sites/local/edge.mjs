@@ -273,14 +273,14 @@ function runSchedule(res, name, cfg) {
   request.end();
 }
 
-// answering ends a request whose handling fails with an error page, so that the edge goes on.
-function answering(handle) {
+// answering ends a request whose handling fails with what `fail` answers, so that the server goes on.
+function answering(handle, server = "edge", fail = (res) => edgePage(res, 502, "The request could not be passed on.")) {
   return (req, res) => {
     try {
       handle(req, res);
     } catch (err) {
-      console.log(`edge: ${req.method} ${req.url} failed: ${err.message}`);
-      if (!res.headersSent) edgePage(res, 502, "The request could not be passed on.");
+      console.log(`${server}: ${req.method} ${req.url} failed: ${err.message}`);
+      if (!res.headersSent) fail(res);
       else res.destroy();
     }
   };
@@ -645,7 +645,14 @@ function call(req, res, body) {
   answer(res, { content: data?.content ?? null, structured_content: data?.structured_content ?? null });
 }
 
-const gateway = http.createServer((req, res) => {
+const answeringSite = (handle) => answering(handle, "gateway", (res) => {
+  res.writeHead(500, { "content-type": "application/json" });
+  res.end(JSON.stringify({
+    error: { code: "internal", message: "An unexpected error occurred. Please try again later." },
+  }));
+});
+
+const gateway = http.createServer(answeringSite((req, res) => {
   if (req.method === "GET" && req.url === "/v1/signing-keys") {
     res.writeHead(200, { "content-type": "application/json", "cache-control": "public, max-age=300" });
     res.end(JSON.stringify(keySet));
@@ -655,7 +662,7 @@ const gateway = http.createServer((req, res) => {
     let body = "";
     req.setEncoding("utf8");
     req.on("data", (chunk) => (body += chunk));
-    req.on("end", () => call(req, res, body));
+    req.on("end", () => answeringSite(() => call(req, res, body))(req, res));
     return;
   }
   const [, id, action = ""] = /^\/v1\/files\/([^/?]+)(\/[a-z]+)?$/.exec(req.url) ?? [];
@@ -667,7 +674,7 @@ const gateway = http.createServer((req, res) => {
   }
   res.writeHead(404, { "content-type": "application/json" });
   res.end(JSON.stringify({ error: { code: "not_found", message: "Not found." } }));
-});
+}));
 
 // Without Docker, nothing else would end the edge and the site when the CLI is killed. The ports are
 // free at once for the next run, while the site has a moment to end by itself.

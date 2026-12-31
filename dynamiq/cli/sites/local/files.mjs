@@ -134,14 +134,23 @@ function save(file) {
   renameSync(`${path}.tmp`, path);
 }
 
-// findFile returns a file of the site, or nothing when there is none with this ID.
-export function findFile(id) {
+function read(id) {
   if (!ID.test(id)) return undefined;
   try {
     return JSON.parse(readFileSync(join(FOLDER, `${id.toLowerCase()}.json`), "utf8"));
   } catch {
     return undefined;
   }
+}
+
+function isExpired(file) {
+  return !file.kept_at && Date.now() - Date.parse(file.uploaded_at) > KEEP_WITHIN_MS;
+}
+
+// findFile returns a file of the site, or nothing when there is none with this ID, or none any more.
+export function findFile(id) {
+  const file = read(id);
+  return file && !isExpired(file) ? file : undefined;
 }
 
 export function findKeptFile(id) {
@@ -171,9 +180,9 @@ function takenSize() {
   let size = arriving;
   for (const name of readdirSync(FOLDER)) {
     if (!name.endsWith(".json")) continue;
-    const file = findFile(name.slice(0, -5));
+    const file = read(name.slice(0, -5));
     if (!file) continue;
-    if (!file.kept_at && Date.now() - Date.parse(file.uploaded_at) > KEEP_WITHIN_MS) deleteFile(file.id);
+    if (isExpired(file)) deleteFile(file.id);
     else size += file.size;
   }
   return size;

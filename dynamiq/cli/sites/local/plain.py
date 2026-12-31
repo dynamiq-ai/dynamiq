@@ -160,6 +160,7 @@ class Database:
         # Every process of this computer can see the arguments of psql, so the password stays out.
         query = f"?{parts.query}" if parts.query else ""
         self._url = f"postgresql://{f'{name}@' if name else ''}{address}{parts.path}{query}"
+        self.id = _database_id(parts)
         self._password = unquote(password)
         self._login_password = secrets.token_hex(16)
         self._root = root
@@ -296,6 +297,14 @@ COMMENT ON SCHEMA dynamiq IS '{mark}';
         return {**os.environ, "PGCONNECT_TIMEOUT": "10", **({"PGPASSWORD": self._password} if self._password else {})}
 
 
+def _database_id(parts: SplitResult) -> str:
+    """What tells the database from any other, whoever signs in to it and however."""
+    server = parts.netloc.rpartition("@")[2].lower().removesuffix(":5432")
+    server = re.sub(r"^(127\.0\.0\.1|\[::1\])(?=:|$)", "localhost", server)
+    query = [(k, v) for k, v in sorted(parse_qsl(parts.query)) if k in ("host", "port", "dbname")]
+    return hashlib.sha256(json.dumps([server, parts.path, query]).encode()).hexdigest()[:10]
+
+
 def _copy_file(folder: Path, migration: Migration, target: Path) -> None:
     try:
         content = (folder / migration.name).read_bytes()
@@ -334,8 +343,6 @@ def _address(parts: SplitResult, host: str, port: str, name: str) -> str:
 class PlainRun(BaseRun):
     """A run without Docker: its two processes, and the database it was given."""
 
-    UPLOADS_FOLDER = "no-docker"
-
     host: str = LOCALHOST
     public_url: str | None = None
     database_url: str | None = None
@@ -354,6 +361,7 @@ class PlainRun(BaseRun):
         self.database = Database(self.database_url, self.root) if self.database_url else None
         super().__post_init__()
         self.copy = Copy(self.root)
+        self._reset_uploads = self.reset
         self._sql_folder: str | None = None
         self._digests: dict[str, tuple[tuple[int, ...], str]] = {}
 
@@ -365,6 +373,10 @@ class PlainRun(BaseRun):
     def first_manifest(self) -> Manifest:
         # The first update reads the real one, whose mistakes can be mended while the edge runs.
         return Manifest(health="/", migrations=None)
+
+    @property
+    def uploads_folder(self) -> str:
+        return f"no-docker-{self.database.id}" if self.database else "no-docker"
 
     @property
     def url(self) -> str:
@@ -399,8 +411,6 @@ class PlainRun(BaseRun):
         self._check_node()
         self.site_port, self.gateway_port = _free_ports(2)
         self.write_config()
-        if self.reset and self.manifest.migrations is None:
-            self.forget_uploads()
         self._start_edge()
         self.announce()
 
@@ -429,9 +439,10 @@ class PlainRun(BaseRun):
         if manifest.migrations is not None:
             self._open_database()
             ran = self.database.migrate(self.root, manifest.migrations, self.reset)
-            if self.reset:
-                self.forget_uploads()
             self.reset = False
+        if self._reset_uploads:  # Only now, as the records of the files are still there when an SQL file fails.
+            self.forget_uploads()
+            self._reset_uploads = False
         same_env = (manifest.migrations is None) == (self.manifest.migrations is None)
         self.manifest = manifest
         if not (same_env and self.running(self.site)):
