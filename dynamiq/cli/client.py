@@ -134,6 +134,15 @@ class ApiClient:
     ) -> Any:
         return self._request("DELETE", path, headers=headers, params=params, json=json, data=data)
 
+    def stream(self, path: str, *, timeout: float | None) -> Any:
+        """GET `path` as a stream, in one attempt. `timeout` is how long to wait for the next
+        bytes, so reading a log that still grows ends with requests.ConnectionError once it has
+        been quiet that long. None waits forever.
+        """
+        url = urljoin(self._settings.api_host.rstrip("/") + "/", path.lstrip("/"))
+        headers = {"Authorization": f"Bearer {self._settings.api_key}"}
+        return self._client.get(url, headers=headers, stream=True, timeout=(30.0, timeout))
+
     def _request_once(self, method, path, **kwargs):
         """One attempt, no retry - the undecorated call.
 

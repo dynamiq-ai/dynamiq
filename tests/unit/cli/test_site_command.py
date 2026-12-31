@@ -1,0 +1,532 @@
+import io
+import json
+import tarfile
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from types import SimpleNamespace
+
+import pytest
+from click.testing import CliRunner
+
+from dynamiq.cli.client import ApiClient
+from dynamiq.cli.commands import site as site_module
+from dynamiq.cli.commands.context import DynamiqCtx
+from dynamiq.cli.commands.site import site
+from dynamiq.cli.config import Settings
+from dynamiq.cli.sites.link import LINK_FILE, MANIFEST_FILE
+
+SITE_ID = "site-1"
+
+
+def response(status: int, body: dict):
+    return SimpleNamespace(status_code=status, text=json.dumps(body), json=lambda: body)
+
+
+class LogStream:
+    def __init__(self, lines):
+        self.status_code = 200
+        self.lines = lines
+        self.closed = False
+        self.raw = SimpleNamespace(shutdown=lambda: None)
+
+    def iter_lines(self):
+        if callable(self.lines):
+            yield from (line.encode() for line in self.lines())
+            return
+        for line in self.lines:
+            yield line.encode()
+
+    def close(self):
+        self.closed = True
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        self.close()
+
+
+class FakeApi:
+    """Answers each (method, path) from a list, one entry per call, repeating the last."""
+
+    def __init__(self, answers=None, logs=None):
+        self.answers = answers or {}
+        self.logs = logs or {}
+        self.calls = []
+
+    def _answer(self, method, path, **kwargs):
+        self.calls.append((method, path, kwargs))
+        if method == "POST" and kwargs.get("files"):
+            handle = kwargs["files"]["source"][1]
+            kwargs["uploaded"] = handle.read()
+        queue = self.answers.get((method, path))
+        if not queue:
+            return response(200, {"data": {}})
+        return queue.pop(0) if len(queue) > 1 else queue[0]
+
+    def get(self, path, **kwargs):
+        return self._answer("GET", path, **kwargs)
+
+    def post(self, path, **kwargs):
+        return self._answer("POST", path, **kwargs)
+
+    def stream(self, path, *, timeout):
+        self.calls.append(("STREAM", path, {"timeout": timeout}))
+        log = self.logs.get(path, [])
+        if isinstance(log, Exception):
+            raise log
+        if isinstance(log, tuple):
+            delay, log = log
+            time.sleep(delay)
+        return LogStream(log)
+
+    def paths(self, method):
+        return [path for m, path, _ in self.calls if m == method]
+
+
+@pytest.fixture
+def folder(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("DYNAMIQ_SITE_ID", raising=False)
+    monkeypatch.setattr(site_module, "POLL_SECONDS", 0)
+    return tmp_path
+
+
+def linked(folder, site_id=SITE_ID):
+    (folder / MANIFEST_FILE).write_text("name: test\n")
+    (folder / LINK_FILE).parent.mkdir(exist_ok=True)
+    (folder / LINK_FILE).write_text(json.dumps({"site_id": site_id}))
+
+
+def run(api, args, api_host="https://api.getdynamiq.ai"):
+    dctx = DynamiqCtx()
+    dctx.settings = Settings(project_id="proj-1", api_host=api_host)
+    dctx.api = api
+    return CliRunner().invoke(site, args, obj=dctx)
+
+
+def site_body(**overrides):
+    body = {
+        "id": SITE_ID,
+        "name": "Test",
+        "url": "https://test.dynamiq.site",
+        "status": "live",
+        "live_version": {"id": "v-2", "version": 2},
+        "problems": [],
+    }
+    return {**body, **overrides}
+
+
+def test_create_links_the_folder(folder):
+    api = FakeApi({("POST", "/v1/sites"): [response(201, {"data": site_body(status="not_published")})]})
+
+    result = run(api, ["create", "--name", "Test"])
+
+    assert result.exit_code == 0, result.output
+    assert api.calls[0][2]["json"] == {"project_id": "proj-1", "name": "Test"}
+    assert json.loads((folder / LINK_FILE).read_text()) == {"site_id": SITE_ID}
+
+
+def test_create_refuses_a_linked_folder(folder):
+    linked(folder)
+
+    result = run(FakeApi(), ["create", "--name", "Test"])
+
+    assert result.exit_code == 1
+    assert "linked to site site-1 already" in result.output
+
+
+def test_create_links_the_root_from_a_subfolder(folder, monkeypatch):
+    (folder / MANIFEST_FILE).write_text("name: test\n")
+    (folder / "web").mkdir()
+    monkeypatch.chdir(folder / "web")
+    api = FakeApi({("POST", "/v1/sites"): [response(201, {"data": site_body()})]})
+
+    result = run(api, ["create", "--name", "Test"])
+
+    assert result.exit_code == 0, result.output
+    assert (folder / LINK_FILE).exists()
+    assert not (folder / "web" / LINK_FILE).exists()
+
+
+def _ctx(api):
+    dctx = DynamiqCtx()
+    dctx.settings = Settings(project_id="proj-1")
+    dctx.api = api
+    return dctx
+
+
+def test_link_checks_the_site_first(folder):
+    api = FakeApi(
+        {("GET", "/v1/sites/missing"): [response(404, {"error": {"code": "not_found", "message": "site not found"}})]}
+    )
+
+    result = run(api, ["link", "missing"])
+
+    assert result.exit_code == 1
+    assert "site not found" in result.output
+    assert not (folder / LINK_FILE).exists()
+
+
+def test_a_command_without_a_site_says_how_to_get_one(folder):
+    result = run(FakeApi(), ["status"])
+
+    assert result.exit_code == 1
+    assert "dynamiq site create" in result.output
+
+
+def test_the_site_option_wins_over_the_link(folder):
+    linked(folder)
+    api = FakeApi({("GET", "/v1/sites/other"): [response(200, {"data": site_body(id="other")})]})
+
+    result = run(api, ["status", "--site", "other"])
+
+    assert result.exit_code == 0, result.output
+    assert api.paths("GET")[0] == "/v1/sites/other"
+
+
+def test_push_uploads_and_waits_for_the_build(folder):
+    linked(folder)
+    (folder / "server.ts").write_text("export {}\n")
+    (folder / ".env").write_text("SECRET=1\n")
+    version = {"id": "v-3", "version": 3}
+    api = FakeApi(
+        {
+            ("POST", f"/v1/sites/{SITE_ID}/versions"): [response(201, {"data": {**version, "status": "building"}})],
+            ("GET", "/v1/site-versions/v-3"): [
+                response(200, {"data": {**version, "status": "building"}}),
+                response(200, {"data": {**version, "status": "ready"}}),
+            ],
+        }
+    )
+
+    result = run(api, ["push"])
+
+    assert result.exit_code == 0, result.output
+    assert "Version 3 is ready" in result.output
+    upload = next(kwargs for method, _, kwargs in api.calls if method == "POST")
+    with tarfile.open(fileobj=io.BytesIO(upload["uploaded"]), mode="r:gz") as archive:
+        names = archive.getnames()
+    assert sorted(names) == [MANIFEST_FILE, "server.ts"]
+
+
+def test_push_shows_the_build_log_when_it_fails(folder):
+    linked(folder)
+    failed = {"id": "v-3", "version": 3, "status": "failed", "error": "npm ci failed"}
+    api = FakeApi(
+        {
+            ("POST", f"/v1/sites/{SITE_ID}/versions"): [response(201, {"data": {**failed, "status": "building"}})],
+            ("GET", "/v1/site-versions/v-3"): [response(200, {"data": failed})],
+        },
+        logs={"/v1/site-versions/v-3/logs": ["step 1", "npm ERR! missing script"]},
+    )
+
+    result = run(api, ["push"])
+
+    assert result.exit_code == 1
+    assert "npm ERR! missing script" in result.output
+    assert "npm ci failed" in result.output
+
+
+def test_push_needs_the_manifest(folder):
+    (folder / LINK_FILE).parent.mkdir()
+    (folder / LINK_FILE).write_text(json.dumps({"site_id": SITE_ID}))
+
+    result = run(FakeApi(), ["push"])
+
+    assert result.exit_code == 1
+    assert MANIFEST_FILE in result.output
+
+
+def test_push_reports_a_refused_upload(folder):
+    linked(folder)
+    (folder / "config.ts").write_text("x\n")
+    refusal = {"error": {"code": "secret_found", "message": "config.ts:1 looks like an API key"}}
+    api = FakeApi({("POST", f"/v1/sites/{SITE_ID}/versions"): [response(400, refusal)]})
+
+    result = run(api, ["push"])
+
+    assert result.exit_code == 1
+    assert "config.ts:1 looks like an API key" in result.output
+
+
+def publish_api(publish_answers, migrations=None, connectors=None, deployment_status="succeeded"):
+    version = {"id": "v-2", "version": 2, "status": "ready", "migrations": migrations or []}
+    deployment = {"id": "d-1", "site_version": {"id": "v-2", "version": 2}}
+    return FakeApi(
+        {
+            ("GET", f"/v1/sites/{SITE_ID}/versions"): [
+                response(200, {"data": [{"id": "v-3", "version": 3, "status": "failed"}, version]})
+            ],
+            ("GET", "/v1/site-versions/v-2"): [response(200, {"data": version})],
+            ("POST", "/v1/site-versions/v-2/publish"): publish_answers,
+            ("GET", "/v1/site-deployments/d-1"): [
+                response(200, {"data": {**deployment, "status": "migrating"}}),
+                response(200, {"data": {**deployment, "status": deployment_status, "error": "boom"}}),
+            ],
+            ("GET", f"/v1/sites/{SITE_ID}"): [response(200, {"data": site_body()})],
+            ("GET", f"/v1/sites/{SITE_ID}/connectors"): [response(200, {"data": connectors or []})],
+        },
+        logs={"/v1/site-deployments/d-1/logs": ["migration 002 failed"]},
+    )
+
+
+def test_publish_picks_the_newest_built_version_and_lists_what_waits(folder):
+    linked(folder)
+    connectors = [
+        {
+            "connector": {"slug": "gmail", "name": "Gmail"},
+            "account": None,
+            "tools": [{"name": "send_email", "confirmed_at": None}],
+        }
+    ]
+    api = publish_api([response(201, {"data": {"id": "d-1"}})], connectors=connectors)
+
+    result = run(api, ["publish"])
+
+    assert result.exit_code == 0, result.output
+    assert "Version 2 is live at https://test.dynamiq.site" in result.output
+    assert "Gmail: no account is connected." in result.output
+    assert "Gmail: nobody has confirmed send_email." in result.output
+    assert "https://app.getdynamiq.ai/sites/site-1" in result.output
+    publish = [kwargs for method, path, kwargs in api.calls if path.endswith("/publish")]
+    assert publish == [{"json": {"confirm": False}}]
+
+
+def test_publish_succeeds_when_reading_the_live_site_fails(folder):
+    linked(folder)
+    api = publish_api([response(201, {"data": {"id": "d-1"}})])
+    api.answers[("GET", f"/v1/sites/{SITE_ID}")] = [response(503, {"error": {"message": "unavailable"}})]
+
+    result = run(api, ["publish"])
+
+    assert result.exit_code == 0, result.output
+    assert "warning: Could not read the site" in result.output
+    assert "Version 2 is live." in result.output
+
+
+def test_publish_without_a_terminal_needs_yes_for_a_confirmation(folder):
+    linked(folder)
+    refusal = {"error": {"code": "confirmation_required", "message": "version 1 predates 002_drop.sql"}}
+    api = publish_api([response(409, refusal)])
+
+    result = run(api, ["publish"])
+
+    assert result.exit_code == 1
+    assert "version 1 predates 002_drop.sql" in result.output
+    assert "--yes" in result.output
+
+
+def test_publish_with_yes_confirms(folder):
+    linked(folder)
+    migrations = [{"name": "002_drop.sql", "warnings": ["drops column email"], "applied": False}]
+    api = publish_api([response(201, {"data": {"id": "d-1"}})], migrations=migrations)
+
+    result = run(api, ["publish", "--yes"])
+
+    assert result.exit_code == 0, result.output
+    assert "warning: drops column email" in result.output
+    publish = [kwargs for method, path, kwargs in api.calls if path.endswith("/publish")]
+    assert publish == [{"json": {"confirm": True}}]
+
+
+def test_publish_shows_the_log_when_it_fails(folder):
+    linked(folder)
+    api = publish_api([response(201, {"data": {"id": "d-1"}})], deployment_status="failed")
+
+    result = run(api, ["publish"])
+
+    assert result.exit_code == 1
+    assert "migration 002 failed" in result.output
+    assert "The live version stays as it was." in result.output
+
+
+def test_publish_refuses_a_version_that_is_not_built(folder):
+    linked(folder)
+
+    result = run(publish_api([]), ["publish", "--version", "3"])
+
+    assert result.exit_code == 1
+    assert "Version 3 is failed" in result.output
+
+
+def test_status_json_prints_only_json(folder):
+    linked(folder)
+    api = FakeApi(
+        {
+            ("GET", f"/v1/sites/{SITE_ID}"): [
+                response(200, {"data": site_body(problems=[{"code": "crashing", "message": "It keeps crashing."}])})
+            ]
+        }
+    )
+
+    result = CliRunner(mix_stderr=False).invoke(site, ["status", "--json"], obj=_ctx(api))
+
+    assert result.exit_code == 0, result.output
+    data = json.loads(result.stdout)
+    assert data["problems"][0]["code"] == "crashing"
+    assert data["waiting_for_a_person"] == []
+
+
+@pytest.fixture
+def quick_logs(monkeypatch):
+    monkeypatch.setattr(site_module, "LOG_FIRST_SECONDS", 1.0)
+    monkeypatch.setattr(site_module, "LOG_IDLE_SECONDS", 0.1)
+    monkeypatch.setattr(site_module, "LOG_READ_SECONDS", 0.5)
+
+
+def quiet_after(*lines):
+    def iterate():
+        yield from lines
+        threading.Event().wait(5)
+
+    return iterate
+
+
+def test_logs_stops_when_quiet_unless_following(folder, quick_logs):
+    linked(folder)
+    api = FakeApi(logs={f"/v1/sites/{SITE_ID}/logs": quiet_after("listening on 8080")})
+
+    start = time.monotonic()
+    result = run(api, ["logs"])
+
+    assert result.exit_code == 0, result.output
+    assert "listening on 8080" in result.output
+    assert time.monotonic() - start < 1
+
+    api.logs[f"/v1/sites/{SITE_ID}/logs"] = ["listening on 8080"]
+    follow = run(api, ["logs", "--follow"])
+    assert follow.exit_code == 0
+    assert "listening on 8080" in follow.output
+
+
+@pytest.fixture
+def quiet_server():
+    """An API whose log has one line, and then stays open without another one."""
+    ended = threading.Event()
+
+    class Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def do_GET(self):
+            self.send_response(200)
+            self.send_header("Transfer-Encoding", "chunked")
+            self.end_headers()
+            line = b"listening on 8080\n"
+            self.wfile.write(b"%x\r\n%s\r\n" % (len(line), line))
+            self.wfile.flush()
+            ended.wait(10)
+            self.close_connection = True
+
+        def log_message(self, *args):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    yield f"http://127.0.0.1:{server.server_port}"
+    ended.set()
+    server.shutdown()
+    server.server_close()
+
+
+def test_logs_of_a_quiet_site_end_although_the_connection_stays_open(folder, quick_logs, quiet_server):
+    linked(folder)
+    api = ApiClient(Settings(project_id="proj-1", api_host=quiet_server, api_key="token"))
+
+    start = time.monotonic()
+    result = run(api, ["logs"])
+
+    assert result.exit_code == 0, result.output
+    assert result.output == "listening on 8080\n"
+    assert time.monotonic() - start < 5
+
+
+def test_logs_of_a_site_that_never_pauses_end(folder, quick_logs):
+    linked(folder)
+
+    def busy():
+        while True:
+            time.sleep(0.01)
+            yield "GET /healthz 200"
+
+    api = FakeApi(logs={f"/v1/sites/{SITE_ID}/logs": busy})
+
+    start = time.monotonic()
+    result = run(api, ["logs"])
+
+    assert result.exit_code == 0, result.output
+    assert "GET /healthz 200" in result.output
+    assert time.monotonic() - start < 2
+
+
+def test_logs_wait_longer_for_the_first_line_than_between_lines(folder, quick_logs):
+    linked(folder)
+    api = FakeApi(logs={f"/v1/sites/{SITE_ID}/logs": (0.3, quiet_after("built"))})
+
+    result = run(api, ["logs"])
+
+    assert result.exit_code == 0, result.output
+    assert "built" in result.output
+
+
+def test_logs_of_a_version(folder):
+    linked(folder)
+    api = FakeApi(
+        {("GET", f"/v1/sites/{SITE_ID}/versions"): [response(200, {"data": [{"id": "v-2", "version": 2}]})]},
+        logs={"/v1/site-versions/v-2/logs": ["built"]},
+    )
+
+    result = run(api, ["logs", "--version", "2"])
+
+    assert result.exit_code == 0, result.output
+    assert "built" in result.output
+
+
+@pytest.mark.parametrize(
+    ("api_host", "expected"),
+    [
+        ("https://api.getdynamiq.ai", "https://app.getdynamiq.ai/sites/x"),
+        ("https://api.dynamiq.example.com/", "https://app.dynamiq.example.com/sites/x"),
+        ("http://localhost:8080", None),
+    ],
+)
+def test_dashboard_url(api_host, expected):
+    assert site_module._dashboard_url(Settings(api_host=api_host), "/sites/x") == expected
+
+
+def test_logs_are_utf8(folder):
+    linked(folder)
+    api = FakeApi(logs={f"/v1/sites/{SITE_ID}/logs": ["déjà vu"]})
+
+    result = run(api, ["logs"])
+
+    assert result.exit_code == 0
+    assert "déjà vu" in result.output
+
+
+def test_an_empty_log_is_not_an_error(folder, quick_logs):
+    linked(folder)
+    api = FakeApi(logs={f"/v1/sites/{SITE_ID}/logs": (5, [])})
+
+    result = run(api, ["logs"])
+
+    assert result.exit_code == 0, result.output
+
+
+def test_list_reads_every_page(folder):
+    first = [site_body(id=f"s-{i}") for i in range(site_module.PAGE_SIZE)]
+    api = FakeApi(
+        {
+            ("GET", "/v1/sites"): [
+                response(200, {"data": first}),
+                response(200, {"data": [site_body(id="s-last")]}),
+            ]
+        }
+    )
+
+    result = run(api, ["list", "--json"])
+
+    assert result.exit_code == 0, result.output
+    assert len(json.loads(result.output)) == site_module.PAGE_SIZE + 1
+    assert [kwargs["params"]["page"] for _, _, kwargs in api.calls] == [1, 2]

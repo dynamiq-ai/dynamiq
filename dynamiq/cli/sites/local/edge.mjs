@@ -1,0 +1,395 @@
+// The stand-ins that `dynamiq site dev` runs next to a site, with nothing but Node's own modules:
+//
+// - On port 8080, the edge, which takes the place of Dynamiq's in front of the site. It signs the
+//   Dynamiq-Identity header for the builder, keeps only the cookies a site may use, and sets the
+//   browser policy a live site gets.
+// - On port 8081, the gateway for calls to connected services. It serves the signing keys and
+//   answers calls from the files under samples/, after the checks Dynamiq makes: the tool is
+//   declared, the visitor's identity is valid, and the limit per minute holds.
+//
+// The configuration comes from /config/config.json, which the CLI writes and rewrites; it is read
+// again for every request.
+import { createHash, generateKeyPairSync, sign, verify } from "node:crypto";
+import { readFileSync } from "node:fs";
+import http from "node:http";
+import { pipeline } from "node:stream";
+
+const CONFIG_FILE = "/config/config.json";
+const SAMPLES = "/project/samples";
+const SITE = { host: "site", port: 8080 };
+const TOKEN_TYPE = "site-identity+jwt";
+const IDENTITY_TTL = 60;
+
+const SITE_POLICY = [
+  "default-src 'self'",
+  "script-src 'self' 'unsafe-inline'",
+  "style-src 'self' 'unsafe-inline'",
+  "img-src 'self' data: blob:",
+  "media-src 'self' data: blob:",
+  "font-src 'self' data:",
+  "worker-src 'self' blob:",
+  "object-src 'none'",
+  "base-uri 'self'",
+  "form-action 'self'",
+  "frame-ancestors 'none'",
+].join("; ");
+
+const FORWARDING = new Set([
+  "cf-connecting-ip", "client-ip", "fastly-client-ip", "forwarded", "true-client-ip", "via",
+  "x-client-ip", "x-cluster-client-ip", "x-forwarded", "x-real-ip", "x-remote-addr", "x-remote-ip",
+]);
+const FORWARDING_PREFIXES = ["x-forwarded-", "x-envoy-", "x-amzn-", "x-original-"];
+const REFUSED_RESPONSE = new Set([
+  "alt-svc", "clear-site-data", "content-security-policy-report-only", "nel", "public-key-pins",
+  "public-key-pins-report-only", "report-to", "reporting-endpoints", "service-worker-allowed",
+]);
+const OWN_COOKIES = new Set(["__host-dynamiq-site", "__host-dynamiq-site-sign-in"]);
+
+const { privateKey, publicKey } = generateKeyPairSync("ml-dsa-65");
+const { kty, alg, pub } = publicKey.export({ format: "jwk" });
+const kid = createHash("sha256").update(JSON.stringify({ alg, kty, pub })).digest("base64url");
+const keySet = { keys: [{ kty, alg, pub, kid, use: "sig" }] };
+
+function config() {
+  return JSON.parse(readFileSync(CONFIG_FILE, "utf8"));
+}
+
+function b64(value) {
+  return Buffer.from(JSON.stringify(value)).toString("base64url");
+}
+
+function signIdentity(cfg) {
+  const now = Math.floor(Date.now() / 1000);
+  const body = `${b64({ alg, kid, typ: TOKEN_TYPE })}.${b64({
+    iss: "dynamiq",
+    aud: [cfg.audience],
+    sub: cfg.visitor.user_id,
+    iat: now,
+    exp: now + IDENTITY_TTL,
+    email: cfg.visitor.email,
+    name: cfg.visitor.name,
+    org_id: cfg.visitor.org_id,
+  })}`;
+  const signature = sign(null, Buffer.from(body), privateKey);
+  return `${body}.${signature.toString("base64url")}`;
+}
+
+// verifyIdentity returns "" for a valid token of this site, or the code of the refusal.
+function verifyIdentity(token, cfg) {
+  const [header, payload, signature, ...more] = token.split(".");
+  try {
+    const h = JSON.parse(Buffer.from(header, "base64url"));
+    const p = JSON.parse(Buffer.from(payload, "base64url"));
+    const valid =
+      !more.length && h.alg === alg && h.typ === TOKEN_TYPE && h.kid === kid &&
+      verify(null, Buffer.from(`${header}.${payload}`), publicKey, Buffer.from(signature, "base64url")) &&
+      p.iss === "dynamiq" && [].concat(p.aud).includes(cfg.audience) && p.sub;
+    if (!valid) return "identity_invalid";
+    return p.exp + 5 < Date.now() / 1000 ? "identity_expired" : "";
+  } catch {
+    return "identity_invalid";
+  }
+}
+
+function siteRequestHeaders(req, cfg) {
+  const headers = {};
+  for (const [name, value] of Object.entries(req.headers)) {
+    const normalized = name.toLowerCase().replaceAll("_", "-");
+    if (normalized.startsWith("dynamiq-") || FORWARDING.has(normalized) ||
+      FORWARDING_PREFIXES.some((prefix) => normalized.startsWith(prefix)) || normalized === "cookie") {
+      continue;
+    }
+    headers[name] = value;
+  }
+  const cookies = (req.headers.cookie ?? "")
+    .split(";")
+    .map((c) => c.trim())
+    .filter((c) => isSiteCookie(c.split("=")[0]));
+  if (cookies.length) headers.cookie = cookies.join("; ");
+  headers["x-forwarded-for"] = req.socket.remoteAddress ?? "";
+  headers["x-forwarded-host"] = req.headers.host ?? "";
+  headers["x-forwarded-proto"] = "http";
+  headers["dynamiq-identity"] = signIdentity(cfg);
+  return headers;
+}
+
+function isSiteCookie(name) {
+  name = name.trim();
+  return name.startsWith("__Host-") && !OWN_COOKIES.has(name.toLowerCase());
+}
+
+function siteResponseHeaders(raw) {
+  const headers = {};
+  const dropped = [];
+  for (const [name, value] of Object.entries(raw)) {
+    const lower = name.toLowerCase();
+    if (lower.startsWith("x-envoy-") || REFUSED_RESPONSE.has(lower) || lower === "dynamiq-dropped-cookies") continue;
+    if (lower === "set-cookie") {
+      const kept = [];
+      for (const line of [].concat(value)) {
+        const [first, ...attributes] = line.split(";");
+        const name = first.split("=")[0].trim();
+        if (!first.includes("=") || !isSiteCookie(name)) {
+          if (name) dropped.push(name);
+          continue;
+        }
+        kept.push([first, ...attributes.filter((a) => a.split("=")[0].trim().toLowerCase() !== "domain")].join(";"));
+      }
+      if (kept.length) headers["set-cookie"] = kept;
+      continue;
+    }
+    headers[name] = value;
+  }
+  if (dropped.length) {
+    headers["dynamiq-dropped-cookies"] = dropped.join(", ");
+    console.log(`edge: dropped cookies ${dropped.join(", ")}: a site may set only cookies named __Host-...`);
+  }
+  const noReferrer = /(^|,)\s*no-referrer\s*(,|$)/i.test([].concat(raw["referrer-policy"] ?? []).join(","));
+  headers["content-security-policy"] = SITE_POLICY;
+  headers["cross-origin-opener-policy"] = "same-origin";
+  headers["cross-origin-resource-policy"] = "same-origin";
+  headers["origin-agent-cluster"] = "?1";
+  headers["referrer-policy"] = noReferrer ? "no-referrer" : "same-origin";
+  headers["x-content-type-options"] = "nosniff";
+  // Strict-Transport-Security is left out: on localhost it would hold every other local server to
+  // HTTPS too.
+  return headers;
+}
+
+function edgePage(res, status, text) {
+  res.writeHead(status, {
+    "content-type": "text/plain; charset=utf-8",
+    "cache-control": "no-store",
+    "content-security-policy": "default-src 'none'",
+  });
+  res.end(text + "\n");
+}
+
+const edge = http.createServer((req, res) => {
+  const cfg = config();
+  if (req.url === "/_dynamiq/health") {
+    const check = http.get({ ...SITE, path: cfg.health, timeout: 5000 }, (r) => {
+      r.resume();
+      edgePage(res, r.statusCode >= 200 && r.statusCode < 300 ? 200 : 503, String(r.statusCode));
+    });
+    check.on("error", () => edgePage(res, 503, "not answering"));
+    check.on("timeout", () => check.destroy());
+    return;
+  }
+  if (req.url.startsWith("/_dynamiq/")) {
+    edgePage(res, 404, "Paths under /_dynamiq/ are answered by Dynamiq, never by the site.");
+    return;
+  }
+  const upstream = http.request({ ...SITE, method: req.method, path: req.url, headers: siteRequestHeaders(req, cfg) }, (r) => {
+    res.writeHead(r.statusCode, r.statusMessage, siteResponseHeaders(r.headers));
+    // Either side going away ends the other, as it does live: a stream the visitor closed stops at
+    // the site, and an answer the site broke off reaches the browser broken off.
+    pipeline(r, res, () => upstream.destroy());
+  });
+  upstream.on("error", () => {
+    if (!res.headersSent) edgePage(res, 502, "The site is not answering. Its output above says why.");
+    else res.destroy();
+  });
+  res.on("close", () => {
+    if (!res.writableFinished) upstream.destroy();
+  });
+  pipeline(req, upstream, () => {});
+});
+
+function writeHead(socket, status, message, headers) {
+  let head = `HTTP/1.1 ${status} ${message}\r\n`;
+  for (const [name, value] of Object.entries(headers)) {
+    for (const v of [].concat(value)) head += `${name}: ${v}\r\n`;
+  }
+  socket.write(head + "\r\n");
+}
+
+// A WebSocket handshake passes the same rules as any other request, both ways.
+edge.on("upgrade", (req, socket, head) => {
+  const headers = siteRequestHeaders(req, config());
+  headers.connection = "Upgrade";
+  headers.upgrade = req.headers.upgrade;
+  const upstream = http.request({ ...SITE, method: req.method, path: req.url, headers });
+  // The browser's socket is read while the site decides, or its going away would go unnoticed and
+  // leave the site's connection open. What it sends meanwhile is passed on after the upgrade.
+  const early = [head];
+  const keep = (chunk) => early.push(chunk);
+  const leave = () => upstream.destroy();
+  socket.on("data", keep);
+  socket.on("end", leave);
+  socket.on("close", leave);
+  upstream.on("upgrade", (r, siteSocket, siteHead) => {
+    socket.off("data", keep);
+    socket.off("end", leave);
+    socket.off("close", leave);
+    if (socket.destroyed) {
+      siteSocket.destroy();
+      return;
+    }
+    writeHead(socket, 101, r.statusMessage || "Switching Protocols", siteResponseHeaders(r.headers));
+    if (siteHead.length) socket.write(siteHead);
+    for (const chunk of early) if (chunk.length) siteSocket.write(chunk);
+    siteSocket.pipe(socket);
+    socket.pipe(siteSocket);
+    siteSocket.on("error", () => socket.destroy());
+    socket.on("error", () => siteSocket.destroy());
+    siteSocket.on("close", () => socket.destroy());
+    socket.on("close", () => siteSocket.destroy());
+  });
+  upstream.on("response", (r) => {
+    // The site refused the upgrade with an ordinary answer.
+    const kept = siteResponseHeaders(r.headers);
+    kept.connection = "close";
+    delete kept["transfer-encoding"];
+    writeHead(socket, r.statusCode, r.statusMessage, kept);
+    pipeline(r, socket, () => socket.destroy());
+  });
+  upstream.on("error", () => socket.destroy());
+  socket.on("error", () => upstream.destroy());
+  upstream.end();
+});
+
+const STATUS = {
+  limit_reached: 429,
+  not_connected: 409,
+  duplicate_call: 409,
+  provider_error: 502,
+  answer_too_large: 502,
+};
+
+const calls = new Map();
+const idempotent = new Map();
+
+// The codes that --fail gives before a call counts, as live finds them before it runs the call.
+const BEFORE_ADMISSION = new Set(["not_declared", "not_confirmed", "not_connected", "identity_expired", "identity_invalid"]);
+
+const FIRST_CALL = {
+  running: "The first call with this idempotency key is still running.",
+  succeeded: "The first call with this idempotency key succeeded.",
+  failed: "The first call with this idempotency key failed. Use a new key to try again.",
+  unknown: "Nobody can tell whether the first call with this idempotency key did what it should. Look it up at the service before you try again.",
+};
+
+// refuse answers as live does. status is set only for a call that ran, or for one that was made
+// before with the same idempotency key.
+function refuse(res, code, message, { url, status } = {}) {
+  const headers = { "content-type": "application/json" };
+  if (code === "limit_reached") headers["retry-after"] = "10";
+  res.writeHead(STATUS[code] ?? 403, headers);
+  res.end(JSON.stringify({ error: { code, message, url, status } }));
+}
+
+function answer(res, data) {
+  res.writeHead(200, { "content-type": "application/json" });
+  res.end(JSON.stringify({ data }));
+}
+
+function forcedMessage(name, code) {
+  return `This call fails with "${code}" because dynamiq site dev was started with --fail ${name}=${code}.`;
+}
+
+function call(req, res, body) {
+  const cfg = config();
+  if ((req.headers.authorization ?? "") !== `Bearer ${cfg.site_token}`) {
+    res.writeHead(401, { "content-type": "application/json" });
+    res.end(JSON.stringify({ error: { code: "missing_credentials", message: "Send DYNAMIQ_SITE_TOKEN as a bearer token." } }));
+    return;
+  }
+  let payload;
+  try {
+    payload = JSON.parse(body);
+  } catch {
+    res.writeHead(400, { "content-type": "application/json" });
+    res.end(JSON.stringify({ error: { code: "malformed_body", message: "The body is not JSON." } }));
+    return;
+  }
+  const { connector_name: connector, tool } = payload ?? {};
+  const name = `${connector}/${tool}`;
+  const identity = req.headers["dynamiq-identity"];
+  if (identity) {
+    const code = verifyIdentity(identity, cfg);
+    if (code) {
+      console.log(`gateway: ${name} refused: ${code}`);
+      refuse(res, code, code === "identity_expired"
+        ? "The visitor's identity is too old. Pass on the one of the request you are answering."
+        : "The visitor's identity is not valid for this site.");
+      return;
+    }
+  }
+  const max = cfg.connectors?.[connector]?.tools?.[tool];
+  if (!connector || !tool || max === undefined) {
+    console.log(`gateway: ${name} refused: not_declared`);
+    refuse(res, "not_declared", `The site's manifest does not declare the tool "${tool}" of "${connector}". Add it to dynamiq.site.yaml.`);
+    return;
+  }
+  const forced = cfg.failures?.[name];
+  if (forced && BEFORE_ADMISSION.has(forced)) {
+    console.log(`gateway: ${name} refused: ${forced} (--fail)`);
+    const fixable = forced === "not_confirmed" || forced === "not_connected";
+    refuse(res, forced, forcedMessage(name, forced), { url: fixable ? (cfg.dashboard_url ?? undefined) : undefined });
+    return;
+  }
+  const now = Date.now();
+  const recent = (calls.get(name) ?? []).filter((t) => now - t < 60_000);
+  if (recent.length >= max || forced === "limit_reached") {
+    console.log(`gateway: ${name} refused: limit_reached (${forced ? "--fail" : `${max} a minute`})`);
+    refuse(res, "limit_reached", forced ? forcedMessage(name, forced) : `The site called "${tool}" ${max} times in the last minute, its limit.`);
+    return;
+  }
+  const key = req.headers["idempotency-key"];
+  const hash = createHash("sha256").update(body).digest("hex");
+  const first = key ? idempotent.get(key) : undefined;
+  if (first) {
+    // Live never answers a call twice: the second learns only what became of the first.
+    console.log(`gateway: ${name} refused: duplicate_call`);
+    refuse(res, "duplicate_call", first.hash === hash ? FIRST_CALL[first.status] : "The idempotency key was used for a different call.",
+      { status: first.status });
+    return;
+  }
+  calls.set(name, [...recent, now]);
+  const record = { hash, status: "running" };
+  if (key) idempotent.set(key, record);
+  const fail = (code, message, status) => {
+    record.status = status;
+    console.log(`gateway: ${name} failed: ${message}`);
+    refuse(res, code, message, { status });
+  };
+  if (forced) {
+    // An answer too large to read leaves open whether the service did it, as live.
+    fail(forced, forcedMessage(name, forced), forced === "answer_too_large" ? "unknown" : "failed");
+    return;
+  }
+  let data;
+  try {
+    data = JSON.parse(readFileSync(`${SAMPLES}/${connector}/${tool}.json`, "utf8"));
+  } catch (err) {
+    fail("provider_error", err.code === "ENOENT"
+      ? `There is no sample answer for ${name}. Add samples/${connector}/${tool}.json with {"content": ..., "structured_content": ...}.`
+      : `samples/${connector}/${tool}.json is not valid JSON.`, "failed");
+    return;
+  }
+  record.status = "succeeded";
+  console.log(`gateway: ${name} answered from samples/${connector}/${tool}.json`);
+  answer(res, { content: data?.content ?? null, structured_content: data?.structured_content ?? null });
+}
+
+const gateway = http.createServer((req, res) => {
+  if (req.method === "GET" && req.url === "/v1/signing-keys") {
+    res.writeHead(200, { "content-type": "application/json", "cache-control": "public, max-age=300" });
+    res.end(JSON.stringify(keySet));
+    return;
+  }
+  if (req.method === "POST" && req.url === "/v1/call") {
+    let body = "";
+    req.setEncoding("utf8");
+    req.on("data", (chunk) => (body += chunk));
+    req.on("end", () => call(req, res, body));
+    return;
+  }
+  res.writeHead(404, { "content-type": "application/json" });
+  res.end(JSON.stringify({ error: { code: "not_found", message: "Not found." } }));
+});
+
+edge.listen(8080);
+gateway.listen(8081);
+console.log("edge: ready");

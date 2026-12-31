@@ -1,0 +1,21 @@
+# How Dynamiq runs this site and what it may reach. A push checks this file and names what to fix.
+version: 1
+
+runtime:
+  # Answers with a success once the site can serve visitors. A version whose health page never
+  # answers is not published, and the live one stays.
+  health: /healthz
+
+database:
+  # The numbered SQL files. Each new one runs once, in order, when a version is published.
+  migrations: migrations
+
+# The outside services the site calls, through accounts that a person connects in the dashboard.
+# Declare every tool before the code calls it; a person confirms each one before it works.
+#
+# connectors:
+#   - name: crm
+#     connector_slug: hubspot
+#     tools:
+#       - name: hubspot-search-crm
+#         max_per_minute: 30

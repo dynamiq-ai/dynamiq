@@ -1,0 +1,238 @@
+import hashlib
+import time
+
+import pytest
+
+from dynamiq.cli.sites import local
+from dynamiq.cli.sites.local import DevError, Run, Visitor, migration_script, parse_failures, plan_migrations
+
+
+class FakeDocker:
+    path = "docker"
+
+    def __init__(self):
+        self.calls = []
+
+    def run(self, *args, input=None, check=True):
+        self.calls.append(args)
+        return ""
+
+
+def manifest(root, extra=""):
+    (root / "dynamiq.site.yaml").write_text(
+        "version: 1\nruntime:\n  health: /healthz\ndatabase:\n  migrations: migrations\n" + extra
+    )
+    (root / "migrations").mkdir(exist_ok=True)
+
+
+def test_read_manifest(tmp_path):
+    manifest(
+        tmp_path,
+        "connectors:\n  - name: crm\n    connector_slug: hubspot\n    tools:\n"
+        "      - name: search\n        max_per_minute: 30\n",
+    )
+
+    m = local.read_manifest(tmp_path)
+
+    assert m.health == "/healthz"
+    assert m.migrations == "migrations"
+    assert m.connectors == {"crm": {"slug": "hubspot", "tools": {"search": 30}}}
+
+
+def test_read_manifest_without_a_database(tmp_path):
+    (tmp_path / "dynamiq.site.yaml").write_text("version: 1\nruntime:\n  health: /up\n")
+
+    assert local.read_manifest(tmp_path).migrations is None
+
+
+def test_read_manifest_needs_a_health_page(tmp_path):
+    (tmp_path / "dynamiq.site.yaml").write_text("version: 1\n")
+
+    with pytest.raises(DevError, match="runtime.health"):
+        local.read_manifest(tmp_path)
+
+
+def test_plan_runs_new_files_in_order(tmp_path):
+    manifest(tmp_path)
+    (tmp_path / "migrations" / "0002_b.sql").write_text("SELECT 2;")
+    (tmp_path / "migrations" / "0001_a.sql").write_text("SELECT 1;")
+    applied = {"0001_a.sql": hashlib.sha256(b"SELECT 1;").hexdigest()}
+
+    assert [m.name for m in plan_migrations(tmp_path, "migrations", applied)] == ["0002_b.sql"]
+
+
+@pytest.mark.parametrize(
+    ("files", "applied", "message"),
+    [
+        ({"0001_a.sql": "SELECT 1;"}, {"0001_a.sql": "other"}, "has changed since"),
+        ({"0001_a.sql": "SELECT 1;"}, {"0002_b.sql": "x"}, '"0001_a.sql" is new, but "0002_b.sql" already ran'),
+        ({"0001_a.sql": "BEGIN;\nSELECT 1;"}, {}, "0001_a.sql, line 1: remove BEGIN"),
+        ({"0001_a.sql": "SELECT 1;\ncommit;"}, {}, "line 2: remove COMMIT"),
+        ({"0001_a.sql": "CREATE INDEX CONCURRENTLY i ON t (a);"}, {}, "remove CONCURRENTLY"),
+        ({"0001_a.sql": "\\i other.sql"}, {}, "work only in psql"),
+        ({"0001_a.sql": "SELECT 'x;"}, {}, "not closed"),
+        ({"0001_a.sql": "x", "02_b.sql": "y"}, {}, "as many digits"),
+        ({"0001_a.sql": "x", "0001_b.sql": "y"}, {}, "have the same number"),
+        ({"0002_a.down.sql": "x"}, {}, "never undone"),
+        ({"first.sql": "x"}, {}, "with a number"),
+    ],
+)
+def test_plan_refuses_what_a_publish_refuses(tmp_path, files, applied, message):
+    manifest(tmp_path)
+    for name, sql in files.items():
+        (tmp_path / "migrations" / name).write_text(sql)
+
+    with pytest.raises(DevError, match=message):
+        plan_migrations(tmp_path, "migrations", applied)
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "CREATE FUNCTION f() RETURNS int AS $$ BEGIN RETURN 1; END $$ LANGUAGE plpgsql;",
+        "CREATE FUNCTION f() RETURNS int AS $body$\nBEGIN\n  COMMIT;\nEND\n$body$ LANGUAGE plpgsql;",
+        "CREATE FUNCTION f() RETURNS int LANGUAGE sql BEGIN ATOMIC SELECT 1; SELECT CASE WHEN true THEN 1 END; END;",
+        "DO $$ BEGIN PERFORM 1; END $$;",
+        "INSERT INTO t VALUES ('BEGIN; COMMIT;'); -- COMMIT;\n/* BEGIN; /* nested */ COMMIT; */ SELECT 1;",
+        "SELECT E'it\\'s; BEGIN';",
+    ],
+)
+def test_plan_allows_transaction_words_that_start_no_statement(tmp_path, sql):
+    manifest(tmp_path)
+    (tmp_path / "migrations" / "0001_a.sql").write_text(sql)
+
+    assert [m.name for m in plan_migrations(tmp_path, "migrations", {})] == ["0001_a.sql"]
+
+
+def test_plan_refuses_files_in_folders(tmp_path):
+    manifest(tmp_path)
+    (tmp_path / "migrations" / "old").mkdir()
+    (tmp_path / "migrations" / "old" / "0001_a.sql").write_text("SELECT 1;")
+
+    with pytest.raises(DevError, match="directly in migrations"):
+        plan_migrations(tmp_path, "migrations", {})
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "- a\n",
+        "version: 1\nruntime: up\n",
+        "version: 1\nruntime:\n  health: /up\nconnectors:\n  - name: crm\n    tools:\n      - name: a\n"
+        "        max_per_minute: many\n",
+        "version: 1\nruntime:\n  health: /up\nconnectors:\n  - tools: []\n",
+        "version: 1\nruntime:\n  health: /up\ndatabase:\n  migrations: [a]\n",
+    ],
+)
+def test_read_manifest_refuses_a_broken_manifest_with_a_dev_error(tmp_path, text):
+    (tmp_path / "dynamiq.site.yaml").write_text(text)
+
+    with pytest.raises(DevError):
+        local.read_manifest(tmp_path)
+
+
+def test_read_manifest_refuses_a_manifest_that_is_not_utf8(tmp_path):
+    (tmp_path / "dynamiq.site.yaml").write_bytes(b"version: 1\nruntime:\n  health: /\xff\n")
+
+    with pytest.raises(DevError, match="Could not read"):
+        local.read_manifest(tmp_path)
+
+
+def test_a_large_file_is_read_in_linear_time():
+    values = ",".join(f"({i}, 'x')" for i in range(40000))
+
+    start = time.monotonic()
+    statements = local.sql.split(f"INSERT INTO t VALUES {values};\nSELECT $a$;$a$;")
+    assert time.monotonic() - start < 2
+
+    assert [st.words[:2] for st in statements] == [["INSERT", "INTO"], ["SELECT"]]
+
+
+def test_every_address_is_a_user_of_its_own():
+    a = Visitor(email="a@example.com", name="A")
+
+    assert a.user_id == Visitor(email="A@example.com", name="Other").user_id
+    assert a.user_id != Visitor(email="b@example.com", name="A").user_id
+
+
+def test_a_second_run_from_the_same_folder_is_refused(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    manifest(tmp_path)
+    visitor = Visitor(email="a@example.com", name="A")
+    first = Run(root=tmp_path, port=8080, visitor=visitor, failures={}, docker=FakeDocker())
+    second = Run(root=tmp_path, port=8081, visitor=visitor, failures={}, docker=FakeDocker())
+    first.lock()
+    try:
+        with pytest.raises(DevError, match="already runs"):
+            second.lock()
+    finally:
+        first._lock.close()
+        first.stop()
+
+
+def test_a_failed_build_changes_neither_the_database_nor_the_config(tmp_path, monkeypatch):
+    manifest(tmp_path)
+    run = Run(
+        root=tmp_path, port=8080, visitor=Visitor(email="a@example.com", name="A"), failures={}, docker=FakeDocker()
+    )
+    changed = []
+
+    def fail():
+        raise DevError("The build failed")
+
+    monkeypatch.setattr(run, "build", fail)
+    monkeypatch.setattr(run, "migrate", lambda m: changed.append("migrate"))
+    monkeypatch.setattr(run, "write_config", lambda: changed.append("config"))
+    monkeypatch.setattr(run, "start_site", lambda: changed.append("site"))
+
+    with pytest.raises(DevError, match="build failed"):
+        run.update(local.read_manifest(tmp_path))
+
+    assert changed == []
+    run.stop()
+
+
+def test_the_script_runs_every_file_in_one_transaction():
+    script = migration_script("/migrations", [local.Migration("0001_a.sql", "abc")])
+
+    assert script.index("BEGIN;") < script.index("\\i /migrations/0001_a.sql") < script.index("COMMIT;")
+    assert "INSERT INTO dynamiq.migration VALUES ('0001_a.sql', 'abc', now());" in script
+    assert "GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES" in script
+
+
+def test_parse_failures():
+    assert parse_failures(("crm/send=limit_reached",)) == {"crm/send": "limit_reached"}
+    with pytest.raises(DevError, match="CONNECTOR/TOOL=CODE"):
+        parse_failures(("crm=limit_reached",))
+
+
+def test_the_site_runs_with_a_live_sites_limits(tmp_path):
+    manifest(tmp_path)
+    docker = FakeDocker()
+    run = Run(root=tmp_path, port=8080, visitor=Visitor(email="a@example.com", name="A"), failures={}, docker=docker)
+
+    run.start_site()
+
+    args = docker.calls[-1]
+    assert args[0] == "run"
+    for flag in ("--read-only", "--cap-drop", "no-new-privileges"):
+        assert flag in args
+    assert args[args.index("--user") + 1] == "1000:1000"
+    assert args[args.index("--memory") + 1] == "1g"
+    assert args[args.index("--network") + 1] == run.internal
+    assert "-p" not in args
+    assert any(a.startswith("--env=DATABASE_URL=postgres://site:site@db:5432/site") for a in args)
+
+
+def test_only_the_edge_is_published_and_only_on_localhost(tmp_path):
+    manifest(tmp_path)
+    docker = FakeDocker()
+    run = Run(root=tmp_path, port=9000, visitor=Visitor(email="a@example.com", name="A"), failures={}, docker=docker)
+
+    run.start_edge()
+
+    edge = next(c for c in docker.calls if c[0] == "run")
+    assert edge[edge.index("-p") + 1] == "127.0.0.1:9000:8080"
+    assert f"{tmp_path.resolve()}:/project:ro" in edge
+    assert ("network", "connect", "--alias", "dynamiq", run.internal, run.edge) in docker.calls
+    run.stop()
