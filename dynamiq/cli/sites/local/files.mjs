@@ -63,8 +63,10 @@ const SIGNATURES = [
   ["ftyphei", "image/heic", 4],
   ["ftypqt", "video/quicktime", 4],
   ["ftypM4A", "audio/x-m4a", 4],
+  ["ftypM4V", "video/x-m4v", 4],
+  ["ftyp3gp", "video/3gpp", 4],
+  ["ftyp3g2", "video/3gpp2", 4],
   ["ftyp", "video/mp4", 4],
-  ["\x1a\x45\xdf\xa3", "video/webm"],
   ["ID3", "audio/mpeg"],
   ["\xff\xfb", "audio/mpeg"],
   ["WAVE", "audio/wav", 8],
@@ -88,6 +90,9 @@ function typeOf(path, name) {
 
   const found = SIGNATURES.find(([text, , at = 0]) => head.toString("latin1", at, at + text.length) === text);
   if (found) return found[1];
+  if (head.toString("latin1", 0, 4) === "\x1a\x45\xdf\xa3") {
+    return head.subarray(0, 4096).includes("webm") ? "video/webm" : "video/matroska";
+  }
   if (head.toString("latin1", 0, 4) === "PK\x03\x04") {
     return OFFICE.find(([folder]) => head.includes(folder))?.[1] ?? "application/zip";
   }
@@ -195,7 +200,7 @@ export function takeUpload(req, res, cfg) {
     // It isn't percent-encoded, and is refused below.
   }
   const fail = (code, message) => {
-    console.log(`edge: refused the upload of "${name}": ${code}`);
+    console.log(`edge: refused the upload of "${name.replace(/\p{Cc}/gu, "?")}": ${code}`);
     refuse(res, code, message);
   };
   const tooLarge = (limit) =>

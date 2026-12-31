@@ -673,7 +673,11 @@ def test_the_site_keeps_shows_and_deletes_an_uploaded_file(uploading):
     assert (shown.status_code, shown.content) == (200, PDF)
     assert shown.headers["content-type"] == "application/pdf"
     assert shown.headers["content-disposition"] == "inline; filename*=utf-8''Beleg%20M%C3%A4rz.pdf"
-    assert shown.headers["content-security-policy"].startswith("default-src 'none'; img-src 'self'; ")
+    assert shown.headers["x-content-type-options"] == "nosniff"
+    assert shown.headers["content-security-policy"] == (
+        "default-src 'none'; img-src 'self'; media-src 'self'; style-src 'unsafe-inline'; base-uri 'none'; "
+        "form-action 'none'; frame-ancestors 'self'"
+    )
     assert shown.headers["dynamiq-file"] == file["id"]
     assert "set-cookie" not in shown.headers
     read = ask_gateway(uploading, "GET", content, visitor=False)
@@ -743,6 +747,10 @@ def test_uploads_at_the_same_time_share_the_room(uploading):
     [
         (b"\x89PNG\r\n\x1a\n", "a.png", "image/png", True),
         (b"\0\0\0\x18ftypisom", "a.mp4", "video/mp4", True),
+        (b"\0\0\0\x18ftypM4V ", "a.mp4", "video/x-m4v", False),
+        (b"\0\0\0\x18ftyp3gp4", "a.mp4", "video/3gpp", False),
+        (b"\x1a\x45\xdf\xa3\x42\x82\x84webm", "a.webm", "video/webm", True),
+        (b"\x1a\x45\xdf\xa3\x42\x82\x88matroska", "a.webm", "video/matroska", False),
         ("Grüße".encode(), "a.txt", "text/plain", True),
         (b"<!DOCTYPE html><script>alert(1)</script>", "a.png", "text/html", False),
         (b"<svg><script/></svg>", "a.svg", "image/svg+xml", False),

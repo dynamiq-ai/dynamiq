@@ -491,6 +491,8 @@ class BaseRun:
 
     def forget_uploads(self) -> None:
         shutil.rmtree(self.uploads, ignore_errors=True)
+        if self.uploads.exists():
+            raise DevError(f"The files uploaded before can't be deleted. Delete {self.uploads} yourself and try again.")
         self.uploads.mkdir(parents=True)
 
     def announce(self) -> None:

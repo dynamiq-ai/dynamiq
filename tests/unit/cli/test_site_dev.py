@@ -422,6 +422,18 @@ def test_a_reset_forgets_the_uploaded_files_too(tmp_path):
     run.stop()
 
 
+def test_a_reset_says_when_the_uploaded_files_cannot_be_deleted(tmp_path, monkeypatch):
+    manifest(tmp_path)
+    run = Run(
+        root=tmp_path, port=9000, visitor=Visitor(email="a@example.com", name="A"), failures={}, docker=FakeDocker()
+    )
+    run.uploads.mkdir(parents=True)
+    monkeypatch.setattr("dynamiq.cli.sites.local.shutil.rmtree", lambda *_, **__: None)
+
+    with pytest.raises(DevError, match="uploaded before can't be deleted"):
+        run.reset()
+
+
 def test_only_the_edge_is_published_and_only_on_localhost(tmp_path):
     manifest(tmp_path)
     docker = FakeDocker()
