@@ -300,9 +300,13 @@ def site_guide():
     "as git knows you.",
 )
 @click.option(
-    "--fail", "failures", multiple=True, metavar="CONNECTOR/TOOL=CODE", help="Make a tool's calls fail with this code."
+    "--fail",
+    "failures",
+    multiple=True,
+    metavar="CONNECTOR/TOOL=CODE",
+    help="Make a tool's calls fail with this code. upload=CODE makes the uploads of files fail.",
 )
-@click.option("--reset", is_flag=True, help="Start from an empty database.")
+@click.option("--reset", is_flag=True, help="Start from an empty database and without the files uploaded before.")
 @click.option("--watch", is_flag=True, help="Build and start again when a file changes.")
 @click.option(
     "--no-docker", is_flag=True, help="Run the site's own dev script instead. See above for what it leaves out."

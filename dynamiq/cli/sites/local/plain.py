@@ -20,7 +20,6 @@ import tempfile
 from collections.abc import Iterator
 from contextlib import suppress
 from dataclasses import dataclass
-from importlib import resources
 from pathlib import Path
 from typing import Any
 from urllib.parse import SplitResult, parse_qsl, quote, unquote, urlencode, urlsplit
@@ -426,6 +425,8 @@ class PlainRun(BaseRun):
         if manifest.migrations is not None:
             self._open_database()
             ran = self.database.migrate(self.root, manifest.migrations, self.reset)
+            if self.reset:
+                self.forget_uploads()
             self.reset = False
         same_env = (manifest.migrations is None) == (self.manifest.migrations is None)
         self.manifest = manifest
@@ -452,12 +453,11 @@ class PlainRun(BaseRun):
         }
 
     def _start_edge(self) -> None:
-        with resources.as_file(resources.files("dynamiq.cli.sites.local") / "edge.mjs") as script:
-            copy = self.config_dir / "edge.mjs"
-            shutil.copyfile(script, copy)
+        program = self.copy_edge(self.config_dir / "edge")
         env = {
             "EDGE_CONFIG": str(self.config_dir / "config.json"),
             "EDGE_SAMPLES": str(self.root.resolve() / "samples"),
+            "EDGE_FILES": str(self.uploads),
             "EDGE_SITE_HOST": LOCALHOST,
             "EDGE_SITE_PORT": str(self.site_port),
             "EDGE_HOST": self.host,
@@ -467,7 +467,7 @@ class PlainRun(BaseRun):
             "EDGE_ENDS_WITH_CLI": "1",
         }
         # Its input stays open for as long as this process lives, and is how the edge notices the end.
-        self.edge = _start([self._node, str(copy)], env, self.config_dir, stdin=subprocess.PIPE)
+        self.edge = _start([self._node, str(program)], env, self.config_dir, stdin=subprocess.PIPE)
 
     def _start_site(self) -> None:
         self.copy.require()  # The SQL files may have run for long.

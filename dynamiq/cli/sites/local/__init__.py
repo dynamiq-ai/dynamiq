@@ -3,7 +3,8 @@
 Three containers share a Docker network with no way out to the internet: the site, built from its
 own Dockerfile out of the files a push would upload; Postgres 18, when the manifest has a
 database; and edge.mjs, which stands in for Dynamiq's edge and for the gateway to connected
-services. Only the edge is reachable, on localhost.
+services. Only the edge is reachable, on localhost. What visitors upload stays in the folder of the
+site, for as long as its database.
 
 plain.py runs the same without Docker, for places that have none.
 """
@@ -49,6 +50,18 @@ RUN_TIMEOUT_SECONDS = 330
 # Where a run says how `run-schedule --local` reaches it, for as long as it goes on.
 RUN_FILE = "dev.json"
 COPY_FILE = "copy-id"
+UPLOADS_FOLDER = "files"
+
+EDGE_PROGRAM = ("edge.mjs", "files.mjs")
+
+# The largest "max_size_mb" that the server takes.
+MAX_FILE_SIZE_MB = 128
+
+# The target of --fail for uploads, and the codes it takes. No tool has such a name, as each has a "/".
+UPLOAD = "upload"
+UPLOAD_FAILURES = (
+    "file_too_large", "storage_full", "file_blocked", "file_scan_pending", "upload_interrupted", "sign_in_required",
+)  # fmt: skip
 
 AUDIENCE = "local"
 DATABASE = "site"
@@ -92,6 +105,9 @@ class Manifest:
     migrations: str | None
     connectors: dict[str, dict[str, Any]] = field(default_factory=dict)
     schedules: list[str] = field(default_factory=list)
+
+    # None for a site that takes no files.
+    max_file_size_mb: int | None = None
 
 
 class _ManifestLoader(yaml.SafeLoader):
@@ -140,6 +156,8 @@ def read_manifest(root: Path) -> Manifest:
                 "tools": tools,
             }
         schedules = [_text(schedule["name"]) for schedule in data.get("schedules") or []]
+        files = data.get("files")
+        max_file_size_mb = None if files is None else _number(files.get("max_size_mb"))
     except (AttributeError, KeyError, TypeError, ValueError) as exc:
         raise DevError(f"{MANIFEST_FILE} is not valid: {exc!r}. A push shows what is wrong in it.") from exc
     for name, connector in connectors.items():
@@ -149,7 +167,15 @@ def read_manifest(root: Path) -> Manifest:
         raise DevError(f'{MANIFEST_FILE} needs "runtime.health", a path such as "/healthz".')
     if migrations is not None and not isinstance(migrations, str):
         raise DevError(f'"database.migrations" in {MANIFEST_FILE} must be the name of a folder.')
-    return Manifest(health=health, migrations=migrations, connectors=connectors, schedules=schedules)
+    if max_file_size_mb is not None and not 1 <= max_file_size_mb <= MAX_FILE_SIZE_MB:
+        raise DevError(f'"files.max_size_mb" in {MANIFEST_FILE} must be from 1 to {MAX_FILE_SIZE_MB}.')
+    return Manifest(
+        health=health,
+        migrations=migrations,
+        connectors=connectors,
+        schedules=schedules,
+        max_file_size_mb=max_file_size_mb,
+    )
 
 
 def _text(value: Any) -> str:
@@ -339,6 +365,11 @@ def parse_failures(values: tuple[str, ...]) -> dict[str, str]:
     failures = {}
     for value in values:
         target, sep, code = value.partition("=")
+        if target == UPLOAD:
+            if code not in UPLOAD_FAILURES:
+                raise DevError(f"--fail {UPLOAD}=CODE takes one of these codes: {', '.join(UPLOAD_FAILURES)}.")
+            failures[target] = code
+            continue
         if not sep or target.count("/") != 1 or not code:
             raise DevError(f'--fail takes CONNECTOR/TOOL=CODE, such as "crm/send_email=limit_reached", not "{value}".')
         failures[target] = code
@@ -386,6 +417,11 @@ class BaseRun:
 
     def first_manifest(self) -> Manifest:
         return read_manifest(self.root)
+
+    @property
+    def uploads(self) -> Path:
+        """The folder of the files that visitors upload."""
+        return self.root.resolve() / LOCAL_FOLDER / UPLOADS_FOLDER
 
     @property
     def url(self) -> str:
@@ -436,9 +472,24 @@ class BaseRun:
             "health": self.manifest.health,
             "connectors": self.manifest.connectors,
             "schedules": self.manifest.schedules,
+            "files": {"max_size_mb": self.manifest.max_file_size_mb} if self.manifest.max_file_size_mb else None,
             "failures": self.failures,
             "site_url": self.url,
         }
+
+    def copy_edge(self, folder: Path) -> Path:
+        """Copies the program of the edge into the folder, and returns the file that starts it."""
+        folder.mkdir(exist_ok=True)
+        for name in EDGE_PROGRAM:
+            with resources.as_file(resources.files("dynamiq.cli.sites.local") / name) as file:
+                shutil.copyfile(file, folder / name)
+        local_folder(self.root)
+        self.uploads.mkdir(exist_ok=True)
+        return folder / EDGE_PROGRAM[0]
+
+    def forget_uploads(self) -> None:
+        shutil.rmtree(self.uploads, ignore_errors=True)
+        self.uploads.mkdir(parents=True)
 
     def announce(self) -> None:
         """Lets `run-schedule --local` find this run."""
@@ -470,6 +521,7 @@ class Run(BaseRun):
     def reset(self) -> None:
         self.docker.run("rm", "-f", self.db, check=False)
         self.docker.run("volume", "rm", "-f", self.volume, check=False)
+        self.forget_uploads()
 
     def start(self) -> None:
         self.stop(keep_config=True)
@@ -552,13 +604,11 @@ class Run(BaseRun):
         return {name: checksum for name, checksum in rows}
 
     def start_edge(self) -> None:
-        with resources.as_file(resources.files("dynamiq.cli.sites.local") / "edge.mjs") as script:
-            edge_dir = self.config_dir / "edge"
-            edge_dir.mkdir(exist_ok=True)
-            shutil.copyfile(script, edge_dir / "edge.mjs")
+        edge_dir = self.copy_edge(self.config_dir / "edge").parent
         # The whole folder, so that samples/ added while the run goes on is seen too.
         mounts = [
             "-v", f"{edge_dir}:/edge:ro", "-v", f"{self.config_dir}:/config:ro", "-v", f"{self.root.resolve()}:/project:ro",
+            "-v", f"{self.uploads}:/files",
         ]  # fmt: skip
         self.docker.run(
             "run", "-d", "--name", self.edge, "--network", self.public,

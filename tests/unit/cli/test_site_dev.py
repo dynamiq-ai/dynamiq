@@ -67,6 +67,21 @@ def test_read_manifest_with_schedules(tmp_path):
     assert local.read_manifest(tmp_path).schedules == ["report"]
 
 
+@pytest.mark.parametrize(("files", "want"), [("", None), ("files:\n", None), ("files:\n  max_size_mb: 128\n", 128)])
+def test_read_manifest_with_files(tmp_path, files, want):
+    manifest(tmp_path, files)
+
+    assert local.read_manifest(tmp_path).max_file_size_mb == want
+
+
+@pytest.mark.parametrize("files", ["files: {}", "files:\n  max_size_mb: 0", "files:\n  max_size_mb: 129"])
+def test_read_manifest_refuses_a_size_that_a_push_refuses(tmp_path, files):
+    manifest(tmp_path, files)
+
+    with pytest.raises(DevError, match='"files.max_size_mb" in dynamiq.site.yaml must be from 1 to 128'):
+        local.read_manifest(tmp_path)
+
+
 def test_read_manifest_keeps_names_that_yaml_has_another_meaning_for(tmp_path):
     manifest(tmp_path, "schedules:\n  - name: off\n    cron: 0 8 * * *\n  - name: true\n    cron: 0 9 * * *\n")
 
@@ -369,6 +384,12 @@ def test_parse_failures():
         parse_failures(("crm=limit_reached",))
 
 
+def test_parse_failures_of_uploads():
+    assert parse_failures(("upload=file_blocked", "upload/file=x")) == {"upload": "file_blocked", "upload/file": "x"}
+    with pytest.raises(DevError, match="one of these codes: file_too_large, storage_full"):
+        parse_failures(("upload=blocked",))
+
+
 def test_the_site_runs_with_a_live_sites_limits(tmp_path):
     manifest(tmp_path)
     docker = FakeDocker()
@@ -387,6 +408,20 @@ def test_the_site_runs_with_a_live_sites_limits(tmp_path):
     assert any(a.startswith("--env=DATABASE_URL=postgres://site:site@db:5432/site") for a in args)
 
 
+def test_a_reset_forgets_the_uploaded_files_too(tmp_path):
+    manifest(tmp_path)
+    run = Run(
+        root=tmp_path, port=9000, visitor=Visitor(email="a@example.com", name="A"), failures={}, docker=FakeDocker()
+    )
+    run.uploads.mkdir(parents=True)
+    (run.uploads / "a").write_text("content")
+
+    run.reset()
+
+    assert not (run.uploads / "a").exists()
+    run.stop()
+
+
 def test_only_the_edge_is_published_and_only_on_localhost(tmp_path):
     manifest(tmp_path)
     docker = FakeDocker()
@@ -397,6 +432,8 @@ def test_only_the_edge_is_published_and_only_on_localhost(tmp_path):
     edge = next(c for c in docker.calls if c[0] == "run")
     assert edge[edge.index("-p") + 1] == "127.0.0.1:9000:8080"
     assert f"{tmp_path.resolve()}:/project:ro" in edge
+    assert f"{run.uploads}:/files" in edge
+    assert run.uploads.is_dir()
     assert ("network", "connect", "--alias", "dynamiq", run.internal, run.edge) in docker.calls
     run.stop()
 

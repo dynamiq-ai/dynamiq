@@ -4,10 +4,13 @@ import json
 import os
 import re
 import shutil
+import socket
 import subprocess
 import sys
 import threading
 import time
+import uuid
+from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace
 from urllib.parse import urlsplit
@@ -23,6 +26,8 @@ from dynamiq.cli.sites import local
 from dynamiq.cli.sites.local import DevError, Visitor, plain
 from dynamiq.cli.sites.local.plain import Database, DatabaseError, PlainRun, ReplacedError
 
+OPEN_XML = "application/vnd.openxmlformats-officedocument"
+
 URL = "postgres://owner:p%40ss@db.example.com:5433/site_dev?sslmode=require"
 
 pytestmark = pytest.mark.skipif(os.name == "nt", reason="Works on Linux and macOS only.")
@@ -36,6 +41,11 @@ http.createServer((req, res) => {
     res.writeHead(run ? 204 : 401);
   }
   if (req.url === "/run") return res.end(run);
+  const shown = req.url.match(/^\\/show\\/(.*)$/)?.[1];
+  if (shown) {
+    res.writeHead(req.headers["x-status"] ?? 200, { "dynamiq-file": shown, "set-cookie": "__Host-a=1" });
+    return res.end("own");
+  }
   res.end(req.url === "/env" ? JSON.stringify(process.env) : JSON.stringify(req.headers));
 }).listen(process.env.PORT, "127.0.0.1");
 """
@@ -319,13 +329,17 @@ def test_a_reset_happens_once(folder, programs, monkeypatch):
 
     monkeypatch.setattr(Database, "migrate", migrate)
     manifest = with_database(folder)
-    with pytest.raises(DevError):
-        run.update(manifest)
-    run.update(manifest)
-    run.update(manifest)
+    run.uploads.mkdir(parents=True)
+    left = []
+    for refused in (True, False, False):
+        (run.uploads / "a").write_text("content")
+        with pytest.raises(DevError) if refused else nullcontext():
+            run.update(manifest)
+        left.append((run.uploads / "a").exists())
     run.stop()
 
     assert resets == [True, True, False]
+    assert left == [True, False, True]
 
 
 def test_a_look_at_the_database_does_not_wait_for_a_lock_for_good(folder, database_url, monkeypatch):
@@ -598,6 +612,236 @@ def test_the_gateway_takes_the_token_of_a_visitor_only_as_the_edge_signed_it(run
     assert refusal(f"{header}.{other}.{signature}") == "identity_invalid"
     assert refusal(f"{header}.{claims}.{changed}") == "identity_invalid"
     assert refusal(f"{identity}.more") == "identity_invalid"
+
+
+PDF = b"%PDF-1.7 receipt"
+
+
+@pytest.fixture
+def uploading(folder):
+    path = folder / "dynamiq.site.yaml"
+    connectors = "connectors:\n  - name: chat\n    tools:\n      - name: post\n        max_per_minute: 9\n"
+    path.write_text(path.read_text() + "files:\n  max_size_mb: 1\n" + connectors)
+    (folder / "samples" / "chat").mkdir(parents=True)
+    (folder / "samples" / "chat" / "post.json").write_text('{"content": "sent"}')
+    run = plain_run(folder)
+    run.start()
+    run.update(local.read_manifest(folder))
+    assert eventually(run.healthy)
+    yield run
+    run.stop()
+
+
+def upload(run, content=PDF, name="Beleg%20M%C3%A4rz.pdf", **headers):
+    headers = {"Dynamiq-File-Name": name, **headers}
+    return requests.post(f"{run.edge_url}/_dynamiq/files", data=content, headers=headers, timeout=5)
+
+
+def ask_gateway(run, method, path, visitor=True, **options):
+    headers = {"Authorization": f"Bearer {run.site_token}"}
+    if visitor:
+        headers["Dynamiq-Identity"] = requests.get(f"{run.edge_url}/page", timeout=5).json()["dynamiq-identity"]
+    return requests.request(method, f"http://127.0.0.1:{run.gateway_port}{path}", headers=headers, timeout=5, **options)
+
+
+def keep(run, **options):
+    file = upload(run, **options).json()["data"]
+    assert ask_gateway(run, "POST", f"/v1/files/{file['id']}/keep").status_code == 200
+    return file["id"]
+
+
+def error_code(answer):
+    return answer.status_code, answer.json()["error"]["code"]
+
+
+@needs_node
+def test_the_site_keeps_shows_and_deletes_an_uploaded_file(uploading):
+    answer = upload(uploading)
+    file = answer.json()["data"]
+    assert answer.status_code == 201
+    assert file == {"id": file["id"], "name": "Beleg März.pdf", "size": len(PDF), "mime_type": "application/pdf"}
+
+    show = f"{uploading.edge_url}/show/{file['id']}"
+    content = f"/v1/files/{file['id']}/content"
+    assert error_code(requests.get(show, timeout=5)) == (404, "file_not_found")
+    assert error_code(ask_gateway(uploading, "GET", content)) == (404, "file_not_found")
+
+    kept = ask_gateway(uploading, "POST", f"/v1/files/{file['id'].upper()}/keep")
+    assert (kept.status_code, kept.json()["data"]) == (200, file)
+
+    shown = requests.get(show, timeout=5)
+    assert (shown.status_code, shown.content) == (200, PDF)
+    assert shown.headers["content-type"] == "application/pdf"
+    assert shown.headers["content-disposition"] == "inline; filename*=utf-8''Beleg%20M%C3%A4rz.pdf"
+    assert shown.headers["content-security-policy"].startswith("default-src 'none'; img-src 'self'; ")
+    assert shown.headers["dynamiq-file"] == file["id"]
+    assert "set-cookie" not in shown.headers
+    read = ask_gateway(uploading, "GET", content, visitor=False)
+    assert (read.content, read.headers["content-type"]) == (PDF, "application/pdf")
+
+    for _ in range(2):
+        assert ask_gateway(uploading, "DELETE", f"/v1/files/{file['id']}", visitor=False).status_code == 204
+    assert error_code(requests.get(show, timeout=5)) == (404, "file_not_found")
+    assert list(uploading.uploads.iterdir()) == []
+
+
+@needs_node
+def test_an_upload_is_refused_as_live(uploading, folder):
+    def chunks():
+        yield PDF
+
+    form = {"Content-Type": "multipart/form-data; boundary=x"}
+    assert error_code(upload(uploading, **form)) == (415, "file_in_form")
+    assert error_code(upload(uploading, chunks())) == (411, "file_length_required")
+    assert error_code(upload(uploading, b"")) == (400, "file_empty")
+    assert error_code(upload(uploading, b"a" * (1 << 20) + b"b")) == (413, "file_too_large")
+    for name in ("", "100%.pdf", "a%0Ab.pdf", "%FF.pdf", "%C3%A4" * 256):
+        assert error_code(upload(uploading, name=name)) == (400, "invalid_file_name"), name
+    assert upload(uploading, b"a" * (1 << 20), name="%C3%A4" * 255).status_code == 201
+
+    other = requests.put(f"{uploading.edge_url}/_dynamiq/files", data=PDF, timeout=5)
+    assert other.status_code == 404
+
+    for code, status in (("file_blocked", 403), ("storage_full", 409)):
+        uploading.failures = {"upload": code}
+        uploading.write_config()
+        assert error_code(upload(uploading)) == (status, code)
+
+    uploading.failures = {}
+    uploading.manifest.max_file_size_mb = None
+    uploading.write_config()
+    assert error_code(upload(uploading)) == (403, "uploads_disabled")
+    assert len(list(uploading.uploads.glob("*.json"))) == 1
+
+
+@needs_node
+def test_an_upload_that_breaks_off_leaves_nothing(uploading):
+    parts = urlsplit(uploading.edge_url)
+    with socket.create_connection((parts.hostname, parts.port)) as connection:
+        head = "POST /_dynamiq/files HTTP/1.1\r\nHost: x\r\nDynamiq-File-Name: a\r\nContent-Length: 99\r\n\r\npart"
+        connection.sendall(head.encode())
+        assert eventually(lambda: list(uploading.uploads.iterdir()))
+    assert eventually(lambda: not list(uploading.uploads.iterdir()))
+
+
+@needs_node
+@pytest.mark.parametrize(
+    ("content", "name", "kind", "shown"),
+    [
+        (b"\x89PNG\r\n\x1a\n", "a.png", "image/png", True),
+        (b"\0\0\0\x18ftypisom", "a.mp4", "video/mp4", True),
+        ("Grüße".encode(), "a.txt", "text/plain", True),
+        (b"<!DOCTYPE html><script>alert(1)</script>", "a.png", "text/html", False),
+        (b"<svg><script/></svg>", "a.svg", "image/svg+xml", False),
+        (b"a,b\n1,2\n", "a.csv", "text/csv", False),
+        (b"PK\x03\x04 xl/workbook.xml", "a", f"{OPEN_XML}.spreadsheetml.sheet", False),
+        (b"PK\x03\x04 a.txt", "a.xlsx", "application/zip", False),
+        (b"\xff\0", "a.txt", "application/octet-stream", False),
+    ],
+)
+def test_the_type_of_a_file_comes_from_its_content(uploading, content, name, kind, shown):
+    file = upload(uploading, content, name=name).json()["data"]
+    assert file["mime_type"] == kind
+    ask_gateway(uploading, "POST", f"/v1/files/{file['id']}/keep")
+
+    headers = requests.get(f"{uploading.edge_url}/show/{file['id']}", timeout=5).headers
+    assert headers["content-disposition"].startswith("inline" if shown else "attachment")
+    assert headers["content-type"].split(";")[0] == (kind if shown else "application/octet-stream")
+
+
+@needs_node
+def test_a_browser_can_ask_for_a_part_of_a_file(uploading):
+    show = f"{uploading.edge_url}/show/{keep(uploading)}"
+
+    def ask(method="GET", **headers):
+        answer = requests.request(method, show, headers=headers, timeout=5)
+        return answer.status_code, answer.content, answer.headers.get("content-range")
+
+    assert ask(Range="bytes=1-3") == (206, b"PDF", "bytes 1-3/16")
+    assert ask(Range="bytes=9-") == (206, b"receipt", "bytes 9-15/16")
+    assert ask(Range="bytes=-7") == (206, b"receipt", "bytes 9-15/16")
+    assert ask(Range="bytes=16-") == (416, b"", "bytes */16")
+    assert ask(Range="bytes=0-0,2-2") == (200, PDF, None)
+    assert ask("HEAD", Range="bytes=1-3") == (200, b"", None)
+    etag = requests.get(show, timeout=5).headers["etag"]
+    assert ask(**{"If-None-Match": etag}) == (304, b"", None)
+
+
+@needs_node
+def test_only_a_successful_answer_to_a_get_shows_a_file(uploading):
+    show = f"{uploading.edge_url}/show/{keep(uploading)}"
+
+    for answer in (
+        requests.get(show, headers={"X-Status": "403"}, timeout=5),
+        requests.post(show, timeout=5),
+    ):
+        assert answer.text == "own"
+        assert "dynamiq-file" not in answer.headers
+
+
+@needs_node
+def test_only_the_visitor_who_uploaded_a_file_can_have_it_kept(uploading):
+    file = upload(uploading).json()["data"]["id"]
+    path = f"/v1/files/{file}/keep"
+    assert error_code(ask_gateway(uploading, "POST", path, visitor=False)) == (403, "identity_required")
+
+    uploading.visitor = Visitor(email="eve@example.com", name="Eve")
+    uploading.write_config()
+    assert error_code(ask_gateway(uploading, "POST", path)) == (404, "file_not_found")
+    assert error_code(ask_gateway(uploading, "POST", "/v1/files/receipt.pdf/keep")) == (404, "file_not_found")
+
+    answer = requests.delete(f"http://127.0.0.1:{uploading.gateway_port}/v1/files/{file}", timeout=5)
+    assert answer.status_code == 401
+
+
+@needs_node
+def test_a_call_hands_kept_files_over(uploading):
+    kept, other = keep(uploading), upload(uploading).json()["data"]["id"]
+
+    def call(input, key=None):
+        body = {"connector_name": "chat", "tool": "post", "input": input}
+        headers = {"Authorization": f"Bearer {uploading.site_token}", **({"Idempotency-Key": key} if key else {})}
+        url = f"http://127.0.0.1:{uploading.gateway_port}/v1/call"
+        return requests.post(url, json=body, headers=headers, timeout=5)
+
+    hand_over = {"text": "Hi", "files": [{"file": {"$file": kept}}]}
+    assert call(hand_over, "1").json()["data"]["content"] == "sent"
+    assert error_code(call({"file": {"$file": other}})) == (404, "file_not_found")
+    for wrong in (
+        {"$file": kept},
+        {"file": {"$file": kept, "name": "a.pdf"}},
+        {"file": {"$file": ""}},
+        {"file": {"$file": 1}},
+        {"files": [{"$file": kept}] * 11},
+    ):
+        assert error_code(call(wrong)) == (400, "bad_request"), wrong
+
+    ask_gateway(uploading, "DELETE", f"/v1/files/{kept}")
+    assert error_code(call(hand_over, "1")) == (409, "duplicate_call")
+    assert error_code(call(hand_over, "2")) == (404, "file_not_found")
+
+
+@needs_node
+def test_files_stay_for_the_next_run(uploading, folder):
+    kept, late = keep(uploading), upload(uploading).json()["data"]["id"]
+    late_facts = uploading.uploads / f"{late}.json"
+    late_facts.write_text(re.sub(r"uploaded_at\":\"20..", 'uploaded_at":"2020', late_facts.read_text()))
+    uploading.stop()
+    unfinished = uploading.uploads / str(uuid.uuid4())
+    unfinished.write_bytes(b"part")
+
+    again = plain_run(folder)
+    again.start()
+    try:
+        again.update(local.read_manifest(folder))
+        assert eventually(again.healthy)
+        assert not unfinished.exists()
+        assert requests.get(f"{again.edge_url}/show/{kept}", timeout=5).content == PDF
+
+        assert upload(again).status_code == 201
+        assert not late_facts.exists()
+    finally:
+        again.stop()
 
 
 def replace_node(folder, monkeypatch, script):
