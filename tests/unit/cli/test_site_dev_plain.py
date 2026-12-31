@@ -453,18 +453,20 @@ def test_a_reset_that_cannot_set_files_aside_is_tried_again(resetting, folder):
     assert uploads_left(resetting) == set()
 
 
-def test_a_reset_deletes_nothing_of_code_that_took_the_place_of_this_one(resetting, folder, monkeypatch):
+@pytest.mark.parametrize("emptied", ["before", None])
+def test_a_reset_deletes_nothing_of_code_that_took_the_place_of_this_one(resetting, folder, monkeypatch, emptied):
     manifest = with_database(folder)
-    put_uploads(resetting, plain.NO_DATABASE)
+    put_uploads(resetting, "before", plain.NO_DATABASE)
 
-    def replaced(*_):
+    def replaced(database, *_):
+        database.emptied_id = emptied
         (folder / local.LOCAL_FOLDER / local.COPY_FILE).write_text("another")
         return []
 
     monkeypatch.setattr(Database, "migrate", replaced)
     with pytest.raises(ReplacedError):
         resetting.update(manifest)
-    assert uploads_left(resetting) == {plain.NO_DATABASE}
+    assert uploads_left(resetting) == {"before", plain.NO_DATABASE}
 
 
 def test_a_look_at_the_database_does_not_wait_for_a_lock_for_good(folder, database_url, monkeypatch):

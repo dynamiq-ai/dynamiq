@@ -484,7 +484,7 @@ class PlainRun(BaseRun):
     def _set_aside(self, folder: Path) -> Path:
         """Renames a folder of uploaded files, so that the site doesn't find them even if they can't be
         deleted, and returns its new path."""
-        self.copy.require()  # The SQL files may have run for long.
+        self.copy.require()
         aside = folder.with_name(f"{folder.name}-{uuid.uuid4()}")
         try:
             folder.rename(aside)
@@ -496,6 +496,7 @@ class PlainRun(BaseRun):
 
     def _delete_uploads(self, folder: Path) -> None:
         """Deletes a folder of uploaded files that the site no longer finds. One that stays is only noted."""
+        self.copy.require()  # The SQL files may have run for long.
         shutil.rmtree(folder, ignore_errors=True)
         if folder.exists():
             self.undeleted.append(folder)
