@@ -503,7 +503,10 @@ def _waiting_for_a_person(api: ApiClient, site_id: str) -> list[str]:
     for c in connectors:
         name = (c.get("connector") or {}).get("name") or (c.get("connector") or {}).get("slug")
         account = c.get("account")
-        if not account:
+        if c.get("account_owner") == "visitor":
+            # Each visitor connects an account of their own, when the site first asks them to.
+            name = f"{name}, with the visitor's account"
+        elif not account:
             lines.append(f"{name}: no account is connected.")
         elif account.get("status") != "active":
             lines.append(f"{name}: the account is {account.get('status')}; reconnect it.")

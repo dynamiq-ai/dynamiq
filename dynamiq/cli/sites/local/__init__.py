@@ -89,9 +89,16 @@ def read_manifest(root: Path) -> Manifest:
         connectors = {}
         for connector in data.get("connectors") or []:
             tools = {t["name"]: int(t.get("max_per_minute", 0)) for t in connector.get("tools") or []}
-            connectors[connector["name"]] = {"slug": connector.get("connector_slug"), "tools": tools}
+            connectors[connector["name"]] = {
+                "slug": connector.get("connector_slug"),
+                "account_owner": connector.get("account_owner") or "site",
+                "tools": tools,
+            }
     except (AttributeError, KeyError, TypeError, ValueError) as exc:
         raise DevError(f"{MANIFEST_FILE} is not valid: {exc!r}. A push shows what is wrong in it.") from exc
+    for name, connector in connectors.items():
+        if connector["account_owner"] not in ("site", "visitor"):
+            raise DevError(f'"account_owner" of the connector "{name}" in {MANIFEST_FILE} must be "site" or "visitor".')
     if not isinstance(health, str) or not health.startswith("/"):
         raise DevError(f'{MANIFEST_FILE} needs "runtime.health", a path such as "/healthz".')
     if migrations is not None and not isinstance(migrations, str):
@@ -260,7 +267,6 @@ class Run:
     port: int
     visitor: Visitor
     failures: dict[str, str]
-    dashboard_url: str | None = None
     docker: Docker = field(default_factory=Docker)
     site_token: str = field(default_factory=lambda: secrets.token_urlsafe(24))
 
@@ -335,7 +341,7 @@ class Run:
             "health": self.manifest.health,
             "connectors": self.manifest.connectors,
             "failures": self.failures,
-            "dashboard_url": self.dashboard_url,
+            "site_url": f"http://localhost:{self.port}",
         }
         path = self.config_dir / "config.json"
         temporary = path.with_suffix(".tmp")

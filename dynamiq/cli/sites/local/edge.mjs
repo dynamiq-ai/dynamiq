@@ -5,7 +5,8 @@
 //   browser policy a live site gets.
 // - On port 8081, the gateway for calls to connected services. It serves the signing keys and
 //   answers calls from the files under samples/, after the checks Dynamiq makes: the tool is
-//   declared, the visitor's identity is valid, and the limit per minute holds.
+//   declared, the visitor's identity is valid and there when a call uses the visitor's account, and
+//   the limit per minute holds.
 //
 // The configuration comes from /config/config.json, which the CLI writes and rewrites; it is read
 // again for every request.
@@ -19,6 +20,9 @@ const SAMPLES = "/project/samples";
 const SITE = { host: "site", port: 8080 };
 const TOKEN_TYPE = "site-identity+jwt";
 const IDENTITY_TTL = 60;
+
+// Where the link of a refused call leads, in place of the dashboard.
+const DASHBOARD_PATH = "/_dynamiq/dashboard";
 
 const SITE_POLICY = [
   "default-src 'self'",
@@ -74,7 +78,8 @@ function signIdentity(cfg) {
   return `${body}.${signature.toString("base64url")}`;
 }
 
-// verifyIdentity returns "" for a valid token of this site, or the code of the refusal.
+// verifyIdentity returns the visitor's user ID for a valid token of this site, or the code of the
+// refusal.
 function verifyIdentity(token, cfg) {
   const [header, payload, signature, ...more] = token.split(".");
   try {
@@ -84,10 +89,10 @@ function verifyIdentity(token, cfg) {
       !more.length && h.alg === alg && h.typ === TOKEN_TYPE && h.kid === kid &&
       verify(null, Buffer.from(`${header}.${payload}`), publicKey, Buffer.from(signature, "base64url")) &&
       p.iss === "dynamiq" && [].concat(p.aud).includes(cfg.audience) && p.sub;
-    if (!valid) return "identity_invalid";
-    return p.exp + 5 < Date.now() / 1000 ? "identity_expired" : "";
+    if (!valid) return { code: "identity_invalid" };
+    return p.exp + 5 < Date.now() / 1000 ? { code: "identity_expired" } : { userId: p.sub };
   } catch {
-    return "identity_invalid";
+    return { code: "identity_invalid" };
   }
 }
 
@@ -176,6 +181,10 @@ const edge = http.createServer((req, res) => {
     check.on("timeout", () => check.destroy());
     return;
   }
+  if (req.url === DASHBOARD_PATH) {
+    edgePage(res, 200, "On the live site, this link opens the page of the dashboard where a person can fix it.");
+    return;
+  }
   if (req.url.startsWith("/_dynamiq/")) {
     edgePage(res, 404, "Paths under /_dynamiq/ are answered by Dynamiq, never by the site.");
     return;
@@ -261,7 +270,12 @@ const calls = new Map();
 const idempotent = new Map();
 
 // The codes that --fail gives before a call counts, as live finds them before it runs the call.
-const BEFORE_ADMISSION = new Set(["not_declared", "not_confirmed", "not_connected", "identity_expired", "identity_invalid"]);
+const BEFORE_ADMISSION = new Set([
+  "not_declared", "not_confirmed", "not_connected", "not_agreed", "identity_required", "identity_expired", "identity_invalid",
+]);
+
+// The codes that a person can do something about in the dashboard.
+const FIXABLE = new Set(["not_confirmed", "not_connected", "not_agreed"]);
 
 const FIRST_CALL = {
   running: "The first call with this idempotency key is still running.",
@@ -306,8 +320,11 @@ function call(req, res, body) {
   const { connector_name: connector, tool } = payload ?? {};
   const name = `${connector}/${tool}`;
   const identity = req.headers["dynamiq-identity"];
+  let userId;
   if (identity) {
-    const code = verifyIdentity(identity, cfg);
+    const verified = verifyIdentity(identity, cfg);
+    const code = verified.code;
+    userId = verified.userId;
     if (code) {
       console.log(`gateway: ${name} refused: ${code}`);
       refuse(res, code, code === "identity_expired"
@@ -322,22 +339,31 @@ function call(req, res, body) {
     refuse(res, "not_declared", `The site's manifest does not declare the tool "${tool}" of "${connector}". Add it to dynamiq.site.yaml.`);
     return;
   }
+  const usesVisitorAccount = cfg.connectors[connector].account_owner === "visitor";
+  if (usesVisitorAccount && !userId) {
+    console.log(`gateway: ${name} refused: identity_required`);
+    refuse(res, "identity_required", `The connector "${connector}" uses the account of the visitor. Pass on the identity of the request you are answering.`);
+    return;
+  }
   const forced = cfg.failures?.[name];
   if (forced && BEFORE_ADMISSION.has(forced)) {
     console.log(`gateway: ${name} refused: ${forced} (--fail)`);
-    const fixable = forced === "not_confirmed" || forced === "not_connected";
-    refuse(res, forced, forcedMessage(name, forced), { url: fixable ? (cfg.dashboard_url ?? undefined) : undefined });
+    refuse(res, forced, forcedMessage(name, forced), { url: FIXABLE.has(forced) ? cfg.site_url + DASHBOARD_PATH : undefined });
     return;
   }
+  // Live counts the calls with visitors' accounts for each visitor, and takes the same request of two
+  // visitors for two different calls. The name that the manifest gives the connector doesn't count.
+  const account = usesVisitorAccount ? `visitor ${userId}` : "site";
+  const counted = `${account} ${cfg.connectors[connector].slug}/${tool}`;
   const now = Date.now();
-  const recent = (calls.get(name) ?? []).filter((t) => now - t < 60_000);
+  const recent = (calls.get(counted) ?? []).filter((t) => now - t < 60_000);
   if (recent.length >= max || forced === "limit_reached") {
     console.log(`gateway: ${name} refused: limit_reached (${forced ? "--fail" : `${max} a minute`})`);
     refuse(res, "limit_reached", forced ? forcedMessage(name, forced) : `The site called "${tool}" ${max} times in the last minute, its limit.`);
     return;
   }
   const key = req.headers["idempotency-key"];
-  const hash = createHash("sha256").update(body).digest("hex");
+  const hash = createHash("sha256").update(`${account}\n${body}`).digest("hex");
   const first = key ? idempotent.get(key) : undefined;
   if (first) {
     // Live never answers a call twice: the second learns only what became of the first.
@@ -346,7 +372,7 @@ function call(req, res, body) {
       { status: first.status });
     return;
   }
-  calls.set(name, [...recent, now]);
+  calls.set(counted, [...recent, now]);
   const record = { hash, status: "running" };
   if (key) idempotent.set(key, record);
   const fail = (code, message, status) => {

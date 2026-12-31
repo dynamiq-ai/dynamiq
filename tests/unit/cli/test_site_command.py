@@ -294,6 +294,25 @@ def test_publish_picks_the_newest_built_version_and_lists_what_waits(folder):
     assert publish == [{"json": {"confirm": False}}]
 
 
+def test_a_connector_of_visitors_waits_only_for_its_tools(folder):
+    linked(folder)
+    connectors = [
+        {
+            "connector": {"slug": "gmail", "name": "Gmail"},
+            "account_owner": "visitor",
+            "connected_visitors": 0,
+            "tools": [{"name": "send_email", "confirmed_at": None}],
+        }
+    ]
+    api = publish_api([response(201, {"data": {"id": "d-1"}})], connectors=connectors)
+
+    result = run(api, ["publish"])
+
+    assert result.exit_code == 0, result.output
+    assert "Gmail, with the visitor's account: nobody has confirmed send_email." in result.output
+    assert "no account is connected" not in result.output
+
+
 def test_publish_succeeds_when_reading_the_live_site_fails(folder):
     linked(folder)
     api = publish_api([response(201, {"data": {"id": "d-1"}})])

@@ -1,20 +1,25 @@
-// Calls to the outside services the manifest declares, through the accounts a person connected to
-// the site. The site never holds a password, token or key of those services: Dynamiq makes the call.
+// Calls to the outside services the manifest declares, through the account a person connected for the
+// whole site, or through the visitor's own for a connector with "account_owner: visitor". The site
+// never holds a password, token or key of those services: Dynamiq makes the call.
 import type { Visitor } from "./identity.js";
 
 // A refusal says why a call did not happen, or did not finish, in a sentence meant for a person.
 // Show its message and, when there is one, its link: they say what to do, such as connecting an
-// account or confirming a tool in the dashboard. Codes may be added, so treat an unknown one as a
-// refusal too.
+// account or confirming a tool in the dashboard. A connector of visitors starts out refused for each
+// of them: "not_connected" until they connect their account, and "not_agreed" when the site asks for
+// more than they agreed to. The link leads to the page where they do that. Codes may be added, so
+// treat an unknown one as a refusal too.
 export type Refusal = {
   code:
     | "not_declared"
     | "not_confirmed"
     | "not_connected"
+    | "not_agreed"
     | "limit_reached"
     | "duplicate_call"
     | "provider_error"
     | "answer_too_large"
+    | "identity_required"
     | "identity_expired"
     | "identity_invalid"
     | "unreachable"
@@ -38,8 +43,9 @@ export type CallResult<T = unknown> =
   | { ok: false; refusal: Refusal };
 
 export type CallOptions = {
-  // The visitor the call is made for, so it is recorded under that person. Leave it out for calls
-  // the site makes on its own, such as a scheduled job.
+  // The visitor the call is made for, so it is recorded under that person. A connector with
+  // "account_owner: visitor" needs it, as it says whose account to use. Leave it out only for calls
+  // the site makes on its own, such as a scheduled job, which can't use a visitor's account.
   visitor?: Visitor;
 
   // The same key for a retry of a call that changes something, such as sending an email, so that
