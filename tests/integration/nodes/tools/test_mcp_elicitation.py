@@ -17,6 +17,8 @@ from mcp.client.streamable_http import streamablehttp_client
 
 from dynamiq import Workflow
 from dynamiq.callbacks import BaseCallbackHandler
+from dynamiq.checkpoints import CheckpointConfig, CheckpointStatus
+from dynamiq.checkpoints.backends.filesystem import FileSystem
 from dynamiq.connections import MCPStreamableHTTP
 from dynamiq.connections.connections import merge_mcp_http_headers
 from dynamiq.flows import Flow
@@ -314,7 +316,9 @@ def answers_taken(workspace: WorkspaceServer) -> dict[str, dict]:
     }
 
 
-def test_the_person_approves_on_the_agents_stream_and_the_same_call_runs_with_their_choice(workspace, monkeypatch):
+def test_the_person_approves_on_the_agents_stream_and_the_same_call_runs_with_their_choice(
+    workspace, monkeypatch, caplog
+):
     queue = Queue()
     person = Person(queue, ["Always allow this tool"])
     listening(monkeypatch, Agent, person)
@@ -329,6 +333,8 @@ def test_the_person_approves_on_the_agents_stream_and_the_same_call_runs_with_th
 
     assert result.status == RunnableStatus.SUCCESS
     (event,) = person.shown
+    assert any(event.data.request_id in message and "accept" in message for message in caplog.messages)
+    assert "ALLOW_TOOL_ALWAYS" not in caplog.text
     assert event.entity_id == "agent"
     assert (event.source.type, event.source.name) == ("dynamiq.nodes.tools.MCPTool", "create_event")
     assert event.data.prompt == MESSAGE
@@ -605,6 +611,211 @@ def test_a_call_whose_node_timed_out_does_not_act_on_a_late_answer(workspace, mo
 
     assert queue.empty()  # the lingering call took the answer
     assert ["inputResponses" in call.params for call in workspace.tool_calls()] == [False]
+
+
+@pytest.mark.asyncio
+async def test_identical_forms_in_one_round_take_separate_answers(workspace, monkeypatch):
+    workspace.script = [
+        {"resultType": "input_required", "inputRequests": {"first": approval_form(), "second": approval_form()}},
+        {"resultType": "complete", "content": [{"type": "text", "text": "Done"}]},
+    ]
+    tool = asking_tool()
+    person = Person(Queue(), [])
+    listening(monkeypatch, MCPTool, person)
+    see = person.see
+
+    def answer(event):
+        if isinstance(event, MCPElicitationEventMessage):
+            # The first reply arrives twice. The second form must wait for its own answer.
+            person.picks = ["Allow once", "Allow once"] if not person.shown else ["Don't allow"]
+        see(event)
+
+    monkeypatch.setattr(person, "see", answer)
+    await tool.execute_async(tool.input_schema(**ARGUMENTS), config=own_stream(tool, person.queue))
+
+    first, second = person.shown
+    assert first.data.request_id != second.data.request_id
+    assert first.data.questions[0].id != second.data.questions[0].id
+    assert workspace.tool_calls()[-1].params["inputResponses"] == {
+        "first": ALLOWED_ONCE,
+        "second": {"action": "accept", "content": {"approval_choice": "DENY_ONCE"}},
+    }
+
+
+@pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
+def test_the_callers_request_key_does_not_replace_the_servers_key(workspace, monkeypatch, use_async):
+    tool = asking_tool()
+    person = Person(Queue(), ["Allow once"])
+    listening(monkeypatch, MCPTool, person)
+    data = tool.input_schema(**ARGUMENTS)
+    config = own_stream(tool, person.queue)
+    if use_async:
+        asyncio.run(tool.execute_async(data, config, request_key="caller"))
+    else:
+        tool.execute(data, config, request_key="caller")
+
+    assert workspace.tool_calls()[-1].params["inputResponses"] == {"approval_choice": ALLOWED_ONCE}
+
+
+def run_booking(
+    tmp_path, person, use_async, resume_from=None, action="create_event", config=None, text="Book the review."
+):
+    """Build a fresh agent and flow on every attempt so only the checkpoint survives a pause."""
+    tool = asking_tool()
+    tool.name = action
+    agent = build_agent(tools=[tool], streaming=input_streaming(person.queue, timeout=0.2))
+    checkpoint = CheckpointConfig(enabled=True, backend=FileSystem(base_path=str(tmp_path)))
+    flow = Flow(id="booking", nodes=[agent], checkpoint=checkpoint)
+    steps = [final_step("Booked.")] if resume_from else [tool_step("create_event", **ARGUMENTS)]
+    with scripted(agent, InferenceMode.STRUCTURED_OUTPUT, steps):
+        data = {"input": text}
+        if use_async:
+            return asyncio.run(flow.run_async(input_data=data, config=config, resume_from=resume_from))
+        return flow.run_sync(input_data=data, config=config, resume_from=resume_from)
+
+
+def ask_forms(*keys):
+    return {"resultType": "input_required", "inputRequests": {key: approval_form() for key in keys}}
+
+
+def pause_at_second_form(tmp_path, monkeypatch, use_async):
+    person = Person(Queue(), ["Allow once"])
+    listening(monkeypatch, Agent, person)
+    see = person.see
+
+    def answer_once(event):
+        see(event)
+        if person.shown:
+            person.picks = []
+
+    with monkeypatch.context() as patch:
+        patch.setattr(person, "see", answer_once)
+        first = run_booking(tmp_path, person, use_async)
+    assert first.status == RunnableStatus.FAILURE
+    _, outstanding = person.shown
+    saved = FileSystem(base_path=str(tmp_path)).get_latest_by_flow("booking")
+    assert saved.status == CheckpointStatus.PENDING_INPUT
+    person.queue = Queue()
+    return person, outstanding, saved
+
+
+@pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize("order", ["original", "reversed", "two rounds"])
+def test_resume_only_needs_the_outstanding_form(workspace, monkeypatch, tmp_path, use_async, order):
+    # The second round can use the same key and schema for a new question.
+    rounds = [ask_forms("a"), ask_forms("a")] if order == "two rounds" else [ask_forms("a", "b")]
+    workspace.script = rounds.copy()
+    person, outstanding, saved = pause_at_second_form(tmp_path, monkeypatch, use_async)
+
+    workspace.script = [ask_forms("b", "a")] if order == "reversed" else rounds
+    workspace.script.append({"resultType": "complete", "content": [{"type": "text", "text": "Done"}]})
+    person.reply(Answer(question_id=outstanding.data.questions[0].id, selected=["Don't allow"]))
+    resumed = run_booking(tmp_path, person, use_async, saved.id)
+
+    assert resumed.status == RunnableStatus.SUCCESS
+    completed = FileSystem(base_path=str(tmp_path)).get_latest_by_flow("booking")
+    assert not completed.node_states["agent"].internal_state["iteration"]["iteration_data"].get("pending_mcp_answers")
+    assert [event.data.request_id for event in person.shown[2:]] == [outstanding.data.request_id]
+    denied = {"action": "accept", "content": {"approval_choice": "DENY_ONCE"}}
+    calls = workspace.tool_calls()
+    if order == "two rounds":
+        assert calls[-2].params["inputResponses"] == {"a": ALLOWED_ONCE}
+        assert calls[-1].params["inputResponses"] == {"a": denied}
+    else:
+        assert calls[-1].params["inputResponses"] == {"a": ALLOWED_ONCE, "b": denied}
+
+
+def deny_both_forms(workspace, tmp_path, person, use_async, checkpoint_id):
+    person.picks = ["Don't allow"]
+    person.queue = Queue()
+    person.shown.clear()
+    workspace.script = [ask_forms("a", "b"), {"resultType": "complete", "content": [{"type": "text", "text": "Done"}]}]
+    resumed = run_booking(tmp_path, person, use_async, checkpoint_id)
+    assert resumed.status == RunnableStatus.SUCCESS
+    assert len(person.shown) == 2
+    denied = {"action": "accept", "content": {"approval_choice": "DENY_ONCE"}}
+    assert workspace.tool_calls()[-1].params["inputResponses"] == {"a": denied, "b": denied}
+
+
+@pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize("status", [CheckpointStatus.CANCELED, CheckpointStatus.FAILED])
+def test_terminal_checkpoint_forgets_the_first_answer(workspace, monkeypatch, tmp_path, use_async, status):
+    workspace.script = [ask_forms("a", "b")]
+    person, outstanding, saved = pause_at_second_form(tmp_path, monkeypatch, use_async)
+    config = RunnableConfig(
+        checkpoint=CheckpointConfig(checkpoint_on_start_enabled=False, checkpoint_after_node_enabled=False)
+    )
+    if status == CheckpointStatus.CANCELED:
+        workspace.script = [ask_forms("a", "b")]
+
+        def cancel(event):
+            if isinstance(event, MCPElicitationEventMessage):
+                person.shown.append(event)
+                config.cancellation.token.cancel()
+
+        with monkeypatch.context() as patch:
+            patch.setattr(person, "see", cancel)
+            result = run_booking(tmp_path, person, use_async, saved.id, config=config)
+        assert result.status == RunnableStatus.CANCELED
+        assert [event.data.request_id for event in person.shown[2:]] == [outstanding.data.request_id]
+    else:
+        # Invalid agent input fails the resumed run before it replaces the paused node's snapshot.
+        result = run_booking(tmp_path, person, use_async, saved.id, config=config, text=123)
+        assert result.status == RunnableStatus.FAILURE
+
+    final = FileSystem(base_path=str(tmp_path)).get_latest_by_flow("booking")
+    assert final.status == status
+    assert final.id != saved.id
+    deny_both_forms(workspace, tmp_path, person, use_async, final.id)
+    # Check the saved bytes too, since reading an old snapshot discards its answers.
+    snapshots = (json.loads(path.read_bytes()) for path in tmp_path.rglob("*.json"))
+    stored = next(snapshot for snapshot in snapshots if snapshot["id"] == final.id)
+    assert not stored["node_states"]["agent"]["internal_state"]["iteration"]["iteration_data"].get(
+        "pending_mcp_answers"
+    )
+
+
+@pytest.mark.parametrize(
+    "status", [CheckpointStatus.CANCELED, CheckpointStatus.FAILED, CheckpointStatus.COMPLETED, CheckpointStatus.ACTIVE]
+)
+def test_an_older_snapshot_can_only_reuse_answers_if_paused(workspace, monkeypatch, tmp_path, status):
+    workspace.script = [ask_forms("a", "b")]
+    person, _, saved = pause_at_second_form(tmp_path, monkeypatch, use_async=False)
+    saved.status = status
+    backend = FileSystem(base_path=str(tmp_path))
+    backend.save(saved)
+    deny_both_forms(workspace, tmp_path, person, False, saved.id)
+    loaded = backend.load(saved.id)
+    assert not loaded.node_states["agent"].internal_state["iteration"]["iteration_data"].get("pending_mcp_answers")
+
+
+@pytest.mark.parametrize("change", ["key", "message", "schema", "arguments", "action", "call", "old checkpoint"])
+def test_resume_asks_again_without_a_matching_answer(workspace, monkeypatch, tmp_path, change):
+    workspace.script = [ask_forms("a", "b")]
+    person, _, saved = pause_at_second_form(tmp_path, monkeypatch, use_async=False)
+    iteration = saved.node_states["agent"].internal_state["iteration"]["iteration_data"]
+    request = ask_forms("new" if change == "key" else "a")
+    if change == "message":
+        request["inputRequests"]["a"]["params"]["message"] = "Another event"
+    elif change == "schema":
+        request["inputRequests"]["a"]["params"]["requestedSchema"]["title"] = "Another form"
+    elif change == "arguments":
+        iteration["pending_action_input"]["summary"] = "Another event"
+    elif change == "action":
+        iteration["pending_action"] = "update_event"
+    elif change == "call":
+        iteration["pending_tool_run_id"] = "another-call"
+    elif change == "old checkpoint":
+        iteration.pop("pending_mcp_answers")
+    workspace.script = [request, {"resultType": "complete", "content": [{"type": "text", "text": "Done"}]}]
+    person.picks = ["Don't allow"]
+    resumed = run_booking(tmp_path, person, use_async=False, resume_from=saved, action=iteration["pending_action"])
+
+    assert resumed.status == RunnableStatus.SUCCESS
+    original, _, repeated = person.shown
+    assert (repeated.data.request_id == original.data.request_id) == (change == "old checkpoint")
+    (answer,) = workspace.tool_calls()[-1].params["inputResponses"].values()
+    assert answer == {"action": "accept", "content": {"approval_choice": "DENY_ONCE"}}
 
 
 @pytest.mark.asyncio

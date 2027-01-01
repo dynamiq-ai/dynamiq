@@ -27,6 +27,9 @@ MAX_CHECKPOINT_FILE_STORE_BYTES = 10 * 1024 * 1024
 
 USER_UPLOAD_SOURCE = "user_upload"
 
+# Each pending tool run ID has its own answers indexed by the MCP form request ID.
+PendingMCPAnswers = dict[str, dict[str, dict[str, Any]]]
+
 
 class AgentIterationData(BaseModel):
     """Typed iteration data for Agent loop-level checkpoints."""
@@ -42,6 +45,7 @@ class AgentIterationData(BaseModel):
     pending_thought: str | None = None
     pending_tool_run_id: str | None = None
     pending_tool_run_ids: list[str] = Field(default_factory=list)
+    pending_mcp_answers: PendingMCPAnswers = Field(default_factory=dict)
     hook_state: dict | None = None
     artifacts: dict[str, dict] = Field(default_factory=dict)
 
@@ -234,6 +238,8 @@ class AgentIterativeCheckpointMixin(IterativeCheckpointMixin):
         self, action: str | None, action_input: Any, thought: str | None, tool_run_id: str | None = None
     ) -> None:
         """Record the tool call about to run so it can be checkpointed on interruption."""
+        if tool_run_id != self._pending_tool_run_id:
+            self._pending_mcp_answers = {}
         self._pending_action = action
         self._pending_action_input = action_input
         self._pending_thought = thought
@@ -246,6 +252,7 @@ class AgentIterativeCheckpointMixin(IterativeCheckpointMixin):
         self._pending_thought = None
         self._pending_tool_run_id = None
         self._pending_tool_run_ids = []
+        self._pending_mcp_answers = {}
 
     def get_iteration_state(self) -> IterationState:
         """Serialize ReAct loop progress for checkpoint persistence."""
@@ -260,6 +267,7 @@ class AgentIterativeCheckpointMixin(IterativeCheckpointMixin):
             pending_thought=self._pending_thought,
             pending_tool_run_id=self._pending_tool_run_id,
             pending_tool_run_ids=list(self._pending_tool_run_ids),
+            pending_mcp_answers=self._pending_mcp_answers,
             hook_state=self._snapshot_hook_state(),
             artifacts=dict(self._run_artifacts),
         )
@@ -280,6 +288,7 @@ class AgentIterativeCheckpointMixin(IterativeCheckpointMixin):
         self._pending_thought = data.pending_thought
         self._pending_tool_run_id = data.pending_tool_run_id
         self._pending_tool_run_ids = list(data.pending_tool_run_ids)
+        self._pending_mcp_answers = data.pending_mcp_answers
         self._restored_hook_state = data.hook_state
         self._run_artifacts = dict(data.artifacts)
         # Mirror the completed-loop count back onto the instance so a snapshot

@@ -37,7 +37,12 @@ from dynamiq.connections.managers import ConnectionManager
 from dynamiq.memory import Memory, MemoryRetrievalStrategy, MemorySaveMode
 from dynamiq.memory.long_term import LongTermMemoryConfig
 from dynamiq.nodes import ErrorHandling, Node, NodeGroup
-from dynamiq.nodes.agents.checkpoint import DEFAULT_HISTORY_OFFSET, USER_UPLOAD_SOURCE, AgentIterativeCheckpointMixin
+from dynamiq.nodes.agents.checkpoint import (
+    DEFAULT_HISTORY_OFFSET,
+    USER_UPLOAD_SOURCE,
+    AgentIterativeCheckpointMixin,
+    PendingMCPAnswers,
+)
 from dynamiq.nodes.agents.exceptions import (
     AgentUnknownToolException,
     HookAnswerException,
@@ -102,7 +107,7 @@ from dynamiq.nodes.tools.file_tools import (
     FileSearchTool,
     FileWriteTool,
 )
-from dynamiq.nodes.tools.mcp import MCP_HTTP_HEADERS_FIELD, MCPServer, MCPTool
+from dynamiq.nodes.tools.mcp import MCP_HTTP_HEADERS_FIELD, MCPServer, MCPTool, current_mcp_answers
 from dynamiq.nodes.tools.memory_store_tool import MemoryStoreTool
 from dynamiq.nodes.tools.parallel_tool_calls import PARALLEL_TOOL_NAME, ParallelToolCallsTool
 from dynamiq.nodes.tools.python import Python
@@ -570,7 +575,8 @@ class Agent(AgentIterativeCheckpointMixin, Node):
     # when the first is cut, under a lock of its own, as parallel calls may cut theirs at once.
     _kept_outputs: KeptOutputs | None = PrivateAttr(default=None)
     _kept_outputs_lock: threading.Lock = PrivateAttr(default_factory=threading.Lock)
-    # Loop progress and pending-tool-call state are declared on AgentIterativeCheckpointMixin.
+    # The other pending tool call fields live on AgentIterativeCheckpointMixin.
+    _pending_mcp_answers: PendingMCPAnswers = PrivateAttr(default_factory=dict)
 
     model_config = ConfigDict(arbitrary_types_allowed=True)
     input_schema: ClassVar[type[AgentInputSchema]] = AgentInputSchema
@@ -2676,6 +2682,10 @@ class Agent(AgentIterativeCheckpointMixin, Node):
                     with run_ctx.lock:
                         run_ctx.pending_calls[reservation_id] = (run_ctx, hook_call(merged_input))
                 call_token = current_tool_call_id.set(tool_run_id)
+                answers = None
+                if tool_run_id and isinstance(tool_to_run, MCPTool):
+                    answers = self._pending_mcp_answers.setdefault(tool_run_id, {})
+                answers_token = current_mcp_answers.set(answers)
                 try:
                     with share_input_queues(waiting_nodes, tool_config):
                         tool_result = tool_to_run.run(
@@ -2684,7 +2694,13 @@ class Agent(AgentIterativeCheckpointMixin, Node):
                             run_depends=deepcopy(self._run_depends),
                             **child_kwargs,
                         )
+                    if answers is not None and not (
+                        tool_result.error
+                        and issubclass(tool_result.error.type, (InputStreamingTimeoutError, RunPausedException))
+                    ):
+                        self._pending_mcp_answers.pop(tool_run_id, None)
                 finally:
+                    current_mcp_answers.reset(answers_token)
                     current_tool_call_id.reset(call_token)
                     if run_ctx is not None:
                         with run_ctx.lock:
