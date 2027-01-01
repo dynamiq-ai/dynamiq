@@ -1,4 +1,5 @@
 import threading
+from copy import deepcopy
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
@@ -179,6 +180,41 @@ class FlowCheckpoint(BaseModel):
     dynamiq_version: str | None = Field(default=None, description="Library version that created this checkpoint")
     metadata: dict = Field(default_factory=dict, description="Additional debugging info")
     parent_checkpoint_id: str | None = Field(default=None, description="Parent checkpoint ID for time travel")
+
+    def model_post_init(self, __context: Any) -> None:
+        # Older snapshots can contain answers even after cancellation or failure.
+        self.discard_finished_mcp_answers()
+
+    def discard_finished_mcp_answers(self) -> None:
+        """A final save can still hold the agent state from an earlier pause, including one-time approvals."""
+        if self.status in (CheckpointStatus.PAUSED, CheckpointStatus.PENDING_INPUT):
+            return
+
+        def discard(state: dict) -> None:
+            iteration = state.get("iteration")
+            if isinstance(iteration, dict) and isinstance(data := iteration.get("iteration_data"), dict):
+                data.pop("pending_mcp_answers", None)
+            if isinstance(tools := state.get("tool_states"), dict):
+                for tool in tools.values():
+                    if isinstance(tool, dict):
+                        discard(tool)
+            if isinstance(manager := state.get("manager_state"), dict):
+                discard(manager)
+
+        for node in self.node_states.values():
+            discard(node.internal_state)
+
+    def for_storage(self) -> "FlowCheckpoint":
+        """Keep a waiting node's answers live until the flow saves its pause, even if a sibling finishes first."""
+        snapshot = self
+        if self.status == CheckpointStatus.ACTIVE and self.pending_inputs:
+            states = {
+                key: node.model_copy(update={"internal_state": deepcopy(node.internal_state)})
+                for key, node in self.node_states.items()
+            }
+            snapshot = self.model_copy(update={"node_states": states})
+        snapshot.discard_finished_mcp_answers()
+        return snapshot
 
     def mark_node_complete(self, node_id: str, state: NodeCheckpointState) -> None:
         """Mark a node as completed and store its state."""
@@ -524,12 +560,12 @@ class CheckpointFlowMixin(BaseModel):
                         "updated_at": now,
                     }
                 )
-                cfg.backend.save(new_checkpoint)
+                cfg.backend.save(new_checkpoint.for_storage())
                 self._checkpoint = new_checkpoint
                 logger.debug(f"Flow {self.id}: checkpoint appended - {self._checkpoint.id} (parent={old_id})")
             else:
                 self._checkpoint.updated_at = now
-                cfg.backend.save(self._checkpoint)
+                cfg.backend.save(self._checkpoint.for_storage())
                 self._checkpoint_persisted = True
                 logger.debug(f"Flow {self.id}: checkpoint saved - {self._checkpoint.id}")
         except Exception as e:
@@ -639,12 +675,12 @@ class CheckpointFlowMixin(BaseModel):
                         "updated_at": now,
                     }
                 )
-                await cfg.backend.save_async(new_checkpoint)
+                await cfg.backend.save_async(new_checkpoint.for_storage())
                 self._checkpoint = new_checkpoint
                 logger.debug(f"Flow {self.id}: checkpoint appended - {self._checkpoint.id} (parent={old_id})")
             else:
                 self._checkpoint.updated_at = now
-                await cfg.backend.save_async(self._checkpoint)
+                await cfg.backend.save_async(self._checkpoint.for_storage())
                 self._checkpoint_persisted = True
                 logger.debug(f"Flow {self.id}: checkpoint saved - {self._checkpoint.id}")
         except Exception as e:

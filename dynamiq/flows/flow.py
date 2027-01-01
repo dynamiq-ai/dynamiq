@@ -350,6 +350,8 @@ class Flow(CheckpointFlowMixin, BaseFlow):
         self._deferred_node_ids = set()
         self._reset_resumed_flags()
 
+        # A caller can pass an existing checkpoint object without deserializing it.
+        checkpoint.discard_finished_mcp_answers()
         for node_id, node_state in checkpoint.node_states.items():
             if node_state.status in (
                 RunnableStatus.SUCCESS.value,

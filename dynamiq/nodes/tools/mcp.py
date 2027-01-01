@@ -13,6 +13,7 @@ import time
 import weakref
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import field
 from enum import Enum
 from types import GenericAlias
@@ -812,6 +813,11 @@ def form_answer(fields: list[tuple[str, FormField]], answers: list[Answer]) -> d
     return {"action": ElicitationAction.ACCEPT.value, "content": content}
 
 
+# The agent owns these answers so a fresh tool instance can continue a paused call. Standalone calls
+# have no checkpointed call ID and must always ask for themselves.
+current_mcp_answers: ContextVar[dict[str, dict[str, Any]] | None] = ContextVar("mcp_answers", default=None)
+
+
 def elicitation_request_id(*parts: Any) -> str:
     """An id that is the same for the same question of the same call, as when the call runs again after a resume,
     and differs once anything the person is shown or the call would do differs."""
@@ -1277,13 +1283,15 @@ class MCPTool(ConnectionNode):
         asked = False
         for key, request in requests.items():
             answers[key], asked_now = await self._answer_input_request(
-                request, arguments, round_number, asker, config, **kwargs
+                key, request, arguments, round_number, asker, config, **kwargs
             )
             asked = asked or asked_now
         return answers, asked
 
     async def _answer_input_request(
         self,
+        request_key: str,
+        /,
         request: dict[str, Any],
         arguments: dict[str, Any],
         round_number: int,
@@ -1301,11 +1309,22 @@ class MCPTool(ConnectionNode):
             return {"action": ElicitationAction.DECLINE.value}, False
         message = params.get("message") if isinstance(params.get("message"), str) else ""
         server = self._elicitation_server()
-        # The agent's id for this call is kept when it replays the call after a resume, so the question asked again
-        # takes the answer given meanwhile, and an answer to one call or round never answers another.
+        # The agent keeps the call ID on resume. Within one round the server can ask identical forms under
+        # different keys, each of which needs its own answer.
         request_id = elicitation_request_id(
-            current_tool_call_id.get(), round_number, server.model_dump(), self.name, arguments, message, schema
+            current_tool_call_id.get(),
+            round_number,
+            request_key,
+            server.model_dump(),
+            self.name,
+            arguments,
+            message,
+            schema,
         )
+        saved = current_mcp_answers.get()
+        if saved is not None and request_id in saved:
+            # A replay still acts on the person's answer, so the same cancellation and retry rules apply.
+            return saved[request_id], True
         fields_by_question = [(f"{request_id}:{form_field.name}", form_field) for form_field in fields]
         questions = [
             MCPElicitationQuestion(
@@ -1325,10 +1344,9 @@ class MCPTool(ConnectionNode):
             self._ask_person, asker, config, message, questions, request_id, elicitation, **kwargs
         )
         answer = form_answer(fields_by_question, answers)
-        logger.info(
-            f"Tool {self.name} - {self.id}: request {request_id} of the MCP server answered: "
-            f"{answer['action']} {answer.get('content', {})}"
-        )
+        if saved is not None:
+            saved[request_id] = answer
+        logger.info("MCP form %s answered with %s", request_id, answer["action"])
         return answer, True
 
     def _elicitation_server(self) -> MCPElicitationServer:
